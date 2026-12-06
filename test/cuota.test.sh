@@ -156,6 +156,21 @@ ORQUESTA_CUENTAS="$HOME/.claude:$CUENTA2" CLAUDE_CONFIG_DIR="$CUENTA2" "$CUOTA" 
 comprobar "~/.claude se consulta sin CLAUDE_CONFIG_DIR y las demás con el suyo" "$CUENTA2
 SIN_DEFINIR" "$(sort "$REGISTRO_DE_SESIONES")"
 
+limpiar_cuentas
+escribir_cuota "$CUENTA1" 10 "$EN_UNA_HORA" 20 "$EN_DOS_DIAS"
+escribir_cuota "$CUENTA2" 30 "$EN_UNA_HORA" 20 "$EN_DOS_DIAS"
+escribir_cuota "$CUENTA3" 50 "$EN_UNA_HORA" 20 "$EN_DOS_DIAS"
+comprobar "--excluir deja fuera a la mejor cuenta" "$CUENTA2" "$("$CUOTA" --elegir --excluir "$CUENTA1")"
+ln -s "$CUENTA1" "$TMP/enlace-cuenta1"
+comprobar "--excluir compara rutas resueltas" "$CUENTA2" "$("$CUOTA" --elegir --excluir "$TMP/enlace-cuenta1")"
+comprobar "--excluir de otra cuenta no cambia la elección" "$CUENTA1" "$("$CUOTA" --elegir --excluir "$CUENTA3")"
+comprobar "--excluir con todas las cuentas sale con 1" "1" \
+  "$(ORQUESTA_CUENTAS="$CUENTA1" "$CUOTA" --elegir --excluir "$CUENTA1" >/dev/null 2>&1; echo $?)"
+comprobar "--excluir salta la cuenta sin sesión de las restantes" "$CUENTA3" \
+  "$(CUENTAS_SIN_SESION="$CUENTA2" "$CUOTA" --elegir --excluir "$CUENTA1")"
+comprobar "--excluir sin ruta es un error de uso" "2" "$("$CUOTA" --elegir --excluir >/dev/null 2>&1; echo $?)"
+comprobar "--excluir sin --elegir es un error de uso" "2" "$("$CUOTA" --excluir "$CUENTA1" >/dev/null 2>&1; echo $?)"
+
 barra() {
   printf '%s' "$1" | "$BARRA"
 }

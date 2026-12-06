@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+
+USO = "uso: orquesta-gasto [--desde 7d|AAAA-MM-DD] [--proyecto <texto>] [--todas] [--json]"
+SALIDA_USO = 64
+DESDE_PREDETERMINADO = "7d"
+CAMPOS = ("pedidos", "entrada", "cache_escrita", "cache_leida", "salida")
+USO_DE_CAMPOS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+ENCABEZADOS = ("modelo", "pedidos", "entrada", "caché escrita", "caché leída", "salida")
+TIPO_SIN_NOMBRE = "subagente"
+MODELO_SINTETICO = "<synthetic>"
+
+
+def cargar_cuota():
+    sys.dont_write_bytecode = True
+    ruta = os.path.join(os.path.dirname(os.path.realpath(__file__)), "orquesta-cuota")
+    cargador = importlib.machinery.SourceFileLoader("orquesta_cuota", ruta)
+    especificacion = importlib.util.spec_from_loader("orquesta_cuota", cargador)
+    modulo = importlib.util.module_from_spec(especificacion)
+    cargador.exec_module(modulo)
+    return modulo
+
+
+def leer_argumentos(argumentos):
+    opciones = {"desde": DESDE_PREDETERMINADO, "proyecto": None, "todas": False, "json": False}
+    pendientes = list(argumentos)
+    while pendientes:
+        actual = pendientes.pop(0)
+        if actual == "--todas":
+            opciones["todas"] = True
+        elif actual == "--json":
+            opciones["json"] = True
+        elif actual in ("--desde", "--proyecto") and pendientes:
+            opciones[actual[2:]] = pendientes.pop(0)
+        else:
+            return None
+    return opciones
+
+
+def calcular_desde(texto, ahora):
+    relativo = re.fullmatch(r"(\d+)d", texto)
+    if relativo:
+        return ahora - int(relativo.group(1)) * 86400
+    try:
+        return datetime.strptime(texto, "%Y-%m-%d").timestamp()
+    except ValueError:
+        return None
+
+
+def marca_de_tiempo(texto):
+    if not isinstance(texto, str):
+        return None
+    try:
+        return datetime.fromisoformat(texto.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def tipo_de_subagente(ruta):
+    meta = ruta[: -len(".jsonl")] + ".meta.json"
+    try:
+        with open(meta) as archivo:
+            contenido = json.load(archivo)
+    except Exception:
+        return TIPO_SIN_NOMBRE
+    for clave in ("agentType", "subagent_type"):
+        valor = contenido.get(clave) if isinstance(contenido, dict) else None
+        if isinstance(valor, str) and valor:
+            return valor
+    return TIPO_SIN_NOMBRE
+
+
+def listar_conversaciones(cuenta, filtro_proyecto, desde):
+    raiz = os.path.join(cuenta, "projects")
+    try:
+        slugs = sorted(os.listdir(raiz))
+    except OSError:
+        return
+    for slug in slugs:
+        if filtro_proyecto and filtro_proyecto not in slug:
+            continue
+        base = os.path.join(raiz, slug)
+        for carpeta, subcarpetas, archivos in os.walk(base):
+            subcarpetas.sort()
+            relativo = os.path.relpath(carpeta, base)
+            partes = [] if relativo == "." else relativo.split(os.sep)
+            for nombre in sorted(archivos):
+                if not nombre.endswith(".jsonl"):
+                    continue
+                ruta = os.path.join(carpeta, nombre)
+                try:
+                    if os.path.getmtime(ruta) < desde:
+                        continue
+                except OSError:
+                    continue
+                if not partes:
+                    yield ruta, "director"
+                elif len(partes) == 2 and partes[1] == "subagents" and nombre.startswith("agent-"):
+                    yield ruta, tipo_de_subagente(ruta)
+
+
+def numero(valor):
+    return valor if isinstance(valor, int) and not isinstance(valor, bool) else 0
+
+
+def leer_respuestas(ruta, rol, desde, registros):
+    try:
+        archivo = open(ruta, encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with archivo:
+        for linea in archivo:
+            if '"assistant"' not in linea:
+                continue
+            try:
+                evento = json.loads(linea)
+            except ValueError:
+                continue
+            if not isinstance(evento, dict) or evento.get("type") != "assistant":
+                continue
+            mensaje = evento.get("message")
+            uso = mensaje.get("usage") if isinstance(mensaje, dict) else None
+            momento = marca_de_tiempo(evento.get("timestamp"))
+            if not isinstance(uso, dict) or momento is None or momento < desde:
+                continue
+            modelo = mensaje.get("model")
+            if not isinstance(modelo, str) or modelo == MODELO_SINTETICO:
+                continue
+            identificador = evento.get("requestId") or mensaje.get("id")
+            clave = identificador if identificador else (ruta, len(registros))
+            valores = [numero(uso.get(campo)) for campo in USO_DE_CAMPOS]
+            previo = registros.get(clave)
+            if previo:
+                previo["valores"] = [max(a, b) for a, b in zip(previo["valores"], valores)]
+            else:
+                registros[clave] = {"rol": rol, "modelo": modelo, "valores": valores}
+
+
+def vacio():
+    return dict.fromkeys(CAMPOS, 0)
+
+
+def sumar(destino, valores):
+    destino["pedidos"] += 1
+    for campo, valor in zip(CAMPOS[1:], valores):
+        destino[campo] += valor
+
+
+def agrupar(registros):
+    director = {"modelos": {}, "total": vacio()}
+    subagentes = {}
+    total = {"modelos": {}, "total": vacio()}
+    for registro in registros.values():
+        if registro["rol"] == "director":
+            grupos = [director, total]
+        else:
+            grupo = subagentes.setdefault(registro["rol"], {"modelos": {}, "total": vacio()})
+            grupos = [grupo, total]
+        for grupo in grupos:
+            sumar(grupo["modelos"].setdefault(registro["modelo"], vacio()), registro["valores"])
+            sumar(grupo["total"], registro["valores"])
+    return director, dict(sorted(subagentes.items())), total
+
+
+def miles(valor):
+    return f"{valor:,}".replace(",", ".")
+
+
+def tabla(grupo):
+    filas = [ENCABEZADOS]
+    for modelo in sorted(grupo["modelos"]):
+        uso = grupo["modelos"][modelo]
+        filas.append((modelo, *(miles(uso[campo]) for campo in CAMPOS)))
+    filas.append(("total", *(miles(grupo["total"][campo]) for campo in CAMPOS)))
+    anchos = [max(len(fila[i]) for fila in filas) for i in range(len(ENCABEZADOS))]
+    lineas = []
+    for fila in filas:
+        celdas = [fila[0].ljust(anchos[0])] + [fila[i].rjust(anchos[i]) for i in range(1, len(fila))]
+        lineas.append("  " + "  ".join(celdas))
+    return lineas
+
+
+def seccion(titulo, grupo):
+    return [titulo, *tabla(grupo), ""] if grupo["modelos"] else [titulo, "  sin uso", ""]
+
+
+def describir(resultado):
+    cabecera = f"Gasto de tokens desde {resultado['desde']} · {', '.join(resultado['cuentas'])}"
+    if resultado["proyecto"]:
+        cabecera += f" · proyecto «{resultado['proyecto']}»"
+    lineas = [cabecera, ""]
+    lineas += seccion("director", resultado["director"])
+    for tipo, grupo in resultado["subagentes"].items():
+        lineas += seccion(f"subagentes · {tipo}", grupo)
+    lineas += seccion("total", resultado["total"])
+    return "\n".join(lineas).rstrip("\n") + "\n"
+
+
+def main(argumentos):
+    opciones = leer_argumentos(argumentos)
+    ahora = time.time()
+    desde = calcular_desde(opciones["desde"], ahora) if opciones else None
+    if opciones is None or desde is None:
+        print(USO, file=sys.stderr)
+        return SALIDA_USO
+    cuota = cargar_cuota()
+    if opciones["todas"]:
+        cuentas = cuota.listar_cuentas()
+    else:
+        cuentas = [os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")]
+    registros = {}
+    for cuenta in cuentas:
+        for ruta, rol in listar_conversaciones(cuenta, opciones["proyecto"], desde):
+            leer_respuestas(ruta, rol, desde, registros)
+    director, subagentes, total = agrupar(registros)
+    resultado = {
+        "desde": datetime.fromtimestamp(desde).strftime("%Y-%m-%d"),
+        "cuentas": [cuota.etiqueta_de(cuenta) for cuenta in cuentas],
+        "proyecto": opciones["proyecto"],
+        "director": director,
+        "subagentes": subagentes,
+        "total": total,
+    }
+    if opciones["json"]:
+        print(json.dumps(resultado, ensure_ascii=False, indent=2))
+    else:
+        sys.stdout.buffer.write(describir(resultado).encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

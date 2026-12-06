@@ -43,7 +43,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 ## 8. Integrar
 - Commit con la convención del proyecto, nunca con un trailer de coautoría de una IA. Si la guía del proyecto pide preguntar antes de commitear, pregunta una sola vez, con el mensaje propuesto y el diff resumido.
 - `git push -u origin <rama>` y `gh pr create` con título y cuerpo según la guía del proyecto.
-- Espera el CI en segundo plano (`run_in_background`) con el script del proyecto, si existe, o con `gh pr checks <número> --watch`. No lo consultes en bucle.
+- Espera el CI en segundo plano (`run_in_background`) con el script del proyecto, si existe; si no, con `orquesta-espera-ci <número>` (sale 0 con el CI verde, 1 con fallas y 2 por tiempo). No lo consultes en bucle.
 - Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.
 
 ## 9. Cerrar
