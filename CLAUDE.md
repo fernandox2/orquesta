@@ -12,8 +12,8 @@ Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Or
 | `plugin/agents/`, `plugin/skills/`, `plugin/hooks/hooks.json` | Lo que Claude Code carga del plugin |
 | `plugin/extras/Explore.md` | El lector; un plugin no puede reemplazar al `Explore` integrado, así que `orquesta-configurar` lo copia a la cuenta |
 | `plugin/bin/` | Los comandos `orquesta-*`; entran al PATH del Bash de Claude |
-| `plugin/lib/orquesta_cuenta.py` | Copia estable y Explore, compartidos por `orquesta-configurar` y `orquesta-inicio` |
-| `plugin/shell/orquesta.zsh` | `tarea`, `cuota` y `limpiar` para la terminal; se carga desde la copia estable en `<cuenta>/orquesta/` |
+| `plugin/lib/orquesta_cuenta.py` | Copia estable (la lista de `bin/` que lleva está en `ARCHIVOS_ESTABLES`) y Explore, compartidos por `orquesta-configurar` y `orquesta-inicio` |
+| `plugin/shell/orquesta.zsh` | `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria` y `espera_ci` para la terminal; se carga desde la copia estable en `<cuenta>/orquesta/` |
 | `test/*.test.sh` | Las pruebas |
 
 ## Convenciones

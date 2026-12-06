@@ -7,7 +7,12 @@ import tempfile
 ARCHIVOS_ESTABLES = (
     "bin/orquesta-barra",
     "bin/orquesta-cuota",
+    "bin/orquesta-espera-ci",
+    "bin/orquesta-gasto",
     "bin/orquesta-limpiar",
+    "bin/orquesta-memoria",
+    "bin/orquesta-tareas",
+    "bin/orquesta-traspasar",
     "shell/orquesta.zsh",
 )
 EXPLORE_RELATIVO = "extras/Explore.md"
@@ -76,6 +81,8 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     for relativo in ARCHIVOS_ESTABLES:
         origen = os.path.join(raiz_plugin, relativo)
         destino = os.path.join(ruta_estable(cuenta), relativo)
+        if not os.path.isfile(origen):
+            continue
         contenido = leer_bytes(origen)
         if os.path.isfile(destino) and leer_bytes(destino) == contenido:
             continue

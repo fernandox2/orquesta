@@ -105,9 +105,47 @@ else
   fallos=$((fallos + 1))
 fi
 
+REGISTRO_MEMORIA="$TMP/registro-memoria"
+cat >"$PLUGIN/bin/orquesta-memoria" <<'FALSO'
+#!/bin/sh
+echo "$PWD $*" >"$REGISTRO_DE_MEMORIA"
+sleep 3
+FALSO
+chmod +x "$PLUGIN/bin/orquesta-memoria"
+export REGISTRO_DE_MEMORIA="$REGISTRO_MEMORIA"
+
+inicio_con startup >/dev/null
+sleep 0.5
+comprobar "sin memoria-central no se enlaza la memoria" "no" "$([ -e "$REGISTRO_MEMORIA" ] && echo si || echo no)"
+
+mkdir -p "$CUENTA/orquesta"
+echo "$HOME/.claude-central" >"$CUENTA/orquesta/memoria-central"
+for origen in clear compact; do inicio_con "$origen" >/dev/null; done
+sleep 0.5
+comprobar "con memoria-central, clear y compact no enlazan" "no" "$([ -e "$REGISTRO_MEMORIA" ] && echo si || echo no)"
+
+inicio_con_tiempo="$(python3 -c '
+import json, os, subprocess, sys, time
+entorno = dict(os.environ, CLAUDE_CONFIG_DIR=sys.argv[2])
+entrada = json.dumps({"source": "startup", "cwd": sys.argv[3]})
+inicio = time.time()
+proceso = subprocess.run([sys.argv[1]], input=entrada, capture_output=True, text=True, env=entorno)
+print(proceso.returncode, "rapido" if time.time() - inicio < 2 else "lento")
+' "$INICIO" "$CUENTA" "$CWD")"
+comprobar "startup con memoria-central sale con 0 sin esperar al enlace" "0 rapido" "$inicio_con_tiempo"
+registro_memoria_listo=no
+for intento in $(seq 1 50); do
+  [ -s "$REGISTRO_MEMORIA" ] && { registro_memoria_listo=si; break; }
+  sleep 0.1
+done
+comprobar "startup lanza el enlace silencioso de la memoria con el cwd de la sesión" "$CWD_FISICO enlazar --silencioso" \
+  "$([ "$registro_memoria_listo" = si ] && cat "$REGISTRO_MEMORIA")"
+rm -f "$CUENTA/orquesta/memoria-central"
+
 CONFIGURAR="$PLUGIN/bin/orquesta-configurar"
 CLAUDE_CONFIG_DIR="$CUENTA" "$CONFIGURAR" >/dev/null
 
+rm -f "$PLUGIN/bin/orquesta-gasto"
 printf '\n# versión nueva\n' >>"$PLUGIN/bin/orquesta-cuota"
 printf '\n# versión nueva\n' >>"$PLUGIN/shell/orquesta.zsh"
 printf '\nLínea nueva del lector.\n' >>"$PLUGIN/extras/Explore.md"

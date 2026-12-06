@@ -163,15 +163,27 @@ def imprimir_ruta_de(etiqueta):
     return 1
 
 
+def rutas_excluidas_de(argumentos):
+    if argumentos == ["--elegir"]:
+        return []
+    if len(argumentos) == 3 and argumentos[:2] == ["--elegir", "--excluir"]:
+        return [os.path.realpath(argumentos[2])]
+    return None
+
+
 def main(argumentos):
     if len(argumentos) == 2 and argumentos[0] == "--ruta":
         return imprimir_ruta_de(argumentos[1])
+    excluidas = rutas_excluidas_de(argumentos)
     ahora = time.time()
-    cuentas = [construir_cuenta(ruta, ahora) for ruta in listar_cuentas()]
+    rutas = [
+        ruta for ruta in listar_cuentas() if os.path.realpath(ruta) not in (excluidas or [])
+    ]
+    cuentas = [construir_cuenta(ruta, ahora) for ruta in rutas]
     with ThreadPoolExecutor(max_workers=max(1, len(cuentas))) as grupo:
         for cuenta, sesion in zip(cuentas, grupo.map(sesion_iniciada, [c["ruta"] for c in cuentas])):
             cuenta["sesion"] = sesion
-    if argumentos == ["--elegir"]:
+    if excluidas is not None:
         if not cuentas:
             print("cuota: no hay cuentas", file=sys.stderr)
             return 1
@@ -182,7 +194,7 @@ def main(argumentos):
         print(mejor["ruta"])
         return 0
     if argumentos:
-        print("uso: orquesta-cuota [--elegir | --ruta <etiqueta>]", file=sys.stderr)
+        print("uso: orquesta-cuota [--elegir [--excluir <ruta>] | --ruta <etiqueta>]", file=sys.stderr)
         return 2
     actual = cuenta_actual()
     for cuenta in cuentas:

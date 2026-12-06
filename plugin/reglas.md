@@ -35,7 +35,7 @@ Pasa `model` y `effort` en cada llamada al Agent, según esta tabla:
 
 ## Esfuerzo
 
-Base `high`. Invoca la skill `orquesta:a-fondo` antes de planear algo complejo o riesgoso, al buscar una causa raíz difícil, al revisar un diff riesgoso o al decidir arquitectura.
+Base `high`. Ante un pedido complejo o riesgoso, invoca la skill `orquesta:a-fondo` antes de responder, también si solo vas a pedir aclaraciones. Invócala además al buscar una causa raíz difícil, al revisar un diff riesgoso o al decidir arquitectura.
 
 ## Cuota
 

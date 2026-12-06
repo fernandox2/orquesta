@@ -93,10 +93,10 @@ contiene "simulacro dice qué haría con la limpieza" "$salida_simulacro" "se ha
 salida_primera="$(configurar "$CUENTA_VACIA")"
 echo "$salida_primera" | sed 's/^/     | /'
 
-for relativo in bin/orquesta-barra bin/orquesta-cuota bin/orquesta-limpiar shell/orquesta.zsh; do
+for relativo in bin/orquesta-barra bin/orquesta-cuota bin/orquesta-limpiar bin/orquesta-tareas bin/orquesta-traspasar shell/orquesta.zsh; do
   comprobar "copia estable de $relativo igual al plugin" "" "$(diff "$PLUGIN/$relativo" "$CUENTA_VACIA/orquesta/$relativo")"
 done
-for relativo in bin/orquesta-barra bin/orquesta-cuota bin/orquesta-limpiar; do
+for relativo in bin/orquesta-barra bin/orquesta-cuota bin/orquesta-limpiar bin/orquesta-tareas bin/orquesta-traspasar; do
   comprobar "copia estable de $relativo ejecutable" "si" "$([ -x "$CUENTA_VACIA/orquesta/$relativo" ] && echo si || echo no)"
 done
 comprobar "Explore copiado desde extras" "" "$(diff "$PLUGIN/extras/Explore.md" "$CUENTA_VACIA/agents/Explore.md")"

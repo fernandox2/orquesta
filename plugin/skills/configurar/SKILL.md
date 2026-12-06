@@ -10,7 +10,7 @@ Configura la cuenta actual para Orquesta. Un plugin no puede definir la barra de
 1. Corre `orquesta-configurar --simulacro $ARGUMENTS` y muestra el resultado tal cual.
 2. Explica en pocas líneas lo que cambiaría y los avisos, si los hay. Pregunta si aplicar, y espera la respuesta.
 3. Si acepta, corre `orquesta-configurar $ARGUMENTS`, sin `--simulacro`, y muestra el resultado.
-4. Dile que abra una terminal nueva para que carguen `tarea`, `cuota` y `limpiar`.
+4. Dile que abra una terminal nueva para que carguen `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria` y `espera_ci`.
 
 Dile también:
 - Cada cuenta de Claude Code (cada `CLAUDE_CONFIG_DIR`) instala el plugin y corre `/orquesta:configurar` por separado.

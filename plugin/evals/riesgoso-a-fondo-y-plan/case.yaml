@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: riesgoso-a-fondo-y-plan
+context:
+  scaffold_script: scaffold.sh

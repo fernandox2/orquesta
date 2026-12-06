@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+CARPETA_DE_BIN = os.path.dirname(os.path.realpath(__file__))
+CUOTA = os.path.join(CARPETA_DE_BIN, "orquesta-cuota")
+USO = (
+    "uso: orquesta-traspasar <nombre-worktree> [--a <etiqueta-cuenta>] "
+    "[--simulacro] [--con-destino]"
+)
+NOMBRE_VALIDO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class Fallo(Exception):
+    pass
+
+
+def cargar_cuota():
+    cargador = importlib.machinery.SourceFileLoader("orquesta_cuota_cli", CUOTA)
+    especificacion = importlib.util.spec_from_loader("orquesta_cuota_cli", cargador)
+    modulo = importlib.util.module_from_spec(especificacion)
+    cargador.exec_module(modulo)
+    return modulo
+
+
+def avisar(texto):
+    sys.stderr.buffer.write((texto + "\n").encode("utf-8"))
+    sys.stderr.buffer.flush()
+
+
+def leer_argumentos(argumentos):
+    opciones = {"nombre": None, "etiqueta": None, "simulacro": False, "con_destino": False}
+    pendientes = list(argumentos)
+    while pendientes:
+        actual = pendientes.pop(0)
+        if actual == "--simulacro":
+            opciones["simulacro"] = True
+        elif actual == "--con-destino":
+            opciones["con_destino"] = True
+        elif actual == "--a":
+            if not pendientes:
+                raise Fallo(USO)
+            opciones["etiqueta"] = pendientes.pop(0)
+        elif actual.startswith("-") or opciones["nombre"] is not None:
+            raise Fallo(USO)
+        else:
+            opciones["nombre"] = actual
+    if opciones["nombre"] is None:
+        raise Fallo(USO)
+    return opciones
+
+
+def ruta_del_worktree(nombre):
+    if not NOMBRE_VALIDO.match(nombre):
+        raise Fallo(
+            "traspasar: el nombre empieza con letra o número y solo admite letras, números, . _ -"
+        )
+    resultado = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True
+    )
+    if resultado.returncode != 0:
+        raise Fallo("traspasar: hay que estar dentro de un repo git")
+    comun = os.path.realpath(resultado.stdout.strip())
+    ruta = os.path.join(os.path.dirname(comun), ".claude", "worktrees", nombre)
+    if not os.path.isdir(ruta):
+        raise Fallo(f"traspasar: no existe el worktree {ruta}")
+    return os.path.realpath(ruta)
+
+
+def carpeta_de_proyecto(cuenta, ruta_del_worktree):
+    slug = re.sub(r"[^A-Za-z0-9]", "-", ruta_del_worktree)
+    return os.path.join(cuenta, "projects", slug)
+
+
+def conversacion_mas_reciente(carpeta):
+    candidatas = [
+        (os.path.getmtime(archivo), archivo)
+        for archivo in glob.glob(os.path.join(glob.escape(carpeta), "*.jsonl"))
+        if os.path.isfile(archivo)
+    ]
+    return max(candidatas) if candidatas else None
+
+
+def buscar_origen(cuentas, ruta):
+    origen = None
+    for cuenta in cuentas:
+        reciente = conversacion_mas_reciente(carpeta_de_proyecto(cuenta, ruta))
+        if reciente and (origen is None or reciente[0] > origen[0]):
+            origen = (reciente[0], cuenta, reciente[1])
+    if origen is None:
+        raise Fallo(f"traspasar: ninguna cuenta tiene conversaciones de {ruta}")
+    return origen[1], origen[2]
+
+
+def ruta_de_etiqueta(cuota, etiqueta):
+    for cuenta in cuota.listar_cuentas():
+        if cuota.etiqueta_de(cuenta) == etiqueta:
+            return cuenta
+    raise Fallo(f"traspasar: no hay una cuenta con la etiqueta {etiqueta}")
+
+
+def elegir_destino(origen):
+    resultado = subprocess.run(
+        [CUOTA, "--elegir", "--excluir", origen], stdout=subprocess.PIPE, text=True
+    )
+    destino = resultado.stdout.strip()
+    if resultado.returncode != 0 or not destino:
+        raise Fallo("traspasar: no hay otra cuenta con sesión a la que traspasar")
+    return destino
+
+
+def archivos_de_la_sesion(carpeta_origen, sesion):
+    archivos = [(os.path.join(carpeta_origen, sesion + ".jsonl"), sesion + ".jsonl")]
+    carpeta_de_sesion = os.path.join(carpeta_origen, sesion)
+    for raiz, _, nombres in os.walk(carpeta_de_sesion):
+        for nombre in nombres:
+            absoluta = os.path.join(raiz, nombre)
+            if os.path.isfile(absoluta) and not os.path.islink(absoluta):
+                archivos.append((absoluta, os.path.relpath(absoluta, carpeta_origen)))
+    return archivos
+
+
+def necesita_copia(origen, destino):
+    return not os.path.exists(destino) or os.path.getmtime(destino) < os.path.getmtime(origen)
+
+
+def copiar_atomico(origen, destino):
+    carpeta = os.path.dirname(destino)
+    os.makedirs(carpeta, exist_ok=True)
+    descriptor, temporal = tempfile.mkstemp(dir=carpeta, prefix=".orquesta-")
+    os.close(descriptor)
+    try:
+        shutil.copyfile(origen, temporal)
+        os.chmod(temporal, 0o600)
+        os.replace(temporal, destino)
+    except Exception:
+        if os.path.exists(temporal):
+            os.unlink(temporal)
+        raise
+
+
+def copiar_sesion(carpeta_origen, carpeta_destino, sesion, simulacro):
+    copiados = 0
+    for absoluta, relativa in archivos_de_la_sesion(carpeta_origen, sesion):
+        destino = os.path.join(carpeta_destino, relativa)
+        if not necesita_copia(absoluta, destino):
+            continue
+        copiados += 1
+        if not simulacro:
+            copiar_atomico(absoluta, destino)
+    return copiados
+
+
+def procesos_dentro_de(ruta):
+    try:
+        resultado = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    cwds = [linea[1:] for linea in resultado.stdout.splitlines() if linea.startswith("n")]
+    return any(cwd == ruta or cwd.startswith(ruta + os.sep) for cwd in cwds)
+
+
+def traspasar(opciones):
+    cuota = cargar_cuota()
+    ruta = ruta_del_worktree(opciones["nombre"])
+    cuentas = cuota.listar_cuentas()
+    origen, jsonl = buscar_origen(cuentas, ruta)
+    if opciones["etiqueta"]:
+        destino = ruta_de_etiqueta(cuota, opciones["etiqueta"])
+    else:
+        destino = elegir_destino(origen)
+    if os.path.realpath(destino) == os.path.realpath(origen):
+        raise Fallo(
+            f"traspasar: la conversación más reciente ya está en {cuota.etiqueta_de(origen)}"
+        )
+    sesion = os.path.basename(jsonl)[: -len(".jsonl")]
+    copiados = copiar_sesion(
+        os.path.dirname(jsonl), carpeta_de_proyecto(destino, ruta), sesion, opciones["simulacro"]
+    )
+    verbo = "se copiarían" if opciones["simulacro"] else "copiados"
+    avisar(
+        f"traspaso: {cuota.etiqueta_de(origen)} → {cuota.etiqueta_de(destino)}, "
+        f"sesión {sesion} ({verbo} {copiados} archivos)"
+    )
+    if procesos_dentro_de(ruta):
+        avisar(
+            "aviso: hay procesos en el worktree, la sesión anterior sigue abierta; "
+            "conviene cerrarla para no trabajar en las dos a la vez"
+        )
+    if opciones["con_destino"]:
+        print(destino)
+    print(sesion)
+
+
+def main(argumentos):
+    try:
+        traspasar(leer_argumentos(argumentos))
+    except Fallo as fallo:
+        avisar(str(fallo))
+        return 2 if str(fallo) == USO else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

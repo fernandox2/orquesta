@@ -42,6 +42,20 @@ def lanzar_limpieza(directorio):
     )
 
 
+def lanzar_enlace_de_memoria(directorio):
+    cuenta = cuenta_lib.cuenta_actual()
+    if not os.path.isfile(os.path.join(cuenta_lib.ruta_estable(cuenta), "memoria-central")):
+        return
+    subprocess.Popen(
+        [os.path.join(RAIZ_PLUGIN, "bin", "orquesta-memoria"), "enlazar", "--silencioso"],
+        cwd=directorio if directorio and os.path.isdir(directorio) else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def refrescar_copia_estable():
     cuenta = cuenta_lib.cuenta_actual()
     if not os.path.isdir(cuenta_lib.ruta_estable(cuenta)):
@@ -65,6 +79,7 @@ def main():
     intentar(imprimir_reglas)
     if origen == "startup":
         intentar(lanzar_limpieza, entrada.get("cwd"))
+        intentar(lanzar_enlace_de_memoria, entrada.get("cwd"))
         intentar(refrescar_copia_estable)
     return 0
 
