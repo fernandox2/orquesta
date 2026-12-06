@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+UMBRAL_SEMANAL = 90
+DIAS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+ANCHO_ETIQUETA = 10
+SEGUNDOS_DE_ESPERA_DE_SESION = 10
+MENSAJE_SIN_SESION = (
+    "ninguna cuenta tiene sesión iniciada: "
+    "claude auth login con la cuenta que quieras usar"
+)
+
+
+def listar_cuentas():
+    definidas = os.environ.get("ORQUESTA_CUENTAS")
+    if definidas:
+        return [ruta for ruta in definidas.split(":") if ruta]
+    principal = os.path.expanduser("~/.claude")
+    adicionales = sorted(
+        ruta for ruta in glob.glob(os.path.expanduser("~/.claude-*")) if os.path.isdir(ruta)
+    )
+    return [principal] + adicionales
+
+
+def etiqueta_de(ruta):
+    nombre = os.path.basename(ruta.rstrip("/"))
+    if nombre == ".claude":
+        return "cuenta1"
+    prefijo = ".claude-"
+    return nombre[len(prefijo):] if nombre.startswith(prefijo) else nombre
+
+
+def entorno_de_cuenta(ruta):
+    entorno = dict(os.environ)
+    if os.path.realpath(ruta) == os.path.realpath(os.path.expanduser("~/.claude")):
+        entorno.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        entorno["CLAUDE_CONFIG_DIR"] = ruta
+    return entorno
+
+
+def sesion_iniciada(ruta):
+    try:
+        resultado = subprocess.run(
+            ["claude", "auth", "status", "--json"],
+            env=entorno_de_cuenta(ruta),
+            capture_output=True,
+            text=True,
+            timeout=SEGUNDOS_DE_ESPERA_DE_SESION,
+        )
+        iniciada = json.loads(resultado.stdout).get("loggedIn")
+    except Exception:
+        return None
+    return iniciada if isinstance(iniciada, bool) else None
+
+
+def leer_cuota(ruta):
+    try:
+        with open(os.path.join(ruta, "orquesta-cuota.json")) as archivo:
+            contenido = json.load(archivo)
+    except Exception:
+        return None
+    return contenido if isinstance(contenido, dict) else None
+
+
+def uso_efectivo(ventana, ahora):
+    if not isinstance(ventana, dict):
+        return 0
+    reinicio = ventana.get("resets_at")
+    if isinstance(reinicio, (int, float)) and reinicio <= ahora:
+        return 0
+    porcentaje = ventana.get("used_percentage")
+    return porcentaje if isinstance(porcentaje, (int, float)) else 0
+
+
+def construir_cuenta(ruta, ahora):
+    cuota = leer_cuota(ruta)
+    cinco_horas = cuota.get("five_hour") if cuota else None
+    siete_dias = cuota.get("seven_day") if cuota else None
+    return {
+        "ruta": ruta,
+        "etiqueta": etiqueta_de(ruta),
+        "cuota": cuota,
+        "cinco_horas": uso_efectivo(cinco_horas, ahora),
+        "siete_dias": uso_efectivo(siete_dias, ahora),
+        "ventana_cinco_horas": cinco_horas,
+        "ventana_siete_dias": siete_dias,
+    }
+
+
+def clave_de_eleccion(posicion, cuenta):
+    sin_datos = cuenta["cuota"] is None
+    return (cuenta["cinco_horas"], cuenta["siete_dias"], sin_datos, posicion)
+
+
+def clave_con_semana_agotada(posicion, cuenta):
+    sin_datos = cuenta["cuota"] is None
+    return (cuenta["siete_dias"], cuenta["cinco_horas"], sin_datos, posicion)
+
+
+def elegir(cuentas):
+    if not cuentas:
+        return None
+    disponibles = [
+        (posicion, cuenta)
+        for posicion, cuenta in enumerate(cuentas)
+        if cuenta["siete_dias"] < UMBRAL_SEMANAL
+    ]
+    if disponibles:
+        return min(disponibles, key=lambda par: clave_de_eleccion(*par))[1]
+    return min(enumerate(cuentas), key=lambda par: clave_con_semana_agotada(*par))[1]
+
+
+def formatear_reinicio(ventana, con_dia, ahora):
+    reinicio = ventana.get("resets_at") if isinstance(ventana, dict) else None
+    if not isinstance(reinicio, (int, float)) or reinicio <= ahora:
+        return ""
+    momento = datetime.fromtimestamp(reinicio)
+    hora = momento.strftime("%H:%M")
+    return f" (↻ {DIAS[momento.weekday()]} {hora})" if con_dia else f" (↻ {hora})"
+
+
+def describir_ventana(nombre, ventana, uso, con_dia, ahora):
+    if not isinstance(ventana, dict):
+        return f"{nombre} —"
+    return f"{nombre} {int(round(uso))}%{formatear_reinicio(ventana, con_dia, ahora)}"
+
+
+def cuenta_actual():
+    definida = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return os.path.realpath(definida)
+
+
+def describir_cuenta(cuenta, ahora, actual):
+    marca = "* " if os.path.realpath(cuenta["ruta"]) == actual else "  "
+    etiqueta = marca + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
+    if cuenta["sesion"] is False:
+        return f"{etiqueta}sin sesión"
+    if cuenta["cuota"] is None:
+        return f"{etiqueta}sin datos"
+    cinco_horas = describir_ventana(
+        "5h", cuenta["ventana_cinco_horas"], cuenta["cinco_horas"], False, ahora
+    )
+    siete_dias = describir_ventana(
+        "7d", cuenta["ventana_siete_dias"], cuenta["siete_dias"], True, ahora
+    )
+    return f"{etiqueta}{cinco_horas} · {siete_dias}"
+
+
+def imprimir_ruta_de(etiqueta):
+    for ruta in listar_cuentas():
+        if etiqueta_de(ruta) == etiqueta:
+            print(ruta)
+            return 0
+    print(f"cuota: no hay una cuenta con la etiqueta {etiqueta}", file=sys.stderr)
+    return 1
+
+
+def main(argumentos):
+    if len(argumentos) == 2 and argumentos[0] == "--ruta":
+        return imprimir_ruta_de(argumentos[1])
+    ahora = time.time()
+    cuentas = [construir_cuenta(ruta, ahora) for ruta in listar_cuentas()]
+    with ThreadPoolExecutor(max_workers=max(1, len(cuentas))) as grupo:
+        for cuenta, sesion in zip(cuentas, grupo.map(sesion_iniciada, [c["ruta"] for c in cuentas])):
+            cuenta["sesion"] = sesion
+    if argumentos == ["--elegir"]:
+        if not cuentas:
+            print("cuota: no hay cuentas", file=sys.stderr)
+            return 1
+        mejor = elegir([cuenta for cuenta in cuentas if cuenta["sesion"] is not False])
+        if mejor is None:
+            print(MENSAJE_SIN_SESION, file=sys.stderr)
+            return 1
+        print(mejor["ruta"])
+        return 0
+    if argumentos:
+        print("uso: orquesta-cuota [--elegir | --ruta <etiqueta>]", file=sys.stderr)
+        return 2
+    actual = cuenta_actual()
+    for cuenta in cuentas:
+        sys.stdout.buffer.write((describir_cuenta(cuenta, ahora, actual) + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

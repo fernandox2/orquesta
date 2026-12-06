@@ -1,0 +1,145 @@
+#!/bin/bash
+set -u
+
+AQUI="$(cd "$(dirname "$0")/.." && pwd -P)"
+TMP="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$TMP"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+export ORQUESTA_ZSHRC="$HOME/.zshrc"
+
+PLUGIN="$TMP/plugin"
+cp -R "$AQUI/plugin" "$PLUGIN"
+INICIO="$PLUGIN/bin/orquesta-inicio"
+REGISTRO="$TMP/registro-limpieza"
+cat >"$PLUGIN/bin/orquesta-limpiar" <<'FALSO'
+#!/bin/sh
+echo "$PWD $*" >"$REGISTRO_DE_LIMPIEZA"
+sleep 3
+FALSO
+chmod +x "$PLUGIN/bin/orquesta-limpiar"
+export REGISTRO_DE_LIMPIEZA="$REGISTRO"
+
+CUENTA="$HOME/.claude-prueba"
+CUENTA_SIN_COPIA="$HOME/.claude-sin-copia"
+CWD="$TMP/proyecto"
+mkdir -p "$CUENTA" "$CUENTA_SIN_COPIA" "$CWD"
+CWD_FISICO="$(cd "$CWD" && pwd -P)"
+
+fallos=0
+
+comprobar() {
+  local descripcion="$1" esperado="$2" obtenido="$3"
+  if [ "$esperado" = "$obtenido" ]; then
+    echo "ok   $descripcion"
+  else
+    echo "FALLA $descripcion"
+    echo "  esperado: $esperado"
+    echo "  obtenido: $obtenido"
+    fallos=$((fallos + 1))
+  fi
+}
+
+inicio_con() {
+  printf '{"source":"%s","cwd":"%s"}' "$1" "$CWD" | CLAUDE_CONFIG_DIR="$CUENTA" "$INICIO"
+}
+
+esperar_registro() {
+  local intento
+  for intento in $(seq 1 50); do
+    [ -s "$REGISTRO" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+verificar_reglas() {
+  python3 -c '
+import json, sys
+salida = json.loads(sys.argv[1])
+reglas = open(sys.argv[2], encoding="utf-8").read()
+contexto = salida["hookSpecificOutput"]
+assert contexto["hookEventName"] == "SessionStart", contexto
+assert contexto["additionalContext"] == reglas
+assert 0 < len(contexto["additionalContext"]) < 10000, len(contexto["additionalContext"])
+assert contexto["additionalContext"].startswith("# Orquesta: reglas del director")
+' "$1" "$AQUI/plugin/reglas.md"
+}
+
+for origen in clear compact resume; do
+  salida="$(inicio_con "$origen"; echo "codigo=$?")"
+  if [ "$origen" = resume ]; then
+    comprobar "resume no imprime nada y sale con 0" "codigo=0" "$salida"
+  else
+    codigo="${salida##*codigo=}"
+    json="${salida%codigo=*}"
+    comprobar "$origen sale con 0" "0" "$codigo"
+    if verificar_reglas "$json"; then echo "ok   $origen imprime JSON válido con las reglas"; else echo "FALLA $origen: JSON o reglas inválidos"; fallos=$((fallos + 1)); fi
+  fi
+done
+sleep 0.5
+comprobar "la limpieza no se lanza en clear, compact ni resume" "no" "$([ -e "$REGISTRO" ] && echo si || echo no)"
+
+comprobar "origen desconocido no imprime nada" "" "$(inicio_con otro)"
+
+resultado_tiempo="$(python3 -c '
+import json, os, subprocess, sys, time
+entorno = dict(os.environ, CLAUDE_CONFIG_DIR=sys.argv[2])
+entrada = json.dumps({"source": "startup", "cwd": sys.argv[3]})
+inicio = time.time()
+proceso = subprocess.run([sys.argv[1]], input=entrada, capture_output=True, text=True, env=entorno)
+transcurrido = time.time() - inicio
+print(proceso.returncode, "rapido" if transcurrido < 2 else "lento")
+sys.stdout.write(proceso.stdout)
+' "$INICIO" "$CUENTA" "$CWD")"
+comprobar "startup sale con 0 sin esperar a la limpieza" "0 rapido" "$(printf '%s' "$resultado_tiempo" | head -n 1)"
+if verificar_reglas "$(printf '%s' "$resultado_tiempo" | tail -n +2)"; then echo "ok   startup imprime JSON válido con las reglas"; else echo "FALLA startup: JSON o reglas inválidos"; fallos=$((fallos + 1)); fi
+if esperar_registro; then
+  comprobar "startup lanza la limpieza silenciosa con el cwd de la sesión" "$CWD_FISICO --silencioso --cada 10" "$(cat "$REGISTRO")"
+else
+  echo "FALLA startup no lanzó la limpieza"
+  fallos=$((fallos + 1))
+fi
+
+CONFIGURAR="$PLUGIN/bin/orquesta-configurar"
+CLAUDE_CONFIG_DIR="$CUENTA" "$CONFIGURAR" >/dev/null
+
+printf '\n# versión nueva\n' >>"$PLUGIN/bin/orquesta-cuota"
+printf '\n# versión nueva\n' >>"$PLUGIN/shell/orquesta.zsh"
+printf '\nLínea nueva del lector.\n' >>"$PLUGIN/extras/Explore.md"
+inicio_con clear >/dev/null
+comprobar "clear no refresca la copia estable" "si" "$(cmp -s "$PLUGIN/bin/orquesta-cuota" "$CUENTA/orquesta/bin/orquesta-cuota" && echo no || echo si)"
+inicio_con startup >/dev/null
+comprobar "startup refresca bin/orquesta-cuota" "" "$(diff "$PLUGIN/bin/orquesta-cuota" "$CUENTA/orquesta/bin/orquesta-cuota")"
+comprobar "startup refresca shell/orquesta.zsh" "" "$(diff "$PLUGIN/shell/orquesta.zsh" "$CUENTA/orquesta/shell/orquesta.zsh")"
+comprobar "el refresco conserva el permiso de ejecución" "si" "$([ -x "$CUENTA/orquesta/bin/orquesta-cuota" ] && echo si || echo no)"
+comprobar "startup refresca el Explore sin tocar" "" "$(diff "$PLUGIN/extras/Explore.md" "$CUENTA/agents/Explore.md")"
+comprobar "el sha guardado sigue el del Explore nuevo" "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PLUGIN/extras/Explore.md")" \
+  "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["explore_sha256"])' "$CUENTA/orquesta/estado.json")"
+comprobar "sin archivos temporales sobrantes en la copia estable" "0" "$(find "$CUENTA/orquesta" "$CUENTA/agents" -name '.orquesta-*' | wc -l | tr -d ' ')"
+
+printf '\nmi ajuste\n' >>"$CUENTA/agents/Explore.md"
+cp "$CUENTA/agents/Explore.md" "$TMP/explore-del-usuario"
+printf '\nOtra línea nueva del lector.\n' >>"$PLUGIN/extras/Explore.md"
+inicio_con startup >/dev/null
+comprobar "un Explore modificado por el usuario no se pisa" "" "$(diff "$TMP/explore-del-usuario" "$CUENTA/agents/Explore.md")"
+
+CLAUDE_CONFIG_DIR="$CUENTA_SIN_COPIA" "$INICIO" <<<'{"source":"startup"}' >/dev/null
+comprobar "sin copia estable no se crea nada" "" "$(ls -A "$CUENTA_SIN_COPIA")"
+
+comprobar "stdin con JSON roto sale con 0 y sin salida" "codigo=0" "$(printf '{"source":' | "$INICIO"; echo "codigo=$?")"
+comprobar "stdin vacío sale con 0 y sin salida" "codigo=0" "$("$INICIO" </dev/null; echo "codigo=$?")"
+comprobar "stdin cerrado sale con 0" "0" "$("$INICIO" <&- >/dev/null 2>&1; echo $?)"
+comprobar "cwd inexistente no rompe el startup" "0" "$(printf '{"source":"startup","cwd":"%s/no-existe"}' "$TMP" | CLAUDE_CONFIG_DIR="$CUENTA_SIN_COPIA" "$INICIO" >/dev/null 2>&1; echo $?)"
+mv "$PLUGIN/reglas.md" "$PLUGIN/reglas.md.ausente"
+comprobar "sin reglas.md sale con 0" "codigo=0" "$(printf '{"source":"startup"}' | CLAUDE_CONFIG_DIR="$CUENTA_SIN_COPIA" "$INICIO" 2>/dev/null; echo "codigo=$?")"
+
+if [ "$fallos" -ne 0 ]; then
+  echo "$fallos prueba(s) fallaron"
+  exit 1
+fi
+echo "todas las pruebas pasaron"

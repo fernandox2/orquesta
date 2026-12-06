@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+ROJO = "\033[31m"
+AMARILLO = "\033[33m"
+REINICIO = "\033[0m"
+SEPARADOR = " │ "
+VENTANAS = ("five_hour", "seven_day")
+
+
+def obtener(datos, *claves):
+    actual = datos
+    for clave in claves:
+        if not isinstance(actual, dict):
+            return None
+        actual = actual.get(clave)
+    return actual
+
+
+def numero(valor):
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+        return None
+    return valor
+
+
+def parte_modelo(datos):
+    elementos = [obtener(datos, "model", "display_name"), obtener(datos, "effort", "level")]
+    return " · ".join(str(elemento) for elemento in elementos if elemento)
+
+
+def directorio_actual(datos):
+    return obtener(datos, "workspace", "current_dir") or datos.get("cwd")
+
+
+def rama_de_git(directorio):
+    if not directorio:
+        return None
+    try:
+        resultado = subprocess.run(
+            ["git", "-C", directorio, "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+    except Exception:
+        return None
+    return resultado.stdout.strip() or None
+
+
+def parte_lugar(datos):
+    directorio = directorio_actual(datos)
+    nombre = (
+        obtener(datos, "worktree", "name")
+        or obtener(datos, "workspace", "git_worktree")
+        or (os.path.basename(directorio.rstrip("/")) if directorio else None)
+    )
+    if not nombre:
+        return ""
+    rama = obtener(datos, "worktree", "branch") or rama_de_git(directorio)
+    return f"{nombre} ({rama})" if rama else nombre
+
+
+def parte_contexto(datos):
+    porcentaje = numero(obtener(datos, "context_window", "used_percentage"))
+    return "" if porcentaje is None else f"ctx {int(round(porcentaje))}%"
+
+
+def porcentaje_coloreado(porcentaje):
+    texto = f"{int(round(porcentaje))}%"
+    if porcentaje >= 85:
+        return f"{ROJO}{texto}{REINICIO}"
+    if porcentaje >= 70:
+        return f"{AMARILLO}{texto}{REINICIO}"
+    return texto
+
+
+def parte_cuota(datos):
+    cinco_horas = numero(obtener(datos, "rate_limits", "five_hour", "used_percentage"))
+    siete_dias = numero(obtener(datos, "rate_limits", "seven_day", "used_percentage"))
+    partes = []
+    if cinco_horas is not None:
+        texto = f"5h {porcentaje_coloreado(cinco_horas)}"
+        reinicio = numero(obtener(datos, "rate_limits", "five_hour", "resets_at"))
+        if reinicio is not None:
+            texto += f" ↻{datetime.fromtimestamp(reinicio).strftime('%H:%M')}"
+        partes.append(texto)
+    if siete_dias is not None:
+        partes.append(f"7d {porcentaje_coloreado(siete_dias)}")
+    return " · ".join(partes)
+
+
+def parte_pr(datos):
+    numero_pr = obtener(datos, "pr", "number")
+    return f"PR #{numero_pr}" if numero_pr is not None else ""
+
+
+def construir_linea(datos):
+    partes = []
+    for construir in (parte_modelo, parte_lugar, parte_contexto, parte_cuota, parte_pr):
+        try:
+            partes.append(construir(datos))
+        except Exception:
+            partes.append("")
+    return SEPARADOR.join(parte for parte in partes if parte)
+
+
+def directorio_de_configuracion():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def ventana_para_guardar(ventana):
+    return {
+        clave: ventana[clave]
+        for clave in ("used_percentage", "resets_at")
+        if clave in ventana
+    }
+
+
+def guardar_cuota(datos):
+    limites = datos.get("rate_limits")
+    if not isinstance(limites, dict):
+        return
+    ventanas = {
+        nombre: ventana_para_guardar(limites[nombre])
+        for nombre in VENTANAS
+        if isinstance(limites.get(nombre), dict)
+    }
+    if not ventanas:
+        return
+    ventanas["actualizado"] = int(time.time())
+    directorio = directorio_de_configuracion()
+    descriptor, temporal = tempfile.mkstemp(dir=directorio, prefix=".orquesta-cuota-")
+    try:
+        with os.fdopen(descriptor, "w") as archivo:
+            json.dump(ventanas, archivo)
+        os.replace(temporal, os.path.join(directorio, "orquesta-cuota.json"))
+    except Exception:
+        if os.path.exists(temporal):
+            os.unlink(temporal)
+        raise
+
+
+def main():
+    try:
+        datos = json.load(sys.stdin)
+    except Exception:
+        return 0
+    if not isinstance(datos, dict):
+        return 0
+    linea = construir_linea(datos)
+    try:
+        guardar_cuota(datos)
+    except Exception:
+        pass
+    if linea:
+        sys.stdout.buffer.write((linea + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

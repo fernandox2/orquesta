@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+MENSAJE = (
+    "Orquesta: {ruta} está en el checkout principal de {principal}, que comparten "
+    "otras sesiones. Crea o entra al worktree de esta tarea (EnterWorktree) y "
+    "repite la edición ahí. Si en este repo se trabaja directo: "
+    "git config orquesta.directo true"
+)
+
+
+def git(directorio, *argumentos):
+    return subprocess.run(
+        ["git", "-C", directorio, *argumentos],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def ruta_del_archivo(entrada):
+    herramienta = entrada.get("tool_input") or {}
+    ruta = herramienta.get("file_path") or herramienta.get("notebook_path")
+    if not ruta:
+        return None
+    if not os.path.isabs(ruta):
+        ruta = os.path.join(entrada.get("cwd") or os.getcwd(), ruta)
+    return os.path.realpath(ruta)
+
+
+def directorio_existente_mas_cercano(ruta):
+    actual = ruta
+    while not os.path.isdir(actual):
+        padre = os.path.dirname(actual)
+        if padre == actual:
+            return None
+        actual = padre
+    return actual
+
+
+def raiz_del_repo(directorio):
+    resultado = git(directorio, "rev-parse", "--show-toplevel")
+    if resultado.returncode != 0:
+        return None
+    return os.path.realpath(resultado.stdout.strip())
+
+
+def es_worktree_enlazado(raiz):
+    directorio_git = git(raiz, "rev-parse", "--absolute-git-dir")
+    directorio_comun = git(raiz, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return os.path.realpath(directorio_git.stdout.strip()) != os.path.realpath(
+        directorio_comun.stdout.strip()
+    )
+
+
+def trabaja_directo(raiz):
+    return git(raiz, "config", "--get", "orquesta.directo").stdout.strip() == "true"
+
+
+def tiene_origin(raiz):
+    return git(raiz, "remote", "get-url", "origin").returncode == 0
+
+
+def esta_ignorado(raiz, ruta):
+    return git(raiz, "check-ignore", "-q", "--", ruta).returncode != 1
+
+
+def debe_bloquear(entrada):
+    ruta = ruta_del_archivo(entrada)
+    if ruta is None:
+        return None
+    directorio = directorio_existente_mas_cercano(ruta)
+    if directorio is None:
+        return None
+    raiz = raiz_del_repo(directorio)
+    if raiz is None or es_worktree_enlazado(raiz):
+        return None
+    if trabaja_directo(raiz) or not tiene_origin(raiz) or esta_ignorado(raiz, ruta):
+        return None
+    return MENSAJE.format(ruta=ruta, principal=raiz)
+
+
+def main():
+    try:
+        mensaje = debe_bloquear(json.load(sys.stdin))
+    except Exception:
+        return 0
+    if mensaje is None:
+        return 0
+    print(mensaje, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

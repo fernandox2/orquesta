@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
+
+import orquesta_cuenta as cuenta_lib  # noqa: E402
+
+MARCADOR_ORQUESTA = "orquesta"
+EFECTO_MODELO = "claude-opus-5-5"
+OPCIONES = ("--simulacro", "--limpieza-automatica", "--sin-explore", "--barra", "--quitar")
+USO = "uso: orquesta-configurar [--simulacro] [--limpieza-automatica] [--sin-explore] [--barra] [--quitar]"
+PATRON_RUTA_DE_ZSH = re.compile(r'[^\s"\']*orquesta\.zsh')
+
+
+class Contexto:
+    def __init__(self, cuenta, zshrc, opciones):
+        self.cuenta = cuenta
+        self.zshrc = zshrc
+        self.aplicar = "--simulacro" not in opciones
+        self.opciones = opciones
+        self.acciones = []
+        self.avisos = []
+
+    def registrar(self, texto):
+        self.acciones.append(texto)
+
+    def avisar(self, texto):
+        self.avisos.append(texto)
+
+
+def comando_de_barra(cuenta):
+    return f'"{cuenta_lib.ruta_estable(cuenta)}/bin/orquesta-barra"'
+
+
+def linea_de_zshrc(cuenta):
+    ruta = f"{cuenta_lib.ruta_estable(cuenta)}/shell/orquesta.zsh"
+    return f'[ -f "{ruta}" ] && source "{ruta}"'
+
+
+def leer_texto(ruta):
+    with open(ruta, encoding="utf-8") as archivo:
+        return archivo.read()
+
+
+def agregar_linea(ruta, linea):
+    if not os.path.exists(ruta):
+        cuenta_lib.escribir_atomico(ruta, linea + "\n")
+        return
+    texto = leer_texto(ruta)
+    separador = "" if texto.endswith("\n") or not texto else "\n"
+    cuenta_lib.escribir_atomico(ruta, f"{texto}{separador}\n{linea}\n")
+
+
+def quitar_lineas(ruta, predicado, borrar_si_queda_vacio=False):
+    if not os.path.exists(ruta):
+        return False
+    renglones = leer_texto(ruta).split("\n")
+    posiciones = [i for i, renglon in enumerate(renglones) if predicado(renglon)]
+    if not posiciones:
+        return False
+    for posicion in reversed(posiciones):
+        del renglones[posicion]
+        if posicion > 0 and renglones[posicion - 1] == "" and posicion == len(renglones) - 1:
+            del renglones[posicion - 1]
+    texto = "\n".join(renglones)
+    if borrar_si_queda_vacio and not texto.strip():
+        os.unlink(ruta)
+    else:
+        cuenta_lib.escribir_atomico(ruta, texto)
+    return True
+
+
+def ruta_cargada_por(renglon):
+    carga = "source" in renglon or renglon.lstrip().startswith(". ")
+    if renglon.lstrip().startswith("#") or not carga:
+        return None
+    coincidencias = PATRON_RUTA_DE_ZSH.findall(renglon)
+    if not coincidencias:
+        return None
+    return os.path.expandvars(os.path.expanduser(coincidencias[-1]))
+
+
+def es_carga_obsoleta(renglon):
+    ruta = ruta_cargada_por(renglon)
+    return (
+        ruta is not None
+        and ruta.endswith("/orquesta/shell/orquesta.zsh")
+        and not os.path.exists(ruta)
+    )
+
+
+def configurar_zshrc(ctx):
+    nuestra = linea_de_zshrc(ctx.cuenta)
+    renglones = leer_texto(ctx.zshrc).split("\n") if os.path.exists(ctx.zshrc) else []
+    if any(renglon.strip() == nuestra for renglon in renglones):
+        return
+    obsoletas = [i for i, renglon in enumerate(renglones) if es_carga_obsoleta(renglon)]
+    if obsoletas:
+        ctx.registrar("zshrc: línea que cargaba un orquesta.zsh inexistente, reemplazada")
+        if ctx.aplicar:
+            renglones[obsoletas[0]] = nuestra
+            for posicion in reversed(obsoletas[1:]):
+                del renglones[posicion]
+            cuenta_lib.escribir_atomico(ctx.zshrc, "\n".join(renglones))
+        return
+    if any(ruta_cargada_por(renglon) is not None for renglon in renglones):
+        return
+    ctx.registrar("zshrc: línea que carga las funciones tarea, cuota y limpiar, agregada")
+    if ctx.aplicar:
+        agregar_linea(ctx.zshrc, nuestra)
+
+
+def configurar_copia_estable(ctx):
+    existia = os.path.isdir(cuenta_lib.ruta_estable(ctx.cuenta))
+    cambiados = cuenta_lib.sincronizar_copia_estable(RAIZ_PLUGIN, ctx.cuenta, ctx.aplicar)
+    if not cambiados:
+        return
+    verbo = "actualizada" if existia else "creada"
+    ctx.registrar(f"copia estable {verbo} en {cuenta_lib.ruta_estable(ctx.cuenta)}")
+    if ctx.aplicar and not os.path.exists(os.path.join(cuenta_lib.ruta_estable(ctx.cuenta), "estado.json")):
+        cuenta_lib.guardar_estado(ctx.cuenta, {})
+
+
+def apunta_a_orquesta(enlace):
+    return "/orquesta/" in os.path.realpath(enlace)
+
+
+def explore_es_nuestro(cuenta):
+    destino = cuenta_lib.ruta_explore(cuenta)
+    if os.path.islink(destino):
+        return apunta_a_orquesta(destino)
+    if cuenta_lib.explore_es_copia_sin_tocar(cuenta):
+        return True
+    origen = os.path.join(RAIZ_PLUGIN, cuenta_lib.EXPLORE_RELATIVO)
+    return os.path.isfile(destino) and cuenta_lib.sha256_de(destino) == cuenta_lib.sha256_de(origen)
+
+
+def configurar_explore(ctx):
+    if "--sin-explore" in ctx.opciones:
+        return
+    destino = cuenta_lib.ruta_explore(ctx.cuenta)
+    origen = os.path.join(RAIZ_PLUGIN, cuenta_lib.EXPLORE_RELATIVO)
+    if not os.path.lexists(destino):
+        ctx.registrar(f"Explore copiado a {destino}")
+    elif not explore_es_nuestro(ctx.cuenta):
+        ctx.avisar(f"{destino} ya existe y no es nuestro: no se toca (--sin-explore para no volver a avisar)")
+        return
+    elif os.path.islink(destino):
+        ctx.registrar(f"Explore: enlace anterior reemplazado por una copia en {destino}")
+        if ctx.aplicar:
+            os.unlink(destino)
+    elif cuenta_lib.sha256_de(destino) == cuenta_lib.sha256_de(origen):
+        estado = cuenta_lib.leer_estado(ctx.cuenta)
+        if estado.get(cuenta_lib.CLAVE_SHA_EXPLORE) != cuenta_lib.sha256_de(origen) and ctx.aplicar:
+            estado[cuenta_lib.CLAVE_SHA_EXPLORE] = cuenta_lib.sha256_de(origen)
+            cuenta_lib.guardar_estado(ctx.cuenta, estado)
+        return
+    else:
+        ctx.registrar(f"Explore actualizado en {destino}")
+    if ctx.aplicar:
+        cuenta_lib.instalar_explore(RAIZ_PLUGIN, ctx.cuenta)
+
+
+def cargar_ajustes(ruta, ctx):
+    if not os.path.exists(ruta):
+        return {}
+    try:
+        ajustes = json.loads(leer_texto(ruta))
+    except ValueError:
+        ctx.avisar(f"{ruta} no es JSON válido: no se toca")
+        return None
+    if not isinstance(ajustes, dict):
+        ctx.avisar(f"{ruta} no es un objeto JSON: no se toca")
+        return None
+    return ajustes
+
+
+def guardar_ajustes(ruta, ajustes):
+    respaldo = ruta + ".orquesta.bak"
+    if os.path.exists(ruta) and not os.path.exists(respaldo):
+        shutil.copy2(ruta, respaldo)
+    cuenta_lib.escribir_atomico(ruta, json.dumps(ajustes, indent=2, ensure_ascii=False) + "\n")
+
+
+def comando_de(existente):
+    return str(existente.get("command", "")) if isinstance(existente, dict) else ""
+
+
+def mezclar_barra(ajustes, ctx, hechos):
+    existente = ajustes.get("statusLine")
+    nuestra = {"type": "command", "command": comando_de_barra(ctx.cuenta)}
+    es_nuestra = MARCADOR_ORQUESTA in comando_de(existente)
+    if existente is None or es_nuestra or "--barra" in ctx.opciones:
+        if existente != nuestra:
+            ajustes["statusLine"] = nuestra
+            hechos.append("settings.json: barra de estado de Orquesta")
+    else:
+        ctx.avisar("settings.json ya tiene otra statusLine: no se toca (--barra para reemplazarla)")
+
+
+def mezclar_modelo(ajustes, hechos):
+    configuracion = ajustes.setdefault("modelSettings", {})
+    del_modelo = configuracion.setdefault(EFECTO_MODELO, {})
+    if "effortLevel" not in del_modelo:
+        del_modelo["effortLevel"] = "high"
+        hechos.append(f"settings.json: esfuerzo high para {EFECTO_MODELO}")
+    if "model" not in ajustes:
+        ajustes["model"] = "opus"
+        hechos.append("settings.json: modelo opus")
+
+
+def quitar_barra(ajustes, ctx, hechos):
+    existente = ajustes.get("statusLine")
+    if MARCADOR_ORQUESTA in comando_de(existente):
+        del ajustes["statusLine"]
+        hechos.append("settings.json: barra de estado quitada")
+
+
+def procesar_ajustes(ctx, transformar):
+    ruta = os.path.join(ctx.cuenta, "settings.json")
+    ajustes = cargar_ajustes(ruta, ctx)
+    if ajustes is None:
+        return
+    original = copy.deepcopy(ajustes)
+    hechos = []
+    try:
+        transformar(ajustes, ctx, hechos)
+    except (TypeError, AttributeError):
+        ctx.avisar(f"{ruta} tiene una estructura inesperada: no se toca")
+        return
+    if ajustes == original:
+        return
+    for hecho in hechos:
+        ctx.registrar(hecho)
+    if ctx.aplicar:
+        guardar_ajustes(ruta, ajustes)
+
+
+def configurar_ajustes(ctx):
+    def transformar(ajustes, contexto, hechos):
+        mezclar_barra(ajustes, contexto, hechos)
+        mezclar_modelo(ajustes, hechos)
+
+    procesar_ajustes(ctx, transformar)
+
+
+def limpieza_global_activada():
+    resultado = subprocess.run(
+        ["git", "config", "--global", "--type=bool", "--get", "orquesta.limpieza"],
+        capture_output=True,
+        text=True,
+    )
+    return resultado.stdout.strip() == "true"
+
+
+def configurar_limpieza_automatica(ctx):
+    if "--limpieza-automatica" not in ctx.opciones or limpieza_global_activada():
+        return
+    ctx.registrar("git: orquesta.limpieza true en la config global")
+    if ctx.aplicar:
+        subprocess.run(["git", "config", "--global", "orquesta.limpieza", "true"], check=True)
+
+
+def quitar_explore(ctx):
+    destino = cuenta_lib.ruta_explore(ctx.cuenta)
+    if not os.path.lexists(destino) or not explore_es_nuestro(ctx.cuenta):
+        return
+    ctx.registrar(f"Explore quitado de {destino}")
+    if ctx.aplicar:
+        os.unlink(destino)
+
+
+def quitar_linea_de_zshrc(ctx):
+    nuestra = linea_de_zshrc(ctx.cuenta)
+    if not os.path.exists(ctx.zshrc):
+        return
+    if not any(renglon.strip() == nuestra for renglon in leer_texto(ctx.zshrc).split("\n")):
+        return
+    ctx.registrar("zshrc: línea quitada")
+    if ctx.aplicar:
+        quitar_lineas(ctx.zshrc, lambda renglon: renglon.strip() == nuestra)
+
+
+def quitar_copia_estable(ctx):
+    carpeta = cuenta_lib.ruta_estable(ctx.cuenta)
+    if not os.path.isdir(carpeta) or os.path.islink(carpeta):
+        return
+    ctx.registrar(f"copia estable {carpeta} borrada")
+    if ctx.aplicar:
+        shutil.rmtree(carpeta)
+
+
+def quitar_todo(ctx):
+    quitar_explore(ctx)
+    procesar_ajustes(ctx, quitar_barra)
+    quitar_linea_de_zshrc(ctx)
+    quitar_copia_estable(ctx)
+    ajustes = cargar_ajustes(os.path.join(ctx.cuenta, "settings.json"), Contexto(ctx.cuenta, ctx.zshrc, ()))
+    if ajustes and ("model" in ajustes or EFECTO_MODELO in (ajustes.get("modelSettings") or {})):
+        ctx.avisar("model y effortLevel siguen en settings.json: quítalos a mano si quieres")
+    ctx.avisar("la limpieza automática, si la activaste, se quita con: git config --global --unset orquesta.limpieza")
+
+
+def configurar_todo(ctx):
+    configurar_copia_estable(ctx)
+    configurar_explore(ctx)
+    configurar_ajustes(ctx)
+    configurar_zshrc(ctx)
+    configurar_limpieza_automatica(ctx)
+
+
+def zshrc():
+    return os.environ.get("ORQUESTA_ZSHRC") or os.path.expanduser("~/.zshrc")
+
+
+def main(argumentos):
+    if any(opcion not in OPCIONES for opcion in argumentos):
+        print(USO, file=sys.stderr)
+        return 2
+    if "--quitar" in argumentos and set(argumentos) - {"--quitar", "--simulacro"}:
+        print(USO, file=sys.stderr)
+        return 2
+    ctx = Contexto(cuenta_lib.cuenta_actual(), zshrc(), tuple(argumentos))
+    if not ctx.aplicar:
+        print("simulacro: no se cambia nada")
+    if "--quitar" in argumentos:
+        quitar_todo(ctx)
+    else:
+        configurar_todo(ctx)
+    prefijo = "se haría: " if not ctx.aplicar else ""
+    for accion in ctx.acciones:
+        print(f"{prefijo}{accion}")
+    if not ctx.acciones:
+        print("sin cambios")
+    for aviso in ctx.avisos:
+        print(f"aviso: {aviso}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,47 @@
+name: Pruebas
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar lsof y zsh
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y lsof zsh
+
+      - name: Pruebas
+        run: for t in test/*.test.sh; do bash "$t" || exit 1; done
+
+      - name: Sintaxis de zsh
+        run: if command -v zsh >/dev/null; then zsh -n plugin/shell/orquesta.zsh; fi
+
+      - name: Instalar Claude Code
+        if: matrix.os == 'ubuntu-latest'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Validar el marketplace y el plugin
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          claude plugin validate .
+          claude plugin validate plugin
+
+  todo-verde:
+    needs: pruebas
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comprobar el resultado de la matriz
+        run: test "${{ needs.pruebas.result }}" = success

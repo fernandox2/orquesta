@@ -1,0 +1,14 @@
+{
+  "name": "orquesta",
+  "description": "Marketplace de Orquesta, un método de trabajo para Claude Code.",
+  "owner": {
+    "name": "fernandox2"
+  },
+  "plugins": [
+    {
+      "name": "orquesta",
+      "source": "./plugin",
+      "description": "Método de trabajo para Claude Code: Opus dirige, Sonnet implementa y Haiku lee, con un worktree por cambio y limpieza de lo ya fusionado."
+    }
+  ]
+}
