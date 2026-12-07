@@ -103,12 +103,16 @@ REPO_CLAUDE="$TMP/repo-claude"
 git init -q -b main "$REPO_CLAUDE"
 git -C "$REPO_CLAUDE" config orquesta.modo claude
 git -C "$REPO_MIXTO" config orquesta.modo mixto
+REPO_MIXTO_MAYUSCULA="$TMP/repo-mixto-mayuscula"
+git init -q -b main "$REPO_MIXTO_MAYUSCULA"
+git -C "$REPO_MIXTO_MAYUSCULA" config orquesta.modo Mixto
 
 inicio_en() {
   printf '{"source":"clear","cwd":"%s"}' "$1" | CLAUDE_CONFIG_DIR="$CUENTA" "$INICIO"
 }
 
 if verificar_reglas_de_codex "$(inicio_en "$REPO_MIXTO")"; then echo "ok   en modo mixto suma las reglas de Codex y queda bajo 10.000 caracteres"; else echo "FALLA modo mixto sin las reglas de Codex"; fallos=$((fallos + 1)); fi
+if verificar_reglas_de_codex "$(inicio_en "$REPO_MIXTO_MAYUSCULA")"; then echo "ok   el modo Mixto con mayúscula también suma las reglas de Codex"; else echo "FALLA modo Mixto con mayúscula sin las reglas de Codex"; fallos=$((fallos + 1)); fi
 if verificar_reglas "$(inicio_en "$REPO_CLAUDE")"; then echo "ok   en modo claude solo van las reglas del director"; else echo "FALLA modo claude con reglas de más"; fallos=$((fallos + 1)); fi
 if verificar_reglas "$(inicio_en "$CWD")"; then echo "ok   sin configuración solo van las reglas del director"; else echo "FALLA sin configuración con reglas de más"; fallos=$((fallos + 1)); fi
 if verificar_reglas "$(inicio_en "$TMP/no-existe")"; then echo "ok   con un cwd inexistente solo van las reglas del director"; else echo "FALLA cwd inexistente"; fallos=$((fallos + 1)); fi
