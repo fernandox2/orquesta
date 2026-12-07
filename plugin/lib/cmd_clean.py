@@ -9,9 +9,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from cmd_tasks import worktree_entries
-from orquesta_platform import in_use, native_path, pid_alive, same_path, which
-from orquesta_registro import RAZON_DE_BLOQUEO, SUFIJO_APARTE, config_value, env_value
+from orquesta_platform import IS_WINDOWS, WorktreeRestoreError, in_use, native_path, pid_alive, processes_using_many, same_path, which
+from orquesta_registro import RAZON_DE_BLOQUEO, SUFIJO_APARTE, config_value, env_value, list_worktrees
 
 RAMAS_PROTEGIDAS_FIJAS = {"main", "master", "develop", "staging"}
 MINUTOS_LOCK_VENCIDO = 30
@@ -126,6 +125,7 @@ class Cleanup:
         self.docker = which("docker")
         self.docker_ready = None
         self.aviso_uso_dado = False
+        self.uso = None
         self.worktrees_borrados = 0
         self.ramas_locales_borradas = 0
         self.ramas_remotas_borradas = 0
@@ -139,8 +139,7 @@ class Cleanup:
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def worktrees(self):
-        result = self.git("worktree", "list", "--porcelain", "-z")
-        return worktree_entries(result.stdout) if result.returncode == 0 else []
+        return list_worktrees(self.ejecutable_git, self.principal) or []
 
     def informar(self, mensaje):
         if not self.args.quiet:
@@ -218,7 +217,12 @@ class Cleanup:
     def listo_para_borrar(self, ruta, descripcion, rama=None):
         detalle = f"{ruta} (branch {rama})" if rama else ruta
         try:
-            ocupada = in_use(ruta)
+            if IS_WINDOWS:
+                ocupada = None if self.args.dry_run else in_use(ruta)
+            else:
+                ocupada = None if self.uso is None else bool(self.uso[ruta])
+        except WorktreeRestoreError:
+            raise
         except OSError as error:
             self.error(f"could not check worktree use for {ruta}: {error}")
             return False
@@ -260,7 +264,8 @@ class Cleanup:
             if result.returncode != 0:
                 self.error(f"could not unlock worktree {ruta}: {result.stderr.strip()}")
                 return
-        result = self.git("worktree", "remove", "--", ruta)
+        flags = ("--force",) if aparte else ()
+        result = self.git("worktree", "remove", *flags, "--", ruta)
         if result.returncode != 0:
             if motivo is not None and os.path.isdir(ruta):
                 self.git("worktree", "lock", "--reason", motivo, "--", ruta)
@@ -283,8 +288,7 @@ class Cleanup:
             tarea = ruta[:-len(SUFIJO_APARTE)]
             if any(same_path(tarea, worktree) for worktree in todos) or self.codex_corriendo_en(ruta):
                 return
-            if self.listo_para_borrar(ruta, "orphaned comparison"):
-                self.borrar_worktree(ruta, None, motivo, aparte=True)
+            self.borrar_worktree(ruta, None, motivo, aparte=True)
             return
         if not rama or "detached" in entrada or (motivo is not None and not lock_de_sesion_vencida(motivo)):
             self.informar(f"Worktree {ruta} is detached or locked. Keeping it")
@@ -392,6 +396,7 @@ class Cleanup:
             self.git("worktree", "prune")
         worktrees = self.worktrees()
         todos = [entrada["worktree"] for entrada in worktrees]
+        self.uso = processes_using_many(todos[1:])
         for entrada in worktrees[1:]:
             self.evaluar_worktree(entrada, todos)
         self.borrar_ramas_locales_sin_worktree()
@@ -414,8 +419,7 @@ def main(argv):
     if not ejecutable_git:
         print("orquesta clean: git not found", file=sys.stderr)
         return 1
-    result = run([ejecutable_git, "worktree", "list", "--porcelain", "-z"])
-    worktrees = worktree_entries(result.stdout) if result.returncode == 0 else []
+    worktrees = list_worktrees(ejecutable_git)
     if not worktrees:
         print("orquesta clean: run this command inside a Git repository", file=sys.stderr)
         return 1

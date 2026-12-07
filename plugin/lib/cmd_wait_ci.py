@@ -26,7 +26,7 @@ def leer_argumentos(argumentos):
         except ValueError:
             return None
         resto = resto[2:]
-    if not all(math.isfinite(opciones[key]) and opciones[key] >= 0 for key in ("intervalo", "max_min")):
+    if not math.isfinite(opciones["intervalo"]) or not opciones["intervalo"] >= 0 or not opciones["max_min"] >= 0:
         return None
     return opciones
 

@@ -3,8 +3,8 @@ import os
 import subprocess
 import sys
 
-from orquesta_platform import in_use, native_path, which
-from orquesta_registro import SUFIJO_APARTE, env_value
+from orquesta_platform import processes_using_many, which
+from orquesta_registro import SUFIJO_APARTE, env_value, list_worktrees
 
 USO = "usage: orquesta tasks [--json]"
 SIN_DATO = "—"
@@ -27,27 +27,14 @@ def git(argumentos, cwd=None):
     return resultado.stdout.strip() if resultado.returncode == 0 else None
 
 
-def worktree_entries(salida):
-    worktrees = []
-    for bloque in salida.split("\0\0"):
-        campos = {}
-        for campo in bloque.split("\0"):
-            clave, _, valor = campo.partition(" ")
-            if clave:
-                campos[clave] = valor
-        if "worktree" in campos:
-            campos["worktree"] = native_path(campos["worktree"])
-            worktrees.append(campos)
-    return worktrees
-
-
 def listar_worktrees():
-    salida = git(["worktree", "list", "--porcelain", "-z"])
-    if salida is None:
+    executable = which("git")
+    entries = list_worktrees(executable) if executable else None
+    if entries is None:
         return None
     return [
         {"ruta": entrada["worktree"], "rama": entrada.get("branch", "")[len("refs/heads/"):] or None}
-        for entrada in worktree_entries(salida)[1:]
+        for entrada in entries[1:]
         if not entrada["worktree"].endswith(SUFIJO_APARTE)
     ]
 
@@ -125,14 +112,7 @@ def estado_del_ci(pr):
     return "green" if valores else None
 
 
-def en_uso(ruta):
-    try:
-        return in_use(ruta)
-    except OSError:
-        return None
-
-
-def construir_fila(worktree, base, prs):
+def construir_fila(worktree, base, prs, uso):
     ruta = worktree["ruta"]
     existe = os.path.isdir(ruta)
     fila = {
@@ -143,7 +123,7 @@ def construir_fila(worktree, base, prs):
         "adelante": commits_por_delante(ruta, base) if existe else None,
         "pr": None,
         "ci": None,
-        "en_uso": en_uso(ruta) if existe else None,
+        "en_uso": bool(uso[ruta]) if existe and uso is not None else None,
     }
     pr = pr_de_la_rama(prs, worktree["rama"]) if prs is not None and worktree["rama"] else None
     if pr:
@@ -194,7 +174,8 @@ def main(argumentos):
         return 1
     base = base_de_comparacion()
     prs = consultar_prs()
-    filas = [construir_fila(worktree, base, prs) for worktree in worktrees]
+    uso = processes_using_many(worktree["ruta"] for worktree in worktrees)
+    filas = [construir_fila(worktree, base, prs, uso) for worktree in worktrees]
     if argumentos == ["--json"]:
         print(json.dumps(filas, ensure_ascii=False, indent=2))
     elif not filas:

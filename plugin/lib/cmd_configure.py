@@ -1,5 +1,4 @@
 import copy
-import json
 import os
 import re
 import shutil
@@ -102,13 +101,13 @@ def es_carga_obsoleta(renglon):
 def configure_user_path(ctx, remove=False):
     carpeta = os.path.join(cuenta_lib.ruta_estable(ctx.cuenta), "bin")
     change = user_path_remove if remove else user_path_add
-    if not ctx.aplicar or change(carpeta):
+    if change(carpeta, dry_run=not ctx.aplicar):
         if remove:
             ctx.registrar(f"User PATH: remove {carpeta}")
         else:
             ctx.registrar(f"User PATH: add {carpeta}")
-    if not remove:
-        ctx.avisar("New terminals can run orquesta")
+            if ctx.aplicar:
+                ctx.avisar("New terminals can run orquesta")
 
 
 def configurar_shell_rc(ctx):
@@ -190,7 +189,7 @@ def cargar_ajustes(ruta, ctx):
     if not os.path.exists(ruta):
         return {}
     try:
-        ajustes = json.loads(leer_texto(ruta))
+        ajustes = cuenta_lib.leer_ajustes(ruta)
     except ValueError:
         ctx.avisar(f"{ruta} contains invalid JSON")
         return None
@@ -200,18 +199,13 @@ def cargar_ajustes(ruta, ctx):
     return ajustes
 
 
-def guardar_ajustes(ruta, ajustes):
-    respaldo = ruta + ".orquesta.bak"
-    if os.path.exists(ruta) and not os.path.exists(respaldo):
-        shutil.copy2(ruta, respaldo)
-    cuenta_lib.escribir_atomico(ruta, json.dumps(ajustes, indent=2, ensure_ascii=False) + "\n")
-
-
 def comando_de(existente):
     return str(existente.get("command", "")) if isinstance(existente, dict) else ""
 
 
 def mezclar_barra(ajustes, ctx, hechos):
+    if ctx.aplicar and not cuenta_lib.stable_launcher_installed(ctx.cuenta):
+        return False
     if cuenta_lib.migrate_statusline(ajustes, ctx.cuenta):
         hechos.append("settings.json: migrated Orquesta status line")
         return True
@@ -253,6 +247,11 @@ def quitar_barra(ajustes, ctx, hechos):
     ):
         del ajustes["statusLine"]
         hechos.append("settings.json: Orquesta status line removed")
+    elif comando:
+        stable = os.path.normcase(cuenta_lib.ruta_estable(ctx.cuenta)).replace("\\", "/")
+        normalized = os.path.normcase(comando).replace("\\", "/")
+        if "orquesta-barra" in normalized or stable + "/" in normalized:
+            ctx.avisar("The custom status line command will stop working after the stable copy is removed")
 
 
 def procesar_ajustes(ctx, transformar):
@@ -272,7 +271,7 @@ def procesar_ajustes(ctx, transformar):
     for hecho in hechos:
         ctx.registrar(hecho)
     if ctx.aplicar:
-        guardar_ajustes(ruta, ajustes)
+        cuenta_lib.guardar_ajustes(ruta, ajustes)
 
 
 def configurar_ajustes(ctx):
@@ -352,8 +351,8 @@ def quitar_todo(ctx):
 
 
 def configurar_todo(ctx):
-    configurar_ajustes(ctx)
     configurar_copia_estable(ctx)
+    configurar_ajustes(ctx)
     configurar_explore(ctx)
     configurar_shell_rc(ctx)
     configurar_limpieza_automatica(ctx)
@@ -374,7 +373,7 @@ def shell_rc():
 def print_language(cuenta):
     ruta = os.path.join(cuenta, "settings.json")
     try:
-        ajustes = json.loads(leer_texto(ruta))
+        ajustes = cuenta_lib.leer_ajustes(ruta)
     except (OSError, ValueError):
         ajustes = {}
     language = ajustes.get("language") if isinstance(ajustes, dict) else None

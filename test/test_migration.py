@@ -19,16 +19,14 @@ class MigrationTests(OrquestaTestCase):
         super().setUp()
         ref = f"refs/tags/{TAG}"
         if not self.git("rev-parse", "--verify", ref, cwd=ROOT, check=False):
-            self.git("fetch", "--tags", cwd=ROOT, check=False)
-        if not self.git("rev-parse", "--verify", ref, cwd=ROOT, check=False):
-            self.skipTest(f"{TAG} unavailable after git fetch --tags")
+            self.skipTest(f"{TAG} unavailable")
         archive = subprocess.run(
             ["git", "archive", ref, "plugin"], cwd=ROOT, env=self.env,
             capture_output=True, check=True, timeout=30,
         )
         old = Path(self.tmp) / "v1"
         with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as plugin:
-            plugin.extractall(old)
+            plugin.extractall(old, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         self.account = Path(self.home) / ".claude-prueba"
         self.rc = Path(self.home) / ".zshrc"
         self.settings = self.account / "settings.json"
@@ -89,6 +87,13 @@ class MigrationTests(OrquestaTestCase):
         self.assertEqual(self.explore.read_bytes(), (Path(PLUGIN) / "extras" / "Explore.md").read_bytes())
         self.assertEqual(state["explore_sha256"], hashlib.sha256(self.explore.read_bytes()).hexdigest())
         self.assertEqual(self.rc.read_bytes(), original_rc)
+        result = subprocess.run(
+            [str(self.stable / "bin" / "orquesta"), "statusline"],
+            input=b'{"model":{"display_name":"Sonnet"}}', cwd=self.repo, env=self.env,
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual(result.stdout.decode("utf-8").strip(), "prueba │ Sonnet")
 
         shell = find_shell("zsh")
         if not shell:
@@ -106,6 +111,41 @@ class MigrationTests(OrquestaTestCase):
         before = self.snapshot()
         self.assertNotIn("updated this account to 2.0", self.start())
         self.assertEqual(self.snapshot(), before)
+
+    def test_failed_mirror_keeps_legacy_statusline_and_next_startup_retries(self):
+        libraries = self.stable / "lib"
+        mode = libraries.stat().st_mode & 0o777
+        libraries.chmod(0o555)
+        try:
+            if os.access(libraries, os.W_OK):
+                self.skipTest("cannot make lib unwritable for this user")
+            before = self.settings.read_bytes()
+            self.assertNotIn("updated this account to 2.0", self.start())
+            result = self.run_orquesta("configure", cwd=self.repo)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(self.settings.read_bytes(), before)
+            self.assertFalse((self.stable / "bin" / "orquesta").exists())
+            self.assertFalse(self.settings.with_suffix(".json.orquesta.bak").exists())
+        finally:
+            libraries.chmod(mode)
+        self.assertIn("updated this account to 2.0", self.start())
+        self.assertEqual(self.read_settings()["statusLine"]["command"], f'"{self.stable}/bin/orquesta" statusline')
+
+    def test_hook_migrates_bom_settings_through_symlink_and_keeps_original_backup(self):
+        target = Path(self.tmp) / "shared settings.json"
+        settings = self.read_settings()
+        original = "\ufeff" + json.dumps(settings) + "\n"
+        write_file(target, original)
+        self.settings.unlink()
+        self.settings.symlink_to(target)
+        self.assertIn("updated this account to 2.0", self.start())
+        self.assertTrue(self.settings.is_symlink())
+        settings["statusLine"]["command"] = f'"{self.stable}/bin/orquesta" statusline'
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), settings)
+        backup = self.settings.with_suffix(".json.orquesta.bak")
+        self.assertEqual(backup.read_bytes(), original.encode("utf-8"))
+        self.assertNotIn("updated this account to 2.0", self.start())
+        self.assertEqual(backup.read_bytes(), original.encode("utf-8"))
 
     def test_keeps_custom_statusline_wrapper_working(self):
         wrapper = Path(write_file(Path(self.tmp) / "status wrapper", '#!/bin/sh\nexec "$@"\n'))

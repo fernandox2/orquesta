@@ -72,6 +72,7 @@ class ConfigureTests(OrquestaTestCase):
             "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}},
             "model": "opus",
         })
+        self.assertEqual(list(self.config()), ["statusLine", "modelSettings", "model"])
         self.assertFalse(self.backup.exists())
         self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
         self.assertFalse(self.explore.is_symlink())
@@ -115,6 +116,40 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn("orquesta.cleanup true", self.configure("--auto-cleanup"))
         self.assertEqual(self.git("config", "--global", "--type=bool", "--get", "orquesta.cleanup"), "true")
         self.assertIn("No changes", self.configure("--auto-cleanup"))
+
+    def test_configure_runs_from_the_stable_copy(self):
+        self.configure("--no-explore")
+        self.plugin_root = self.stable
+        before = self.snapshot()
+        self.assertIn("Explore copied", self.configure("--dry-run"))
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("Explore copied", self.configure())
+        self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
+        self.assertIn("No changes", self.configure())
+
+    def test_settings_with_bom_are_read_and_backed_up(self):
+        original = b'\xef\xbb\xbf{"language":"spanish"}'
+        self.settings.write_bytes(original)
+        self.assertIn("Claude Code language: spanish", self.configure("--dry-run"))
+        self.assertEqual(self.settings.read_bytes(), original)
+        self.assertIn("Claude Code language: spanish", self.configure())
+        self.assertEqual(self.config()["language"], "spanish")
+        self.assertEqual(self.backup.read_bytes(), original)
+
+    def test_removing_warns_about_custom_statusline_wrappers(self):
+        self.configure()
+        for command in (
+            'wrapper orquesta-barra --custom',
+            f'wrapper "{(self.stable / "bin" / "orquesta").as_posix()}" statusline',
+        ):
+            with self.subTest(command=command):
+                settings = {"statusLine": {"type": "command", "command": command}}
+                write_file(self.settings, json.dumps(settings))
+                self.assertIn("Notice: The custom status line command will stop working",
+                              self.configure("--remove", "--dry-run"))
+                self.assertEqual(self.config(), settings)
+        self.assertIn("Notice: The custom status line command will stop working", self.configure("--remove"))
+        self.assertEqual(self.config(), settings)
 
     def test_statusline_default_label_weekday_and_v1_history(self):
         del self.env["CLAUDE_CONFIG_DIR"]
@@ -261,15 +296,19 @@ class ConfigureTests(OrquestaTestCase):
                 return winreg.QueryValueEx(key, "Path")
 
         original = user_path()
-        self.configure("--dry-run")
+        preview = self.configure("--dry-run")
+        self.assertIn("User PATH: add", preview)
+        self.assertNotIn("New terminals can run orquesta", preview)
+        self.assertNotIn("User PATH: remove", self.configure("--remove", "--dry-run"))
         self.assertEqual(user_path(), original)
         self.assertIn("New terminals can run orquesta", self.configure())
         self.assertEqual(user_path(), (original[0] + ";" + str(self.stable / "bin"), original[1]))
         self.assertEqual(self.config()["statusLine"]["command"], self.statusline)
         self.assertNotIn("\\", self.config()["statusLine"]["command"])
-        self.configure()
+        self.assertNotIn("New terminals can run orquesta", self.configure())
+        self.assertNotIn("User PATH: add", self.configure("--dry-run"))
         self.assertEqual(user_path(), (original[0] + ";" + str(self.stable / "bin"), original[1]))
-        self.configure("--remove", "--dry-run")
+        self.assertIn("User PATH: remove", self.configure("--remove", "--dry-run"))
         self.assertNotEqual(user_path(), original)
         self.configure("--remove")
         self.assertEqual(user_path(), original)

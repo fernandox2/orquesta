@@ -11,7 +11,7 @@ IS_WINDOWS = os.name == "nt"
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 CREATE_NEW_PROCESS_GROUP = 0x00000200
-DETACHED_PROCESS = 0x00000008
+CREATE_NO_WINDOW = 0x08000000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 STILL_ACTIVE = 259
 ERROR_ACCESS_DENIED = 5
@@ -22,6 +22,10 @@ PROBE_RESTORE_DELAY = 0.2
 TERMINATE_POLL_SECONDS = 0.05
 USER_ENVIRONMENT_KEY = "Environment"
 MSYS_DRIVE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
+
+
+class WorktreeRestoreError(OSError):
+    pass
 
 
 def which(name):
@@ -123,7 +127,7 @@ def popen_detached(args, **kwargs):
     for stream in ("stdin", "stdout", "stderr"):
         kwargs.setdefault(stream, subprocess.DEVNULL)
     if IS_WINDOWS:
-        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | flags
         return subprocess.Popen(args, **kwargs)
     return popen_group(args, **kwargs)
@@ -233,20 +237,34 @@ def remove_dir_link(path):
         os.unlink(path)
 
 
-def processes_using(path):
-    if IS_WINDOWS:
+def _proc_cwds():
+    entries = []
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
         return None
+    for pid in pids:
+        if pid.isdecimal():
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                continue
+            entries.append((int(pid), cwd))
+    return entries or None
+
+
+def _cwd_snapshot():
     try:
         result = subprocess.run(
             ["lsof", "-a", "-d", "cwd", "-Fpn"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
         )
+    except FileNotFoundError:
+        return _proc_cwds() if sys.platform.startswith("linux") else None
     except OSError:
         return None
-    root = os.path.realpath(path)
-    inside = root if root.endswith(os.sep) else root + os.sep
-    pids = []
+    entries = []
     current = None
     listed = False
     for raw in result.stdout.splitlines():
@@ -255,10 +273,29 @@ def processes_using(path):
             current = int(line[1:])
         elif line.startswith("n"):
             listed = True
-            cwd = line[1:]
-            if current is not None and (cwd == root or cwd.startswith(inside)):
-                pids.append(current)
-    return pids if listed else None
+            if current is not None:
+                entries.append((current, line[1:]))
+    return entries if listed else None
+
+
+def processes_using_many(paths):
+    if IS_WINDOWS:
+        return None
+    roots = {path: os.path.realpath(path) for path in paths}
+    if not roots:
+        return {}
+    entries = _cwd_snapshot()
+    if entries is None:
+        return None
+    return {
+        path: [pid for pid, cwd in entries if cwd == root or cwd.startswith(root.rstrip(os.sep) + os.sep)]
+        for path, root in roots.items()
+    }
+
+
+def processes_using(path):
+    snapshot = processes_using_many([path])
+    return None if snapshot is None else snapshot[path]
 
 
 def in_use(path):
@@ -288,7 +325,7 @@ def _rename_probe(path):
                 _restore_probe(probe, source)
             except KeyboardInterrupt as interruption:
                 if os.path.lexists(probe):
-                    raise OSError(f"could not rename {probe} back to {source}: interrupted") from interruption
+                    raise WorktreeRestoreError(f"could not rename {probe} back to {source}: interrupted") from interruption
                 raise
         raise
     return False
@@ -303,37 +340,38 @@ def _restore_probe(probe, source):
             failure = error
         if attempt < PROBE_RESTORE_RETRIES:
             time.sleep(PROBE_RESTORE_DELAY)
-    raise OSError(
+    raise WorktreeRestoreError(
         "could not rename %s back to %s after %d retries: %s" % (probe, source, PROBE_RESTORE_RETRIES, failure)
     ) from failure
 
 
-def user_path_add(directory):
-    return _edit_user_path(directory, True)
+def user_path_add(directory, *, dry_run=False):
+    return _edit_user_path(directory, True, dry_run)
 
 
-def user_path_remove(directory):
-    return _edit_user_path(directory, False)
+def user_path_remove(directory, *, dry_run=False):
+    return _edit_user_path(directory, False, dry_run)
 
 
 def _path_entry_key(entry):
     return entry.strip().strip('"').replace("/", "\\").rstrip("\\").lower()
 
 
-def _edit_user_path(directory, add):
+def _edit_user_path(directory, add, dry_run):
     if not IS_WINDOWS:
         return False
     import winreg
 
     test_key = os.environ.get("ORQUESTA_TEST_REGISTRY_KEY")
     wanted = _path_entry_key(directory)
-    access = winreg.KEY_READ | winreg.KEY_WRITE
-    open_key = winreg.CreateKeyEx if add else winreg.OpenKey
+    access = winreg.KEY_READ if dry_run else winreg.KEY_READ | winreg.KEY_WRITE
+    create = add and not dry_run
+    open_key = winreg.CreateKeyEx if create else winreg.OpenKey
     try:
         key = open_key(winreg.HKEY_CURRENT_USER, test_key or USER_ENVIRONMENT_KEY, 0, access)
     except FileNotFoundError:
-        if not add:
-            return False
+        if not create:
+            return add
         raise
     with key:
         try:
@@ -346,6 +384,8 @@ def _edit_user_path(directory, add):
         present = any(_path_entry_key(entry) == wanted for entry in entries if entry.strip())
         if add == present:
             return False
+        if dry_run:
+            return True
         if add:
             separator = ";" if value and not value.endswith(";") else ""
             updated = value + separator + os.path.normpath(directory)

@@ -7,7 +7,7 @@ import tempfile
 import cmd_quota as cuota
 import orquesta_platform as platform
 from cmd_task import INVALID_NAME, NOMBRE_VALIDO, main_checkout, model_args
-from orquesta_transcripciones import project_slug
+from orquesta_transcripciones import project_directory
 
 USO = "usage: orquesta handoff <name> [--to <label>] [--dry-run]"
 
@@ -52,10 +52,6 @@ def ruta_del_worktree(nombre):
     return os.path.realpath(ruta)
 
 
-def carpeta_de_proyecto(cuenta, ruta_del_worktree):
-    return os.path.join(cuenta, "projects", project_slug(ruta_del_worktree))
-
-
 def conversacion_mas_reciente(carpeta):
     candidatas = [
         (os.path.getmtime(archivo), archivo)
@@ -68,7 +64,7 @@ def conversacion_mas_reciente(carpeta):
 def buscar_origen(cuentas, ruta):
     origen = None
     for cuenta in cuentas:
-        reciente = conversacion_mas_reciente(carpeta_de_proyecto(cuenta, ruta))
+        reciente = conversacion_mas_reciente(project_directory(cuenta, ruta))
         if reciente and (origen is None or reciente[0] > origen[0]):
             origen = (reciente[0], cuenta, reciente[1])
     if origen is None:
@@ -149,8 +145,9 @@ def traspasar(opciones):
     if not dry_run and claude is None:
         raise Fallo("claude not found")
     sesion = os.path.basename(jsonl)[: -len(".jsonl")]
+    carpeta_origen = os.path.dirname(jsonl)
     copiados = copiar_sesion(
-        os.path.dirname(jsonl), carpeta_de_proyecto(destino, ruta), sesion, opciones["simulacro"]
+        carpeta_origen, project_directory(destino, ruta, os.path.basename(carpeta_origen)), sesion, dry_run
     )
     verbo = "would copy" if dry_run else "copied"
     action = "dry run" if dry_run else "handoff"

@@ -10,13 +10,13 @@ import unittest
 
 from support import IS_WINDOWS, OrquestaTestCase, wait_until, write_file
 
-import cmd_codex
 import orquesta_codex as codex_lib
 from orquesta_platform import pid_alive
 
 
 FAKE_CODEX = r'''
 import glob
+import signal
 import time
 import subprocess
 from pathlib import Path
@@ -44,6 +44,13 @@ def emitir(evento):
     print(json.dumps(evento), flush=True)
 
 
+def exit_cleanly(signum, frame):
+    guardar(".sigterm", "0")
+    sys.exit(0)
+
+
+if os.environ.get("FAKE_CODEX_CLEAN_SIGTERM"):
+    signal.signal(signal.SIGTERM, exit_cleanly)
 guardar(".stdin", sys.stdin.read())
 guardar(".pid", str(os.getpid()))
 
@@ -69,11 +76,13 @@ if os.environ.get("FALSO_ERROR_TRANSITORIO"):
     emitir({"type": "error", "message": "Reconnecting... 1/5"})
 if os.environ.get("FAKE_CODEX_TREE"):
     middle = (
-        "import subprocess, sys, time; "
+        "import signal, subprocess, sys, time; "
         'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); '
+        'signal.signal(signal.SIGTERM, lambda *_: (child.wait(), sys.exit(0))); '
         'print(child.pid, flush=True); time.sleep(30)'
     )
     child = subprocess.Popen([sys.executable, "-c", middle], stdout=subprocess.PIPE, text=True)
+    signal.signal(signal.SIGTERM, lambda *_: (child.wait(), sys.exit(0)))
     grandchild = child.stdout.readline().strip()
     guardar(".tree", f"{child.pid} {grandchild}")
 if float(os.environ.get("FALSO_DORMIR", "0")) > 0:
@@ -559,11 +568,20 @@ class CodexTest(OrquestaTestCase):
 
     @unittest.skipIf(IS_WINDOWS, "POSIX SIGTERM is delivered to the launcher process")
     def test_sigterm_cleans_up_active_codex(self):
+        self.interrupt_codex(graceful=False)
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX SIGTERM handlers can exit cleanly")
+    def test_sigterm_is_still_a_failure_when_codex_exits_cleanly(self):
+        self.interrupt_codex(graceful=True)
+        self.assertEqual(read(self.call_file("sigterm")), "0")
+
+    def interrupt_codex(self, graceful):
         worktree = self.worktree("interrupted")
         state = self.state(worktree)
         launcher = Path(self.plugin_root) / "bin/orquesta"
         process = subprocess.Popen(
-            [str(launcher), "codex", "--brief", "-"], cwd=worktree, env=dict(self.env, FALSO_DORMIR="30"),
+            [str(launcher), "codex", "--brief", "-"], cwd=worktree,
+            env=dict(self.env, FALSO_DORMIR="30", FAKE_CODEX_CLEAN_SIGTERM="1" if graceful else ""),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         with process:
@@ -579,7 +597,7 @@ class CodexTest(OrquestaTestCase):
                 self.assertEqual(process.wait(timeout=20), 1)
                 self.assertFalse(pid_alive(child))
                 self.assertFalse((state / "codex.pid").exists())
-                self.assert_fields(self.event(), salida="fallo", worktree=str(worktree))
+                self.assert_fields(self.event(), salida="fallo", codigo=None, worktree=str(worktree))
                 self.assertIn("Codex: failed · account codex-2", process.stdout.read().decode("utf-8"))
             finally:
                 if process.poll() is None:
@@ -1310,9 +1328,8 @@ class CodexTest(OrquestaTestCase):
         ))
         self.assertIn(brief, read(self.call_file("stdin")))
 
-    @unittest.skipUnless(IS_WINDOWS, "requires the Windows taskkill process tree implementation")
-    def test_windows_timeout_terminates_codex_and_descendants(self):
-        worktree = self.worktree("windows-tree")
+    def test_timeout_terminates_codex_and_descendants(self):
+        worktree = self.worktree("process-tree")
         self.start(worktree, "--max-minutes", "0.08", code=124, FALSO_DORMIR=30, FAKE_CODEX_TREE=1)
         pids = [int(read(self.call_file("pid"))), *map(int, read(self.call_file("tree")).split())]
         self.assertEqual(len(pids), 3)
@@ -1320,6 +1337,23 @@ class CodexTest(OrquestaTestCase):
             with self.subTest(pid=pid):
                 self.assertTrue(wait_until(lambda: not pid_alive(pid), timeout=5))
         self.assertFalse((self.state(worktree) / "codex.pid").exists())
+
+    @unittest.skipUnless(IS_WINDOWS, "Git for Windows adoption with core.autocrlf enabled")
+    def test_windows_adopt_with_autocrlf(self):
+        self.git("config", "--global", "core.autocrlf", "true")
+        worktree = self.worktree("crlf-comparison")
+        self.assertIn(b"\r\n", (worktree / "existente.txt").read_bytes())
+        self.start(worktree, "--separate")
+        separate = Path(f"{worktree}--codex")
+        expected = read(separate / "existente.txt")
+        self.files(worktree, {"nuevo-sonnet.txt": "backup\n"})
+        result = self.codex(worktree, "--adopt")
+        self.assertIn("applied the Codex changes", result.stdout)
+        self.assertEqual(read(worktree / "existente.txt"), expected)
+        self.assertEqual((worktree / "codex.bin").read_bytes(), (separate / "codex.bin").read_bytes())
+        self.assertEqual(self.status(worktree), CHANGED_STATUS)
+        self.assertFalse((worktree / "nuevo-sonnet.txt").exists())
+        self.assertIn("nuevo-sonnet.txt", read(Path(self.event("adopcion")["respaldo"])))
 
     @unittest.skipUnless(IS_WINDOWS, "requires Git for Windows Bash")
     def test_windows_setup_uses_git_bash(self):

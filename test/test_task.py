@@ -1,7 +1,11 @@
 import os
+import sys
 from pathlib import Path
+from unittest import skipIf
 
-from support import OrquestaTestCase
+from support import IS_WINDOWS, OrquestaTestCase
+
+from cmd_task import main_checkout
 
 
 class TaskTests(OrquestaTestCase):
@@ -69,7 +73,7 @@ class TaskTests(OrquestaTestCase):
                 ])
 
     def test_invalid_names_missing_labels_and_missing_repository(self):
-        for args in ((), ("../escape",), ("bad name",), ("task", "--account"), ("task", "--other")):
+        for args in ((), ("../escape",), ("bad name",), ("task", "--account"), ("-something",)):
             with self.subTest(args=args):
                 result = self.task(*args)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
@@ -81,6 +85,26 @@ class TaskTests(OrquestaTestCase):
         self.assertEqual(unknown.returncode, 1)
         self.assertIn("no account with label missing", unknown.stderr)
         self.assertEqual(self.fake_calls("claude"), [])
+
+    def test_task_accepts_requests_starting_with_a_dash_and_documents_windows_shells(self):
+        request = "-5% de margen"
+        result = self.task("task", request, "--account", "second")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake_calls("claude")[-1]["argv"][-1], "/orquesta:task " + request)
+        help_text = self.task("--help").stdout
+        for text in ("claude.exe", "&, %", ".cmd or .bat"):
+            self.assertIn(text, help_text)
+
+    @skipIf(IS_WINDOWS or sys.platform == "darwin", "needs a file system allowing invalid UTF-8 path bytes")
+    def test_main_checkout_preserves_non_utf8_path_bytes(self):
+        repo = self.git_repo(os.path.join(self.tmp, os.fsdecode(b"repo-\xff")), remote=False)
+        before = os.getcwd()
+        try:
+            os.chdir(repo)
+            with self.patched_environ():
+                self.assertEqual(main_checkout(), repo)
+        finally:
+            os.chdir(before)
 
     def test_selection_failure_does_not_start_task(self):
         self.env["ORQUESTA_ACCOUNTS"] = str(self.default)

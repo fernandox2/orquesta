@@ -9,6 +9,7 @@ from unittest import mock, skipIf, skipUnless
 from support import IS_WINDOWS, OrquestaTestCase, write_file
 
 import cmd_tasks
+import orquesta_platform as platform
 
 
 class TasksTests(OrquestaTestCase):
@@ -80,17 +81,19 @@ class TasksTests(OrquestaTestCase):
         self.assertNotIn("--codex", self.tasks("--json"))
         self.assertTrue(self.apart.is_dir())
         self.assertIn("--codex", self.git("worktree", "list", cwd=self.repo))
-        self.assertEqual(self.cells(output, "open task"), "open task feat/open-task no 2 #7 open green")
-        self.assertEqual(self.cells(output, "draft"), "draft feat/draft no 0 #8 draft running")
-        self.assertEqual(self.cells(output, "merged"), "merged feat/merged no 0 #9 merged red")
-        self.assertEqual(self.cells(output, "no-pr"), "no-pr feat/no-pr yes 0 no PR —")
-        self.assertEqual(self.cells(output, "closed"), "closed feat/closed no 0 #10 closed —")
+        usage = " —" if IS_WINDOWS else ""
+        self.assertEqual(self.cells(output, "open task"), "open task feat/open-task no 2 #7 open green" + usage)
+        self.assertEqual(self.cells(output, "draft"), "draft feat/draft no 0 #8 draft running" + usage)
+        self.assertEqual(self.cells(output, "merged"), "merged feat/merged no 0 #9 merged red" + usage)
+        self.assertEqual(self.cells(output, "no-pr"), "no-pr feat/no-pr yes 0 no PR —" + usage)
+        self.assertEqual(self.cells(output, "closed"), "closed feat/closed no 0 #10 closed —" + usage)
 
         rows = self.rows()
         self.assertEqual(set(rows), {"open task", "draft", "merged", "no-pr", "closed"})
         self.assertEqual(rows["open task"], {
             "nombre": "open task", "ruta": self.opened.as_posix(), "rama": "feat/open-task", "cambios": False,
-            "adelante": 2, "pr": {"numero": 7, "estado": "open"}, "ci": "green", "en_uso": False,
+            "adelante": 2, "pr": {"numero": 7, "estado": "open"}, "ci": "green",
+            "en_uso": None if IS_WINDOWS else False,
         })
         self.assertTrue(rows["no-pr"]["cambios"])
         self.assertIsNone(rows["no-pr"]["pr"])
@@ -102,13 +105,15 @@ class TasksTests(OrquestaTestCase):
         self.assertEqual(self.cells(output, "open task"), "open task feat/open-task no 2 #7 open green in use")
         self.assertEqual(self.cells(output, "draft"), "draft feat/draft no 0 #8 draft running")
         self.assertTrue(self.rows()["open task"]["en_uso"])
+        self.assertEqual(len(self.fake_calls("lsof")), 2)
         self.env["ORQUESTA_TEST_USAGE_UNKNOWN"] = "1"
         self.assertIsNone(self.rows()["open task"]["en_uso"])
         self.assertTrue(self.cells(self.tasks(), "open task").endswith("green —"))
 
     def test_failed_or_missing_github_cli_uses_placeholders_and_reads_limit_alias(self):
         self.env["ORQUESTA_TEST_GH_FAIL"] = "1"
-        self.assertEqual(self.cells(self.tasks(), "draft"), "draft feat/draft no 0 — —")
+        expected = "draft feat/draft no 0 — —" + (" —" if IS_WINDOWS else "")
+        self.assertEqual(self.cells(self.tasks(), "draft"), expected)
         del self.env["ORQUESTA_TEST_GH_FAIL"]
         for key in ("ORQUESTA_LIMITE_PR", "ORQUESTA_PR_LIMIT"):
             self.env[key] = "42" if key.endswith("LIMITE_PR") else "43"
@@ -128,7 +133,7 @@ class TasksTests(OrquestaTestCase):
                     self.assertEqual(cmd_tasks.main([]), 0)
             finally:
                 os.chdir(cwd)
-        self.assertEqual(self.cells(buf.getvalue(), "draft"), "draft feat/draft no 0 — —")
+        self.assertEqual(self.cells(buf.getvalue(), "draft"), expected)
 
     def test_invalid_usage_and_no_linked_worktrees(self):
         self.tasks("--unknown", status=2)
@@ -137,13 +142,26 @@ class TasksTests(OrquestaTestCase):
         self.assertEqual(self.tasks(cwd=solo), "No linked worktrees\n")
         self.assertEqual(json.loads(self.tasks("--json", cwd=solo)), [])
 
-    @skipUnless(IS_WINDOWS, "Windows Git and native probe with worktree paths that contain spaces")
+    def test_windows_listing_never_renames_a_worktree(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with self.patched_environ(), mock.patch.object(platform, "IS_WINDOWS", True), \
+                    mock.patch.object(platform, "_rename_probe") as probe, redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(cmd_tasks.main(["--json"]), 0)
+            probe.assert_not_called()
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(all(row["en_uso"] is None for row in json.loads(output.getvalue())))
+
+    @skipUnless(IS_WINDOWS, "Windows Git with worktree paths that contain spaces")
     def test_windows_paths_with_spaces(self):
         row = self.rows()["open task"]
         self.assertTrue(Path(row["ruta"]).samefile(self.opened))
         self.assertIn("open task", row["ruta"])
         self.assertEqual(row["adelante"], 2)
-        self.assertFalse(row["en_uso"])
+        self.assertIsNone(row["en_uso"])
+        self.assertEqual(self.fake_calls("lsof"), [])
 
 
 def pr(number, state, branch, checks=(), draft=False):

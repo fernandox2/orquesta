@@ -17,7 +17,7 @@ Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Or
 | `plugin/lib/orquesta_main.py` | Tabla de subcomandos, despacho y versión |
 | `plugin/lib/cmd_*.py` | Implementación de cada subcomando de `orquesta` |
 | `plugin/lib/orquesta_platform.py` | Rutas, procesos, enlaces y operaciones que dependen del sistema |
-| `plugin/lib/orquesta_cuenta.py` | Copia estable y Explore, compartidos por `orquesta configure` y `orquesta hook session-start` |
+| `plugin/lib/orquesta_cuenta.py` | Copia estable con los lanzadores, comandos y bibliotecas, scripts de shell, manifiesto, reglas, implementador y `extras/Explore.md`. La comparten `orquesta configure` y `orquesta hook session-start` |
 | `plugin/lib/orquesta_registro.py` | Directorio de datos (`ORQUESTA_DATA`), identidad de la tarea, registro de `metricas.jsonl` y `cuota.jsonl` y los tres estados de lectura: datos, sin datos y formato desconocido |
 | `plugin/lib/orquesta_codex.py` | Cuentas y cuota de Codex y la recomendación de quién implementa |
 | `plugin/lib/orquesta_transcripciones.py` | Lectura de las conversaciones guardadas para `orquesta tokens` y `orquesta metrics` |

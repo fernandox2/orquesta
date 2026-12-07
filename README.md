@@ -91,16 +91,16 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 
 - Worktrees cuya rama tiene el PR fusionado, junto con su rama y los contenedores y volúmenes de Docker con la etiqueta `orquesta.worktree=<nombre>`.
 - Ramas locales sin worktree con PR fusionado o ya contenidas en la rama por defecto.
-- Worktrees de comparación (`<tarea>--codex`) cuya tarea ya no existe, si Codex no está corriendo en ellos.
+- Worktrees de comparación (`<tarea>--codex`) cuya tarea ya no existe, incluso si tienen cambios pendientes, cuando su `codex.pid` no corresponde a un proceso vivo.
 - Con `--remote`, a mano, las ramas de origin con PR fusionado y sin PR abierto.
 - Adelanta (solo `--ff-only`) el checkout principal si está en la rama por defecto. Si ahí corre un servidor de desarrollo, va a recargar con el código nuevo.
 
-### Qué nunca borra
+### Qué conserva en worktrees ordinarios
 
 - Un worktree con cambios sin commitear, con algún proceso adentro, desligado o bloqueado (salvo el bloqueo de una sesión de Claude que ya terminó).
 - Trabajo que no esté fusionado, ni worktrees con PR abierto.
 - Las ramas `main`, `master`, `develop`, `staging` ni la rama por defecto del repo.
-- Nada si no puede confirmar el merge: sin `gh` solo considera ramas ya contenidas cuyo remoto desapareció; en macOS y Linux, sin `lsof` no borra ningún worktree.
+- Para ramas ordinarias exige confirmar el merge. Sin `gh` considera ramas ya contenidas cuyo remoto desapareció. En Linux, si falta `lsof`, consulta `/proc`.
 - Nada en origin sin `--remote`.
 
 Para ver qué haría sin borrar, corre `orquesta clean --dry-run`.

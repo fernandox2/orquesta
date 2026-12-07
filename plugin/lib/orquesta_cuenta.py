@@ -179,6 +179,22 @@ def escribir_atomico(ruta, contenido, modo=None, staging=None):
         raise
 
 
+def leer_ajustes(ruta):
+    with open(ruta, encoding="utf-8-sig") as archivo:
+        return json.load(archivo)
+
+
+def guardar_ajustes(ruta, ajustes):
+    respaldo = ruta + ".orquesta.bak"
+    if os.path.exists(ruta) and not os.path.lexists(respaldo):
+        shutil.copy2(ruta, respaldo)
+    escribir_atomico(os.path.realpath(ruta), json.dumps(ajustes, indent=2, ensure_ascii=False) + "\n")
+
+
+def stable_launcher_installed(cuenta):
+    return os.path.isfile(os.path.join(ruta_estable(cuenta), "bin", "orquesta"))
+
+
 def leer_estado(cuenta):
     try:
         with open(os.path.join(ruta_estable(cuenta), "estado.json"), encoding="utf-8") as archivo:
@@ -256,8 +272,8 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     estable = ruta_estable(cuenta)
     metadata = os.path.join(estable, ".claude-plugin")
     manifest = os.path.join(".claude-plugin", "plugin.json")
-    agents = os.path.join(estable, "agents")
-    if any(platform.is_dir_link(path) for path in (estable, metadata, agents)):
+    assets_dirs = [os.path.join(estable, name) for name in ("agents", "extras")]
+    if any(platform.is_dir_link(path) for path in (estable, metadata, *assets_dirs)):
         raise OSError(f"cannot update a linked stable copy at {estable}")
     if platform.same_path(raiz_plugin, estable):
         return []
@@ -267,12 +283,12 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
         if nombre.endswith(".py") and os.path.isfile(os.path.join(raiz_plugin, "lib", nombre))
     ]
     shell = os.listdir(os.path.join(raiz_plugin, "shell"))
-    # An overlapping refresh may prune old files in bin, lib and shell.
     if aplicar:
         os.makedirs(metadata, exist_ok=True)
-    assets = ("rules.md", "rules-codex.md", os.path.join("agents", "implementer.md"))
+    assets = ("rules.md", "rules-codex.md", os.path.join("agents", "implementer.md"), EXPLORE_RELATIVO)
     for relative in assets:
-        if mirror_file(os.path.join(raiz_plugin, relative), os.path.join(estable, relative), aplicar, metadata):
+        source = os.path.join(raiz_plugin, relative)
+        if os.path.isfile(source) and mirror_file(source, os.path.join(estable, relative), aplicar, metadata):
             cambiados.append(relative)
     # Publish the launchers only after their libraries are in place.
     for carpeta, nombres in (("lib", libraries), ("shell", shell), ("bin", STABLE_LAUNCHERS)):

@@ -1,8 +1,12 @@
+import io
 import sys
+from contextlib import redirect_stderr
 from pathlib import Path
-from unittest import skipUnless
+from unittest import mock, skipUnless
 
 from support import IS_WINDOWS, OrquestaTestCase
+
+import cmd_wait_ci
 
 PENDING = [
     {"name": "build", "bucket": "pending", "link": "https://ci/1"},
@@ -83,12 +87,26 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "orquesta wait-ci: timed out after 0.01 min: 1 of 2 checks pending\n")
 
+    def test_infinite_timeout_keeps_polling(self):
+        self.scenario(checks=[PENDING, GREEN])
+        self.assertEqual(self.wait_ci(minutes="inf").returncode, 0)
+        self.assertEqual(self.queries(), ["checks", "checks"])
+
+    def test_sleep_is_capped_at_the_remaining_time(self):
+        with mock.patch.object(cmd_wait_ci, "evaluar", return_value=(None, "pending")), \
+                mock.patch.object(cmd_wait_ci.time, "monotonic", side_effect=(10, 12, 16)), \
+                mock.patch.object(cmd_wait_ci.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            result = cmd_wait_ci.main(["7", "--interval", "30", "--max-minutes", "0.1"])
+        self.assertEqual(result, 2)
+        sleep.assert_called_once_with(4)
+
     def test_failed_gh_times_out(self):
         self.scenario()
         self.assertEqual(self.wait_ci(minutes="0").returncode, 2)
 
     def test_invalid_arguments(self):
-        for args in ((), ("7", "--interval", "abc"), ("7", "--interval", "nan"), ("7", "--max-minutes", "-1")):
+        for args in ((), ("7", "--interval", "abc"), ("7", "--interval", "nan"),
+                     ("7", "--max-minutes", "-1"), ("7", "--max-minutes", "nan")):
             with self.subTest(args=args):
                 result = self.run_orquesta("wait-ci", *args)
                 self.assertEqual(result.returncode, 64)

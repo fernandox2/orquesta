@@ -2,6 +2,21 @@
 # with CDPATH set, cd prints the directory it enters and corrupts the captured path below
 unset CDPATH
 orq_script=$0
+orq_windows=
+case $(uname -s 2>/dev/null) in
+  MINGW* | MSYS*)
+    orq_windows=1
+    case $orq_script in
+      *'\'*) orq_script=$(cygpath -u -- "$orq_script") || exit 127 ;;
+    esac
+    # Git Bash would rewrite arguments that start with '/', such as "/health falla";
+    # the paths that really are paths go through native_path() in Python
+    MSYS2_ARG_CONV_EXCL='*'
+    MSYS_NO_PATHCONV=1
+    export MSYS2_ARG_CONV_EXCL MSYS_NO_PATHCONV
+    ;;
+esac
+
 case $orq_script in
   */*) ;;
   *) [ -f "$orq_script" ] || orq_script=$(command -v "$orq_script") || exit 127 ;;
@@ -18,18 +33,6 @@ done
 # a native Python on Windows needs C:/... from Git Bash, which only 'pwd -W' gives
 orq_root=$(cd "$(dirname "$orq_script")/.." && { pwd -W 2>/dev/null || pwd; })
 orq_main=$orq_root/lib/orquesta_main.py
-
-orq_windows=
-case $(uname -s 2>/dev/null) in
-  MINGW* | MSYS*)
-    orq_windows=1
-    # Git Bash would rewrite arguments that start with '/', such as "/health falla";
-    # the paths that really are paths go through native_path() in Python
-    MSYS2_ARG_CONV_EXCL='*'
-    MSYS_NO_PATHCONV=1
-    export MSYS2_ARG_CONV_EXCL MSYS_NO_PATHCONV
-    ;;
-esac
 
 orq_works() {
   "$@" -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1

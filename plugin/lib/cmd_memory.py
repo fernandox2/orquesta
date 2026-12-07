@@ -173,9 +173,10 @@ def move_and_link(origen, central):
     try:
         platform.link_dir(os.path.abspath(central), origen)
     except OSError:
-        if platform.is_dir_link(origen):
+        if platform.is_dir_link(origen) and platform.same_path(origen, central):
             platform.remove_dir_link(origen)
-        shutil.move(central, origen)
+        if not os.path.lexists(origen):
+            shutil.move(central, origen)
         raise
 
 
@@ -197,13 +198,14 @@ def aplicar_union(origen, central, plan, respaldo):
     try:
         platform.link_dir(os.path.abspath(central), origen)
     except OSError:
-        if platform.is_dir_link(origen):
+        if platform.is_dir_link(origen) and platform.same_path(origen, central):
             platform.remove_dir_link(origen)
-        shutil.copytree(os.path.join(respaldo, "origen"), origen, symlinks=True)
-        for nombre in [*plan["mover"], *plan["conflictos"].values()]:
-            remove_entry(os.path.join(central, nombre))
-        if plan["indice"] is not None:
-            shutil.copy2(os.path.join(respaldo, "central", INDICE), os.path.join(central, INDICE))
+        if not os.path.lexists(origen):
+            shutil.copytree(os.path.join(respaldo, "origen"), origen, symlinks=True)
+            for nombre in [*plan["mover"], *plan["conflictos"].values()]:
+                remove_entry(os.path.join(central, nombre))
+            if plan["indice"] is not None:
+                shutil.copy2(os.path.join(respaldo, "central", INDICE), os.path.join(central, INDICE))
         raise
 
 
@@ -352,12 +354,13 @@ def enlazar(argumentos):
                 informes.append(f"merge pending: {slug} (has local and central memory)")
             continue
         os.makedirs(os.path.dirname(propia), exist_ok=True)
+        target = os.path.abspath(memoria_de(central, slug))
         try:
-            platform.link_dir(os.path.abspath(memoria_de(central, slug)), propia)
+            platform.link_dir(target, propia)
         except OSError:
-            if platform.is_dir_link(propia):
+            if platform.is_dir_link(propia) and platform.same_path(propia, target):
                 platform.remove_dir_link(propia)
-            if empty:
+            if empty and not os.path.lexists(propia):
                 os.mkdir(propia)
             raise
         informes.append(f"linked: {slug}")

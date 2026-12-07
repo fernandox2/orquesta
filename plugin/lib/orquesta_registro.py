@@ -1,3 +1,4 @@
+import codecs
 import datetime
 import json
 import os
@@ -49,9 +50,10 @@ def formato_desconocido(falta):
     return {"estado": DESCONOCIDO, "falta": unir_faltas(falta)}
 
 
-def texto_de_formato_desconocido(falta):
-    detalle = f" (falta {', '.join(falta)})" if falta else ""
-    return f"formato desconocido{detalle} · {REVISAR_FORMATOS}"
+def texto_de_formato_desconocido(falta, *, include_hint=True):
+    detail = f" (missing {', '.join(falta)})" if falta else ""
+    hint = f" · {REVISAR_FORMATOS}" if include_hint else ""
+    return f"unknown format{detail}{hint}"
 
 
 def env_value(name, default=None):
@@ -84,6 +86,42 @@ def git(argumentos, directorio=None):
     except OSError:
         return None
     return resultado.stdout.strip() if resultado.returncode == 0 else None
+
+
+def list_worktrees(executable, directory=None):
+    try:
+        for nul in (True, False):
+            command = [executable, "worktree", "list", "--porcelain"]
+            if nul:
+                command.append("-z")
+            result = subprocess.run(
+                command, cwd=directory, capture_output=True, stdin=subprocess.DEVNULL,
+                encoding="utf-8", errors="surrogateescape",
+            )
+            if result.returncode == 0:
+                return _worktree_entries(result.stdout, nul)
+    except OSError:
+        pass
+    return None
+
+
+def _worktree_entries(output, nul):
+    separator = "\0" if nul else "\n"
+    worktrees = []
+    for block in output.split(separator * 2):
+        fields = {}
+        for line in block.split(separator):
+            key, _, value = line.partition(" ")
+            if not key:
+                continue
+            if not nul and len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                quoted = value[1:-1].encode("utf-8", errors="surrogateescape")
+                value = codecs.escape_decode(quoted)[0].decode("utf-8", errors="surrogateescape")
+            fields[key] = value
+        if "worktree" in fields:
+            fields["worktree"] = orquesta_platform.native_path(fields["worktree"])
+            worktrees.append(fields)
+    return worktrees
 
 
 def leer_config(clave, directorio=None, defecto=None):

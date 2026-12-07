@@ -87,6 +87,26 @@ class HandoffTests(OrquestaTestCase):
         self.assertFalse(self.project(self.second).exists())
         self.assertEqual(self.fake_calls("claude"), [])
 
+    @unittest.skipIf(IS_WINDOWS, "creates project paths longer than the Windows default path limit")
+    def test_long_project_path_resumes_from_the_hashed_folder(self):
+        name = "long-" + "x" * 160
+        self.worktree = self.worktree.with_name(name)
+        self.git("worktree", "add", "-qb", "long-task", str(self.worktree), cwd=self.repo)
+        full_slug = project_slug(self.worktree)
+        self.assertGreater(len(full_slug), 200)
+        self.slug = full_slug[:200] + "-hash"
+        self.session(self.default, "latest", 100)
+        result = self.handoff(name, "--to", "second")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.project(self.second) / "latest.jsonl").is_file())
+        self.assertFalse(os.path.lexists(self.second / "projects" / full_slug))
+        self.assert_resume("latest", account=self.second)
+        (self.project(self.default).with_name(full_slug[:200] + "-other")).mkdir()
+        result = self.handoff(name, "--to", "third")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("multiple Claude project directories match", result.stderr)
+        self.assertFalse((self.third / "projects").exists())
+
     def test_automatic_destination_excludes_source_and_applies_model_and_permissions(self):
         self.session(self.third, "latest", 100)
         for env in (

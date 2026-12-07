@@ -33,6 +33,25 @@ def project_slug(directory):
     return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(native_path(directory)))
 
 
+def project_directory(account, directory, preferred=None):
+    root = os.path.join(account, "projects")
+    slug = project_slug(directory)
+    exact = os.path.join(root, slug)
+    if len(slug) <= 200 or os.path.isdir(exact):
+        return exact
+    if preferred and os.path.isdir(os.path.join(root, preferred)):
+        return os.path.join(root, preferred)
+    prefix = slug[:200] + "-"
+    try:
+        with os.scandir(root) as entries:
+            matches = [entry.path for entry in entries if entry.name.startswith(prefix) and entry.is_dir()]
+    except (FileNotFoundError, NotADirectoryError):
+        matches = []
+    if len(matches) > 1:
+        raise OSError(f"multiple Claude project directories match {prefix} in {root}")
+    return matches[0] if matches else os.path.join(root, preferred or slug)
+
+
 def marca_de_tiempo(texto):
     if not isinstance(texto, str):
         return None

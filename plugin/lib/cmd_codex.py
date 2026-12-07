@@ -695,6 +695,8 @@ def lanzar_codex(comando, corrida, rutas):
 def clasificar(resultado):
     if resultado["tiempo_agotado"]:
         return "tiempo"
+    if resultado["interrumpido"]:
+        return "fallo"
     if resultado["codigo"] == 0 and not resultado["fallo_pendiente"]:
         return "ok"
     if any(PATRON_SIN_CUOTA.search(mensaje) for mensaje in resultado["errores"]):
@@ -834,9 +836,7 @@ def linea_de_worktree(datos, destino):
 def linea_de_tokens(datos):
     tokens = datos["tokens"]
     if tokens is None:
-        missing = ", ".join(datos["formato"]["falta"])
-        detail = f" (missing {missing})" if missing else ""
-        return f"Tokens: unknown format{detail} · {registro_lib.REVISAR_FORMATOS}"
+        return f"Tokens: {registro_lib.texto_de_formato_desconocido(datos['formato']['falta'])}"
     return (
         f"Tokens: {con_miles(tokens['entrada'])} input ({con_miles(tokens['cache'])} cached) "
         f"· {con_miles(tokens['salida'])} output"

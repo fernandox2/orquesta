@@ -4,7 +4,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from unittest import skipUnless
+from unittest import skipIf, skipUnless
 
 from support import IS_WINDOWS, OrquestaTestCase, write_file
 
@@ -330,6 +330,11 @@ class MetricsTests(OrquestaTestCase):
         self.assertIn("without recording metrics", result.stderr)
         self.assertEqual(self.log.read_bytes(), before)
 
+    @skipIf(IS_WINDOWS, "uses the POSIX sh executable")
+    def test_verify_records_the_quoted_shell_command(self):
+        self.metrics("verify", "--", "sh", "-c", "exit 3", status=3)
+        self.assertEqual(self.last("verificacion")["comando"], "sh -c 'exit 3'")
+
     @skipUnless(IS_WINDOWS, "Windows npm.cmd executable resolution")
     def test_windows_verify_resolves_npm_cmd_and_returns_three(self):
         self.fake("npm", "sys.exit(3)")
@@ -500,6 +505,14 @@ class MetricsTests(OrquestaTestCase):
         self.assertIn("1,750", output)
         self.assertNotIn("formato", data)
         self.assertNotIn("Notice:", output)
+
+    def test_report_recognizes_the_2_0_implementer(self):
+        write_known_fixture(str(self.data), str(self.account_a), str(self.account_b), os.path.join(self.tmp, "work"))
+        meta, = self.account_b.rglob("agent-1.meta.json")
+        write_file(meta, json.dumps({"agentType": "orquesta:implementer"}))
+        tasks = {task["nombre"]: task for task in self.report()["tareas"]}
+        self.assertEqual(tasks["s1"]["claude"]["implementador"]["nuevos"], 1000)
+        self.assertEqual(tasks["s1"]["claude"]["otros"]["nuevos"], 10)
 
     def test_report_excludes_unknown_usage_and_still_reports_known_data(self):
         write_unknown_fixture(str(self.data), str(self.account_a), os.path.join(self.tmp, "work"))

@@ -291,14 +291,15 @@ class QuotaTests(OrquestaTestCase):
     def check_recommend(self, expected, kind="normal", env=None):
         self.assertEqual(self.command("--recommend", kind, env=env), expected)
 
-    def recommendation(self, used, model="default", effort="high", account="codex", action="codex"):
-        return f"{action} account={account} model={model} effort={effort} free={100 - used}%"
+    def recommendation(self, used, model="default", effort="high", account="codex", action="codex", reason=None):
+        suffix = f' reason="{reason}"' if reason else ""
+        return f"{action} account={account} model={model} effort={effort} free={100 - used}%{suffix}"
 
     def test_recommendation_contract_modes_models_classes_and_reserve(self):
         self.codex_configured(self.codex1, self.codex2)
         self.codex_log(self.codex1, self.codex_event(self.codex_window(26)))
         self.codex_log(self.codex2, self.codex_event(self.codex_window(40)))
-        self.check_recommend("claude")
+        self.check_recommend('claude reason="orquesta.mode is not mixed"')
         self.config("orquesta.modo", "mixto")
         self.check_recommend(self.recommendation(26))
         write_file(str(self.codex1 / "config.toml"), 'model = "gpt-from-config"\n')
@@ -322,13 +323,13 @@ class QuotaTests(OrquestaTestCase):
         self.check_recommend(self.recommendation(26, model=model))
         self.codex_log(self.codex1, self.codex_event(self.codex_window(90)))
         self.codex_log(self.codex2, self.codex_event(self.codex_window(85)))
-        self.check_recommend("claude")
+        self.check_recommend('claude reason="Codex has 15% free, below the 20% reserve"')
         self.config("orquesta.codexReserve", "10")
         self.check_recommend(self.recommendation(85, account="codex-2"))
         self.config("orquesta.codexReserve", "15")
-        self.check_recommend("claude")
+        self.check_recommend('claude reason="Codex has 15% free, below the 15% reserve"')
         self.config("--unset", "orquesta.codexReserve")
-        self.check_recommend("claude", env={"ORQUESTA_CODEX_ACCOUNTS": self.tmp})
+        self.check_recommend('claude reason="no signed-in Codex accounts"', env={"ORQUESTA_CODEX_ACCOUNTS": self.tmp})
         with self.patched_environ(), mock.patch.object(platform, "which", return_value=None):
             self.assertEqual(cmd_quota.codex_lib.recomendar("normal", self.tmp, self.now)["motivo"], "codex is not installed")
         for args in ((), ("enormous",), ("normal", "hard")):
@@ -356,22 +357,24 @@ class QuotaTests(OrquestaTestCase):
         self.codex_log(self.codex1, self.codex_event(self.codex_window(90)))
         self.codex_log(self.codex2, self.codex_event(self.codex_window(85)))
         env = {"CLAUDE_CONFIG_DIR": str(self.second)}
-        preferred = self.recommendation(85, account="codex-2")
+        reserve = 'claude reason="Codex has 15% free, below the 20% reserve"'
+        limit = "claude at limit"
+        preferred = self.recommendation(85, account="codex-2", reason=limit)
         for short, weekly, short_reset, weekly_reset, expected in (
-            (50, 50, None, None, "claude"), (85, 10, None, None, preferred),
-            (84, 79, None, None, "claude"), (10, 80, None, None, preferred),
-            (95, 90, self.past, self.past, "claude"), (95, 80, self.past, None, preferred),
+            (50, 50, None, None, reserve), (85, 10, None, None, preferred),
+            (84, 79, None, None, reserve), (10, 80, None, None, preferred),
+            (95, 90, self.past, self.past, reserve), (95, 80, self.past, None, preferred),
         ):
             with self.subTest(short=short, weekly=weekly, expires=short_reset):
                 self.save_quota(self.second, short, weekly, short_reset, weekly_reset)
                 self.check_recommend(expected, env=env)
         self.cache(self.second).unlink()
-        self.check_recommend("claude", env=env)
+        self.check_recommend(reserve, env=env)
         self.save_quota(self.second, 90, 10)
         for first, second, expected in (
-            (88, 92, self.recommendation(88)),
-            (98, 95, self.recommendation(95, account="codex-2")),
-            (98, 96, "claude"),
+            (88, 92, self.recommendation(88, reason=limit)),
+            (98, 95, self.recommendation(95, account="codex-2", reason=limit)),
+            (98, 96, 'claude reason="claude and codex at limit"'),
         ):
             self.codex_log(self.codex1, self.codex_event(self.codex_window(first)))
             self.codex_log(self.codex2, self.codex_event(self.codex_window(second)))
@@ -380,17 +383,17 @@ class QuotaTests(OrquestaTestCase):
         self.config("orquesta.compare", "2")
         self.check_recommend(preferred, env=env)
         self.codex_log(self.codex1, self.codex_event(self.codex_window(26)))
-        self.check_recommend(self.recommendation(26), env=env)
+        self.check_recommend(self.recommendation(26, reason=limit), env=env)
         self.config("--unset", "orquesta.compare")
-        self.check_recommend(self.recommendation(26), env=env)
+        self.check_recommend(self.recommendation(26, reason=limit), env=env)
         self.codex_log(self.codex1, self.codex_event(self.codex_window(90)))
-        self.check_recommend("claude", env={"CLAUDE_CONFIG_DIR": str(self.third)})
+        self.check_recommend(reserve, env={"CLAUDE_CONFIG_DIR": str(self.third)})
         self.save_quota(self.default, 90, 10)
         self.check_recommend(preferred)
         with self.patched_environ(), mock.patch.object(platform, "which", return_value=None):
             self.assertEqual(cmd_quota.codex_lib.recomendar("normal", self.tmp, self.now)["accion"], "claude")
         self.config("orquesta.mode", "claude")
-        self.check_recommend("claude", env=env)
+        self.check_recommend('claude reason="orquesta.mode is not mixed"', env=env)
 
     def test_unknown_codex_formats_and_fallback_across_logs(self):
         self.codex_configured(self.codex1)
@@ -415,9 +418,9 @@ class QuotaTests(OrquestaTestCase):
             with self.subTest(fields=fields):
                 self.codex_log(self.codex1, *events)
                 self.assertEqual(self.only_codex_rows(), [self.list_line("codex", self.unknown_text(*fields))])
-                self.check_recommend("claude")
+                self.check_recommend('claude reason="unknown Codex quota format"')
         self.save_quota(self.second, 90, 10)
-        self.check_recommend("claude", env={"CLAUDE_CONFIG_DIR": str(self.second)})
+        self.check_recommend('claude reason="unknown Codex quota format"', env={"CLAUDE_CONFIG_DIR": str(self.second)})
         self.codex_configured(self.codex1, self.codex2)
         self.codex_log(self.codex2, self.codex_event(self.codex_window(40)))
         for event in (bad_window, no_limits):

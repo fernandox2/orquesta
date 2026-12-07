@@ -36,12 +36,7 @@ def texto_de(resultado):
         return "ok"
     if resultado["estado"] == registro_lib.SIN_DATOS:
         return "no data"
-    return unknown_format(resultado["falta"])
-
-
-def unknown_format(fields):
-    detail = f" (missing {', '.join(fields)})" if fields else ""
-    return f"unknown format{detail}"
+    return registro_lib.texto_de_formato_desconocido(resultado["falta"], include_hint=False)
 
 
 def version_de(programa):

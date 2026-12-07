@@ -75,7 +75,7 @@ class SessionStartTests(OrquestaTestCase):
         self.git("init", "-q", cwd=self.cwd)
         base = self.rules.read_text(encoding="utf-8")
         codex = self.codex_rules.read_text(encoding="utf-8")
-        for key, value in (("mode", "mixed"), ("modo", "Mixto"), ("modo", "mixto"), ("mode", "claude")):
+        for key, value in (("mode", "mixed"), ("mode", "Mixed"), ("modo", "Mixto"), ("modo", "mixto"), ("mode", "claude")):
             with self.subTest(key=key, value=value):
                 self.git("config", "--unset-all", "orquesta.mode", cwd=self.cwd, check=False)
                 self.git("config", "--unset-all", "orquesta.modo", cwd=self.cwd, check=False)
@@ -174,6 +174,15 @@ class SessionStartTests(OrquestaTestCase):
         self.plugin_root = stable
         self.assertEqual(self.context(self.start("clear")), expected)
 
+    def test_mirror_skips_missing_optional_rules_and_agent(self):
+        for relative in ("rules.md", "rules-codex.md", "agents/implementer.md"):
+            (self.source / relative).unlink()
+        sincronizar_copia_estable(self.source, self.account, True)
+        stable = self.account / "orquesta"
+        self.assertTrue((stable / "bin" / "orquesta").is_file())
+        self.assertEqual((stable / "extras" / "Explore.md").read_bytes(),
+                         (self.source / "extras" / "Explore.md").read_bytes())
+
     def test_invalid_input_missing_cwd_and_missing_rules_are_tolerated(self):
         for data in ('{"source":', "", "[]"):
             with self.subTest(data=data):
@@ -198,9 +207,12 @@ class SessionStartTests(OrquestaTestCase):
         bash = find_shell("bash")
         if not bash:
             self.skipTest("Git Bash not found")
-        launcher = (self.source / "bin" / "orquesta").as_posix()
+        hooks = json.loads((Path(PLUGIN) / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        template = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        self.assertIn("\\", str(self.source))
+        command = template.replace("${CLAUDE_PLUGIN_ROOT}", str(self.source))
         result = subprocess.run(
-            [bash, "-c", f'"{launcher}" hook session-start'],
+            [bash, "-c", command],
             input=json.dumps({"source": "startup", "cwd": str(self.cwd)}).encode("utf-8"),
             env=dict(self.env, ORQUESTA_PYTHON=sys.executable.replace("\\", "/")), capture_output=True, timeout=15,
         )

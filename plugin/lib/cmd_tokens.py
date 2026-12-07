@@ -4,8 +4,8 @@ import sys
 import time
 from datetime import datetime
 
-from cmd_quota import unknown_format_text
 from orquesta_cuenta import cuenta_actual, etiqueta_de
+from orquesta_registro import texto_de_formato_desconocido
 from orquesta_transcripciones import (
     TIPO_SIN_NOMBRE,
     cuentas_claude,
@@ -95,7 +95,7 @@ def seccion(titulo, grupo, desconocidas=None):
     if grupo["modelos"]:
         return [titulo, *tabla(grupo), ""]
     if desconocidas:
-        return [titulo, f"  {unknown_format_text(desconocidas['falta'])}", ""]
+        return [titulo, f"  {texto_de_formato_desconocido(desconocidas['falta'])}", ""]
     return [titulo, "  no usage", ""]
 
 
@@ -111,7 +111,7 @@ def aviso_de_formato(resultado):
     if not formato:
         return []
     respuestas = formato["total"]["respuestas"]
-    texto = unknown_format_text(formato["total"]["falta"])
+    texto = texto_de_formato_desconocido(formato["total"]["falta"])
     return [f"Warning: {respuestas} {'response' if respuestas == 1 else 'responses'} with {texto}"]
 
 

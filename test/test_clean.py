@@ -1,16 +1,20 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest import skipIf, skipUnless
+from unittest import mock, skipIf, skipUnless
 
 from support import IS_WINDOWS, OrquestaTestCase, wait_until, write_file
 
+import cmd_clean
 from cmd_clean import preparar_rutas_de_estado
-from orquesta_platform import popen_group, terminate_tree, which
+from orquesta_platform import WorktreeRestoreError, popen_group, terminate_tree, which
 from orquesta_registro import RAZON_DE_BLOQUEO
+from orquesta_transcripciones import project_slug
 
 
 class CleanTests(OrquestaTestCase):
@@ -194,6 +198,7 @@ class CleanTests(OrquestaTestCase):
         self.assertTrue(busy.is_dir())
         self.assertTrue(second.is_dir())
         self.assertEqual(self.docker_calls(), [])
+        self.assertEqual(len(self.fake_calls("lsof")), 2)
 
     def test_local_branches_with_and_without_ancestry_and_protection(self):
         own = self.worktree("unique")
@@ -217,9 +222,13 @@ class CleanTests(OrquestaTestCase):
         self.assertTrue(self.is_locked(merged))
         self.assertTrue(self.branch_exists("dry-run"))
         self.assertTrue(self.branch_exists("contained"))
-        self.assertIn(f"Would remove worktree {merged.as_posix()} (branch dry-run)", result.stdout)
+        if IS_WINDOWS:
+            self.assertIn("Could not determine worktree use", result.stdout)
+            self.assertNotIn("Would remove worktree", result.stdout)
+        else:
+            self.assertIn(f"Would remove worktree {merged.as_posix()} (branch dry-run)", result.stdout)
         self.assertIn("Would remove branch contained", result.stdout)
-        self.assertIn("Dry run: 1 worktrees, 1 local branches", result.stdout)
+        self.assertIn(f"Dry run: {0 if IS_WINDOWS else 1} worktrees, 1 local branches", result.stdout)
         self.assertEqual(self.docker_calls(), [])
         self.assertFalse(self.state_paths()[1].exists())
 
@@ -368,10 +377,71 @@ class CleanTests(OrquestaTestCase):
         result = self.clean()
         self.assertFalse(orphan.exists())
         self.assertTrue(external.exists())
-        self.assertTrue(dirty.exists())
-        self.assertTrue(self.is_locked(dirty))
+        self.assertFalse(dirty.exists())
         self.assertIn(f"Removed worktree {orphan.as_posix()}", result.stdout)
-        self.assertIn("Cleanup: 1 worktrees", result.stdout)
+        self.assertIn("Cleanup: 2 worktrees", result.stdout)
+
+    @skipIf(IS_WINDOWS, "exercises the POSIX cwd snapshot for a comparison")
+    def test_orphan_cleanup_uses_the_codex_pid_even_when_cwd_is_busy_or_unknown(self):
+        for usage in ("busy", "unknown"):
+            with self.subTest(usage=usage):
+                orphan = self.apart(usage)
+                write_file(orphan / "untracked.txt", "comparison output\n")
+                key = "ORQUESTA_TEST_BUSY" if usage == "busy" else "ORQUESTA_TEST_USAGE_UNKNOWN"
+                self.env[key] = str(orphan)
+                try:
+                    self.clean()
+                    self.assertFalse(orphan.exists())
+                finally:
+                    del self.env[key]
+
+    def test_commands_fall_back_when_git_rejects_nul_worktree_listing(self):
+        merged = self.worktree("legacy merged", merged=True)
+        task = self.repo / ".claude" / "worktrees" / "legacy-task"
+        self.git("worktree", "add", "-qb", "legacy-task", str(task), cwd=self.repo)
+        account = Path(self.home) / ".claude"
+        (Path(self.home) / ".claude-second").mkdir()
+        write_file(account / "projects" / project_slug(task) / "session.jsonl", "saved transcript")
+        self.fake("claude")
+        real_git = which("git")
+        self.fake("git", f"""
+            import subprocess
+            if ARGV == ["worktree", "list", "--porcelain", "-z"]:
+                sys.exit(129)
+            sys.exit(subprocess.call([{real_git!r}, *ARGV]))
+            """)
+        for args in (("task", "legacy-task", "--account", "default"),
+                     ("handoff", "legacy-task", "--to", "second", "--dry-run"),
+                     ("tasks", "--json")):
+            with self.subTest(command=args[0]):
+                result = self.run_orquesta(*args, cwd=task)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("legacy-task", result.stdout)
+        self.clean(cwd=task)
+        self.assertFalse(merged.exists())
+        calls = [call["argv"] for call in self.fake_calls("git")]
+        self.assertGreaterEqual(calls.count(["worktree", "list", "--porcelain"]), 4)
+
+    def test_windows_dry_run_skips_probe_and_real_clean_reports_restore_failure(self):
+        tree = self.worktree("probe fault", merged=True)
+        source = tree.as_posix()
+        temporary = source + ".orquesta-probe"
+        error = WorktreeRestoreError(f"could not rename {temporary} back to {source}")
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with self.patched_environ(), mock.patch.object(cmd_clean, "IS_WINDOWS", True), \
+                    mock.patch.object(cmd_clean, "in_use", side_effect=error) as probe:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(cmd_clean.main(["--dry-run"]), 0)
+                    probe.assert_not_called()
+                    self.assertIn("Could not determine worktree use", out.getvalue())
+                    self.assertEqual(cmd_clean.main([]), 1)
+                self.assertIn(f"orquesta clean: {error}", err.getvalue())
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(tree.is_dir())
 
     def test_comparison_task_live_and_codex_pid_then_death(self):
         parent = self.worktree("existing task")

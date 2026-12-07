@@ -226,6 +226,7 @@ def instantanea_vigente(directorio, ventanas):
         return anterior
     etiqueta = orquesta_cuenta.etiqueta_de(directorio)
     if os.path.normcase(os.path.basename(os.path.normpath(directorio))) == ".claude":
+        # The 1.x plugin reads the same quota history with cuenta1 as its default label.
         etiqueta = "cuenta1"
     linea = {
         "v": 1,

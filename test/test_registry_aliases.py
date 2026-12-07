@@ -258,7 +258,7 @@ class DataDirTests(OrquestaTestCase):
         self.assertEqual(registro.REVISAR_FORMATOS, "check with orquesta formats")
         self.assertEqual(
             registro.texto_de_formato_desconocido(["message.usage"]),
-            "formato desconocido (falta message.usage) · check with orquesta formats",
+            "unknown format (missing message.usage) · check with orquesta formats",
         )
 
 

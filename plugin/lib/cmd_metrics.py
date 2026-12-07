@@ -10,7 +10,6 @@ from collections import defaultdict
 from datetime import datetime
 
 import orquesta_registro as registro_lib
-from cmd_formats import unknown_format
 from orquesta_platform import IS_WINDOWS, native_path, same_path, which
 from orquesta_transcripciones import cuentas_claude, desconocidas_de, leer_respuestas, listar_conversaciones, marca_de_tiempo
 
@@ -1027,13 +1026,13 @@ def avisos_de_formato(informe):
         corridas = plural(formato["codex"]["corridas"], "run", "runs")
         lineas.append(
             f"Notice: {corridas} from Codex excluded from token totals due to "
-            f"{unknown_format(formato['codex']['falta'])} · {registro_lib.REVISAR_FORMATOS}"
+            + registro_lib.texto_de_formato_desconocido(formato["codex"]["falta"])
         )
     if "claude" in formato:
         respuestas = plural(formato["claude"]["respuestas"], "response", "responses")
         lineas.append(
             f"Notice: {respuestas} from Claude excluded due to "
-            f"{unknown_format(formato['claude']['falta'])} · {registro_lib.REVISAR_FORMATOS}"
+            + registro_lib.texto_de_formato_desconocido(formato["claude"]["falta"])
         )
     return lineas + [""] if lineas else []
 

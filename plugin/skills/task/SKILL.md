@@ -26,7 +26,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 ## 5. Implementar
 Lo chico lo editas tú. Lo normal o complejo se delega:
 - El encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
-- Si `git config orquesta.mode` es `mixed`, quién implementa lo decide `orquesta quota --recommend <clase>`, como dicen las reglas de Codex (si no las tienes en el contexto, están en `rules-codex.md`, dos carpetas arriba de esta skill). Si no, `orquesta:implementer`, con `model` y `effort` según la tabla.
+- Corre `orquesta quota --recommend <clase>` y sigue su respuesta. Si empieza con `claude`, delega en `orquesta:implementer`, con `model` y `effort` según la tabla. Para `codex` o `compare`, sigue las reglas de Codex (`rules-codex.md`, dos carpetas arriba de esta skill).
 - Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador: a Sonnet, por `SendMessage`; a Codex, como dicen las reglas de Codex.
 
 ## 6. Verificar

@@ -125,11 +125,6 @@ def describir_ventana(nombre, ventana, uso, con_dia, ahora):
     return f"{nombre} {int(round(uso))}%{formatear_reinicio(ventana, con_dia, ahora)}"
 
 
-def unknown_format_text(falta):
-    detail = f" (missing {', '.join(falta)})" if falta else ""
-    return f"unknown format{detail} · {registro_lib.REVISAR_FORMATOS}"
-
-
 def describir_cuenta(cuenta, ahora, actual):
     marca = "* " if platform.same_path(cuenta["ruta"], actual) else "  "
     etiqueta = marca + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
@@ -138,7 +133,7 @@ def describir_cuenta(cuenta, ahora, actual):
     if cuenta["cuota"] is None:
         return f"{etiqueta}no data"
     if formato_desconocido(cuenta):
-        return etiqueta + unknown_format_text(cuenta["formato"]["falta"])
+        return etiqueta + registro_lib.texto_de_formato_desconocido(cuenta["formato"]["falta"])
     cinco_horas = describir_ventana(
         "5h", cuenta["ventana_cinco_horas"], cuenta["cinco_horas"], False, ahora
     )
@@ -163,7 +158,7 @@ def describir_cuenta_de_codex(cuenta, ahora):
     etiqueta = "  " + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
     cuota = cuenta["cuota"]
     if cuota["estado"] == registro_lib.DESCONOCIDO:
-        return etiqueta + unknown_format_text(cuota["falta"])
+        return etiqueta + registro_lib.texto_de_formato_desconocido(cuota["falta"])
     ventanas = cuota["ventanas"]
     if not ventanas:
         return f"{etiqueta}no data"
@@ -178,12 +173,14 @@ def describir_modo_mixto():
 
 
 def formatear_recomendacion(recomendacion):
+    motivo = recomendacion["motivo"]
+    reason = f" reason={json.dumps(motivo, ensure_ascii=False)}" if motivo else ""
     if recomendacion["accion"] == "claude":
-        return "claude"
+        return "claude" + reason
     modelo = recomendacion["modelo"] or "default"
     return (
         f"{recomendacion['accion']} account={recomendacion['cuenta']} model={modelo} "
-        f"effort={recomendacion['esfuerzo']} free={int(round(recomendacion['libre']))}%"
+        f"effort={recomendacion['esfuerzo']} free={int(round(recomendacion['libre']))}%{reason}"
     )
 
 

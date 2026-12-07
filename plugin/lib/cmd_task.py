@@ -5,9 +5,13 @@ import sys
 
 import cmd_quota as cuota
 import orquesta_platform as platform
-from orquesta_registro import env_value
+from orquesta_registro import env_value, list_worktrees
 
 USO = 'usage: orquesta task <name> ["<request>"] [-a | --account <label>]'
+WINDOWS_HELP = (
+    'On Windows, use claude.exe for requests containing &, % or ". '
+    'cmd.exe interprets these characters when Claude is a .cmd or .bat file.'
+)
 NOMBRE_VALIDO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 INVALID_NAME = "the name must start with a letter or digit and can only contain letters, digits, . _ -"
 
@@ -18,21 +22,14 @@ def main_checkout():
         return None
     try:
         checkout = subprocess.run(
-            [git, "rev-parse", "--show-toplevel"], stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if checkout.returncode:
-            return None
-        result = subprocess.run(
-            [git, "worktree", "list", "--porcelain", "-z"], capture_output=True,
-            encoding="utf-8", errors="replace",
+            [git, "rev-parse", "--show-toplevel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except OSError:
         return None
-    first = result.stdout.split("\0", 1)[0]
-    if result.returncode or not first.startswith("worktree "):
+    if checkout.returncode:
         return None
-    return os.path.realpath(platform.native_path(first[len("worktree "):]))
+    worktrees = list_worktrees(git)
+    return os.path.realpath(worktrees[0]["worktree"]) if worktrees else None
 
 
 def model_args():
@@ -54,8 +51,6 @@ def read_args(argv):
                 return None
         elif arg == "--":
             positionals.extend(args)
-        elif arg.startswith("-"):
-            return None
         else:
             positionals.append(arg)
     if positionals:
@@ -71,7 +66,7 @@ def task_error(message, code=1):
 def main(argv) -> int:
     argumentos = list(argv)
     if argumentos in (["-h"], ["--help"]):
-        print(USO)
+        print(f"{USO}\n{WINDOWS_HELP}")
         return 0
     options = read_args(argumentos)
     if options is None:

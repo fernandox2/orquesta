@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import orquesta_cuenta as cuenta_lib
+from orquesta_codex import modo_mixto
 from orquesta_platform import IS_WINDOWS, native_path, popen_detached, same_path, which
 from orquesta_registro import config_value
 
@@ -32,7 +33,7 @@ def leer_reglas(nombre):
 
 
 def reglas_de_codex(directorio):
-    if config_value("orquesta.mode", directory=directorio) != "mixed":
+    if not modo_mixto(directorio):
         return ""
     reglas = leer_reglas(CODEX_RULES)
     return "\n" + reglas if reglas else ""
@@ -65,15 +66,16 @@ def lanzar_enlace_de_memoria(directorio):
 
 
 def migrate_settings(cuenta):
+    if not cuenta_lib.stable_launcher_installed(cuenta):
+        return False
     ruta = os.path.join(cuenta, "settings.json")
     try:
-        with open(ruta, encoding="utf-8") as archivo:
-            ajustes = json.load(archivo)
+        ajustes = cuenta_lib.leer_ajustes(ruta)
     except (OSError, ValueError):
         return False
     if not isinstance(ajustes, dict) or not cuenta_lib.migrate_statusline(ajustes, cuenta):
         return False
-    cuenta_lib.escribir_atomico(ruta, json.dumps(ajustes, indent=2, ensure_ascii=False) + "\n")
+    cuenta_lib.guardar_ajustes(ruta, ajustes)
     return True
 
 
@@ -81,12 +83,8 @@ def refrescar_copia_estable(cuenta):
     estable = cuenta_lib.ruta_estable(cuenta)
     if not os.path.isdir(estable):
         return False
-    legacy = (
-        os.path.isfile(os.path.join(estable, "shell", "orquesta.zsh"))
-        and not os.path.isfile(os.path.join(estable, "bin", "orquesta"))
-    )
     cuenta_lib.sincronizar_copia_estable(RAIZ_PLUGIN, cuenta, True)
-    return legacy
+    return True
 
 
 def intentar(accion, *argumentos):
@@ -109,11 +107,10 @@ def session_start():
         intentar(lanzar_limpieza, directorio)
         intentar(lanzar_enlace_de_memoria, directorio)
         cuenta = cuenta_lib.cuenta_actual()
-        settings_updated = intentar(migrate_settings, cuenta)
-        copy_updated = intentar(refrescar_copia_estable, cuenta)
+        if intentar(refrescar_copia_estable, cuenta):
+            migrated = intentar(migrate_settings, cuenta)
         if os.path.isdir(cuenta_lib.ruta_estable(cuenta)):
             intentar(cuenta_lib.refrescar_explore_propio, RAIZ_PLUGIN, cuenta)
-        migrated = settings_updated or copy_updated
     intentar(imprimir_reglas, directorio, migrated)
     return 0
 

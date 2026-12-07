@@ -178,7 +178,7 @@ class ProcessTests(OrquestaTestCase):
         with mock.patch.object(plat, "IS_WINDOWS", True), mock.patch.object(plat.subprocess, "Popen") as popen:
             plat.popen_detached(["x"], stdout=subprocess.PIPE)
         kwargs = popen.call_args[1]
-        self.assertEqual(kwargs["creationflags"], plat.DETACHED_PROCESS | plat.CREATE_NEW_PROCESS_GROUP)
+        self.assertEqual(kwargs["creationflags"], plat.CREATE_NO_WINDOW | plat.CREATE_NEW_PROCESS_GROUP)
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stdout"], subprocess.PIPE)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
@@ -404,13 +404,31 @@ class InUseTests(OrquestaTestCase):
 
     def test_processes_using_is_none_without_lsof_or_without_output(self):
         with mock.patch.object(plat, "IS_WINDOWS", False):
-            with mock.patch.object(plat.subprocess, "run", side_effect=FileNotFoundError):
+            with mock.patch.object(plat.subprocess, "run", side_effect=FileNotFoundError), \
+                    mock.patch.object(plat.os, "listdir", side_effect=FileNotFoundError):
                 self.assertIsNone(plat.processes_using(self.tmp))
                 self.assertIsNone(plat.in_use(self.tmp))
             empty = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"")
             with mock.patch.object(plat.subprocess, "run", return_value=empty):
                 self.assertIsNone(plat.processes_using(self.tmp))
                 self.assertIsNone(plat.in_use(self.tmp))
+
+    def test_linux_without_lsof_reads_proc_once_for_multiple_worktrees(self):
+        entries = {"100": "/a/b/nested", "200": "/a/bc", "300": PermissionError()}
+
+        def cwd(path):
+            result = entries[path.split("/")[2]]
+            if isinstance(result, OSError):
+                raise result
+            return result
+
+        with mock.patch.object(plat, "IS_WINDOWS", False), mock.patch.object(plat.sys, "platform", "linux"), \
+                mock.patch.object(plat.subprocess, "run", side_effect=FileNotFoundError), \
+                mock.patch.object(plat.os, "listdir", return_value=list(entries) + ["self"]) as ls, \
+                mock.patch.object(plat.os, "readlink", side_effect=cwd):
+            self.assertEqual(plat.processes_using_many(["/a/b", "/a/bc", "/other"]),
+                             {"/a/b": [100], "/a/bc": [200], "/other": []})
+        ls.assert_called_once_with("/proc")
 
     @unittest.skipIf(IS_WINDOWS or shutil.which("lsof") is None, "needs lsof")
     def test_in_use_with_lsof(self):
@@ -535,7 +553,7 @@ class InUseTests(OrquestaTestCase):
                 raise failure
 
             with self.subTest(failure=type(failure)), mock.patch.object(plat.os, "rename", rename):
-                with mock.patch.object(plat.time, "sleep"), self.assertRaises(OSError) as raised:
+                with mock.patch.object(plat.time, "sleep"), self.assertRaises(plat.WorktreeRestoreError) as raised:
                     plat._rename_probe(directory)
                 real_rename(probe[0], directory)
                 self.assertIn(directory, str(raised.exception))
@@ -643,6 +661,18 @@ class UserPathLogicTests(OrquestaTestCase):
     def test_remove_does_not_create_a_missing_key(self):
         self.assertFalse(plat.user_path_remove("D:\\Tools\\bin"))
         self.assertNotIn(self.TEST_KEY, self.registry.keys)
+        self.broadcast.assert_not_called()
+
+    def test_user_path_preview_only_reports_actual_changes(self):
+        directory = r"D:\Tools\bin"
+        self.assertTrue(plat.user_path_add(directory, dry_run=True))
+        self.assertFalse(plat.user_path_remove(directory, dry_run=True))
+        self.assertNotIn(self.TEST_KEY, self.registry.keys)
+        self.seed('C:\\Existing;"D:/Tools/bin/"', FakeRegistry.REG_EXPAND_SZ)
+        original = self.stored()
+        self.assertFalse(plat.user_path_add(directory, dry_run=True))
+        self.assertTrue(plat.user_path_remove(directory, dry_run=True))
+        self.assertEqual(self.stored(), original)
         self.broadcast.assert_not_called()
 
     def test_a_value_of_another_type_is_left_alone(self):

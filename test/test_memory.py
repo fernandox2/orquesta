@@ -209,3 +209,38 @@ class MemoryTests(OrquestaTestCase):
                 self.assert_link(self.source, project)
                 for account in (self.source, self.central):
                     (account / "orquesta/memoria-central").unlink()
+
+    def test_link_failure_restores_an_empty_source_and_keeps_a_recreated_one(self):
+        write_file(self.source / "orquesta/memoria-central", str(self.central) + "\n")
+        self.put(self.central, "incoming", "central.md", "central")
+        source = self.memory(self.source, "incoming")
+        source.mkdir(parents=True)
+
+        def fail_link(target, path):
+            self.assertFalse(os.path.lexists(path))
+            raise OSError("cannot link memory")
+
+        with self.patched_environ(), mock.patch.object(platform, "link_dir", side_effect=fail_link), \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(cmd_memory.main(["link"]), 1)
+        self.assertEqual(list(source.iterdir()), [])
+        self.assertIn("cannot link memory", error.getvalue())
+        self.assertEqual(self.read(self.central, "incoming", "central.md"), "central")
+
+        source.rmdir()
+        (self.memory(self.central, "incoming") / "central.md").unlink()
+        self.memory(self.central, "incoming").rmdir()
+        self.put(self.source, "outgoing", "original.md", "original")
+        outgoing = self.memory(self.source, "outgoing")
+
+        def recreate_source(target, path):
+            self.assertEqual(Path(path), outgoing)
+            self.put(self.source, "outgoing", "other.md", "other")
+            raise OSError("cannot link memory")
+
+        with self.patched_environ(), mock.patch.object(platform, "link_dir", side_effect=recreate_source), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cmd_memory.main(["link"]), 1)
+        self.assertEqual(self.read(self.source, "outgoing", "other.md"), "other")
+        self.assertEqual(self.read(self.central, "outgoing", "original.md"), "original")
+        self.assertFalse((outgoing / "memory").exists())
