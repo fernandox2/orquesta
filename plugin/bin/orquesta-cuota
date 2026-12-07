@@ -8,13 +8,26 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+sys.dont_write_bytecode = True
+RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
+
+import orquesta_codex as codex_lib  # noqa: E402
+from orquesta_cuenta import etiqueta_de, leer_cuota, uso_efectivo  # noqa: E402
+
 UMBRAL_SEMANAL = 90
 DIAS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
 ANCHO_ETIQUETA = 10
 SEGUNDOS_DE_ESPERA_DE_SESION = 10
+MINUTOS_DEL_DIA = 1440
+SALIDA_USO_DE_RECOMENDAR = 64
 MENSAJE_SIN_SESION = (
     "ninguna cuenta tiene sesión iniciada: "
     "claude auth login con la cuenta que quieras usar"
+)
+USO = (
+    "uso: orquesta-cuota [--elegir [--excluir <ruta>] | --ruta <etiqueta> | "
+    "--recomendar <mecanico|normal|dificil>]"
 )
 
 
@@ -27,14 +40,6 @@ def listar_cuentas():
         ruta for ruta in glob.glob(os.path.expanduser("~/.claude-*")) if os.path.isdir(ruta)
     )
     return [principal] + adicionales
-
-
-def etiqueta_de(ruta):
-    nombre = os.path.basename(ruta.rstrip("/"))
-    if nombre == ".claude":
-        return "cuenta1"
-    prefijo = ".claude-"
-    return nombre[len(prefijo):] if nombre.startswith(prefijo) else nombre
 
 
 def entorno_de_cuenta(ruta):
@@ -59,25 +64,6 @@ def sesion_iniciada(ruta):
     except Exception:
         return None
     return iniciada if isinstance(iniciada, bool) else None
-
-
-def leer_cuota(ruta):
-    try:
-        with open(os.path.join(ruta, "orquesta-cuota.json")) as archivo:
-            contenido = json.load(archivo)
-    except Exception:
-        return None
-    return contenido if isinstance(contenido, dict) else None
-
-
-def uso_efectivo(ventana, ahora):
-    if not isinstance(ventana, dict):
-        return 0
-    reinicio = ventana.get("resets_at")
-    if isinstance(reinicio, (int, float)) and reinicio <= ahora:
-        return 0
-    porcentaje = ventana.get("used_percentage")
-    return porcentaje if isinstance(porcentaje, (int, float)) else 0
 
 
 def construir_cuenta(ruta, ahora):
@@ -154,6 +140,60 @@ def describir_cuenta(cuenta, ahora, actual):
     return f"{etiqueta}{cinco_horas} · {siete_dias}"
 
 
+def describir_ventana_de_codex(ventana, ahora):
+    minutos = ventana["minutos"]
+    return describir_ventana(
+        codex_lib.nombre_de_ventana(minutos),
+        {"resets_at": ventana["reinicia"]},
+        codex_lib.usado_vigente(ventana, ahora),
+        codex_lib.es_numero(minutos) and minutos >= MINUTOS_DEL_DIA,
+        ahora,
+    )
+
+
+def describir_cuenta_de_codex(cuenta, ahora):
+    etiqueta = "  " + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
+    ventanas = cuenta["cuota"]["ventanas"]
+    if not ventanas:
+        return f"{etiqueta}sin datos"
+    return etiqueta + " · ".join(describir_ventana_de_codex(ventana, ahora) for ventana in ventanas)
+
+
+def describir_modo_mixto():
+    return (
+        f"modo mixto · reserva {codex_lib.reserva_de()}% · "
+        f"comparaciones pendientes {codex_lib.comparaciones_pendientes()}"
+    )
+
+
+def escribir_linea(texto):
+    sys.stdout.buffer.write((texto + "\n").encode("utf-8"))
+
+
+def motivo_de(recomendacion):
+    return ' motivo="{}"'.format(recomendacion["motivo"].replace('"', "'"))
+
+
+def formatear_recomendacion(recomendacion):
+    if recomendacion["accion"] == "claude":
+        return "claude" + motivo_de(recomendacion)
+    modelo = recomendacion["modelo"] or "predeterminado"
+    linea = (
+        f"{recomendacion['accion']} cuenta={recomendacion['cuenta']} modelo={modelo} "
+        f"esfuerzo={recomendacion['esfuerzo']} libre={int(round(recomendacion['libre']))}%"
+    )
+    return linea + motivo_de(recomendacion) if recomendacion["motivo"] else linea
+
+
+def recomendar_en_consola(argumentos):
+    clase = codex_lib.normalizar_clase(argumentos[0]) if len(argumentos) == 1 else None
+    if clase is None:
+        print(USO, file=sys.stderr)
+        return SALIDA_USO_DE_RECOMENDAR
+    escribir_linea(formatear_recomendacion(codex_lib.recomendar(clase, os.getcwd(), time.time())))
+    return 0
+
+
 def imprimir_ruta_de(etiqueta):
     for ruta in listar_cuentas():
         if etiqueta_de(ruta) == etiqueta:
@@ -172,6 +212,8 @@ def rutas_excluidas_de(argumentos):
 
 
 def main(argumentos):
+    if argumentos[:1] == ["--recomendar"]:
+        return recomendar_en_consola(argumentos[1:])
     if len(argumentos) == 2 and argumentos[0] == "--ruta":
         return imprimir_ruta_de(argumentos[1])
     excluidas = rutas_excluidas_de(argumentos)
@@ -194,11 +236,15 @@ def main(argumentos):
         print(mejor["ruta"])
         return 0
     if argumentos:
-        print("uso: orquesta-cuota [--elegir [--excluir <ruta>] | --ruta <etiqueta>]", file=sys.stderr)
+        print(USO, file=sys.stderr)
         return 2
     actual = cuenta_actual()
     for cuenta in cuentas:
-        sys.stdout.buffer.write((describir_cuenta(cuenta, ahora, actual) + "\n").encode("utf-8"))
+        escribir_linea(describir_cuenta(cuenta, ahora, actual))
+    for cuenta in codex_lib.cuentas_con_cuota(os.getcwd(), ahora):
+        escribir_linea(describir_cuenta_de_codex(cuenta, ahora))
+    if codex_lib.modo_mixto():
+        escribir_linea(describir_modo_mixto())
     return 0
 
 

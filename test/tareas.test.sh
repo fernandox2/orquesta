@@ -36,6 +36,8 @@ $GIT remote set-head origin main >/dev/null
 for nombre in abierta borrador fusionada sin-pr cerrada; do
   $GIT worktree add -q "$REPO/.claude/worktrees/$nombre" -b "feat/$nombre"
 done
+$GIT worktree add -q --detach "$REPO/.claude/worktrees/abierta--codex" HEAD
+$GIT worktree lock --reason orquesta-comparacion "$REPO/.claude/worktrees/abierta--codex"
 $GIT commit -q --allow-empty -m cambio
 git -C "$REPO/.claude/worktrees/abierta" -c user.name=t -c user.email=t@t commit -q --allow-empty -m uno
 git -C "$REPO/.claude/worktrees/abierta" -c user.name=t -c user.email=t@t commit -q --allow-empty -m dos
@@ -91,6 +93,9 @@ campos() {
 
 comprobar "encabezado" "TAREA RAMA CAMBIOS ADELANTE PR CI USO" "$(tareas | head -n 1 | tr -s ' ' | sed 's/ $//')"
 comprobar "una fila por worktree enlazado, sin el principal" "5" "$(tareas | tail -n +2 | wc -l | tr -d ' ')"
+comprobar "el worktree aparte de comparación no se lista como tarea" "0" "$(tareas | grep -c -- '--codex')"
+comprobar "el worktree aparte de comparación tampoco sale en --json" "0" "$(tareas --json | grep -c -- '--codex')"
+comprobar "el aparte sigue existiendo en git" "1" "$(git -C "$REPO" worktree list | grep -c -- '--codex')"
 comprobar "PR abierto con CI verde, commits por delante y el PR más reciente de la rama" \
   "abierta feat/abierta no 2 #7 abierto verde" "$(campos abierta)"
 comprobar "PR en borrador con CI en curso" "borrador feat/borrador no 0 #8 borrador en curso" "$(campos borrador)"

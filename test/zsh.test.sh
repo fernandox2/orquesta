@@ -20,7 +20,7 @@ unset CLAUDE_CONFIG_DIR ORQUESTA_PERMISOS ORQUESTA_MODELO
 PLUGIN="$TMP/plugin"
 mkdir -p "$PLUGIN/bin" "$PLUGIN/shell" "$TMP/falso"
 cp "$AQUI/plugin/shell/orquesta.zsh" "$PLUGIN/shell/orquesta.zsh"
-for nombre in tareas gasto memoria espera-ci; do
+for nombre in tareas gasto memoria espera-ci metricas; do
   printf '#!/bin/sh\necho "%s $*"\n' "$nombre" >"$PLUGIN/bin/orquesta-$nombre"
 done
 cat >"$PLUGIN/bin/orquesta-traspasar" <<'FALSO'
@@ -66,6 +66,7 @@ comprobar "tareas llama a orquesta-tareas" "tareas --json" "$(en_zsh tareas --js
 comprobar "gasto llama a orquesta-gasto" "gasto --todas" "$(en_zsh gasto --todas)"
 comprobar "memoria llama a orquesta-memoria" "memoria estado" "$(en_zsh memoria estado)"
 comprobar "espera_ci llama a orquesta-espera-ci" "espera-ci 12 --max-min 5" "$(en_zsh espera_ci 12 --max-min 5)"
+comprobar "metricas llama a orquesta-metricas" "metricas informe --desde 7d" "$(en_zsh metricas informe --desde 7d)"
 
 : >"$REGISTRO_DE_TRASPASO"
 : >"$REGISTRO_DE_CLAUDE"

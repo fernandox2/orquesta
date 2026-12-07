@@ -9,6 +9,7 @@ RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__f
 sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
 
 import orquesta_cuenta as cuenta_lib  # noqa: E402
+import orquesta_registro as registro_lib  # noqa: E402
 
 ORIGENES_CON_REGLAS = ("startup", "clear", "compact")
 
@@ -21,9 +22,22 @@ def leer_entrada():
     return entrada if isinstance(entrada, dict) else {}
 
 
-def imprimir_reglas():
-    with open(os.path.join(RAIZ_PLUGIN, "reglas.md"), encoding="utf-8") as archivo:
-        reglas = archivo.read()
+def leer_reglas(nombre):
+    with open(os.path.join(RAIZ_PLUGIN, nombre), encoding="utf-8") as archivo:
+        return archivo.read()
+
+
+def reglas_de_codex(directorio):
+    if registro_lib.leer_config("orquesta.modo", directorio) != "mixto":
+        return ""
+    try:
+        return "\n" + leer_reglas("reglas-codex.md")
+    except OSError:
+        return ""
+
+
+def imprimir_reglas(directorio):
+    reglas = leer_reglas("reglas.md") + reglas_de_codex(directorio)
     salida = {
         "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": reglas}
     }
@@ -76,7 +90,7 @@ def main():
     origen = entrada.get("source")
     if origen not in ORIGENES_CON_REGLAS:
         return 0
-    intentar(imprimir_reglas)
+    intentar(imprimir_reglas, entrada.get("cwd"))
     if origen == "startup":
         intentar(lanzar_limpieza, entrada.get("cwd"))
         intentar(lanzar_enlace_de_memoria, entrada.get("cwd"))

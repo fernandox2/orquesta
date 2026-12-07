@@ -122,3 +122,4 @@ tareas() { "$ORQUESTA_DIR/bin/orquesta-tareas" "$@"; }
 gasto() { "$ORQUESTA_DIR/bin/orquesta-gasto" "$@"; }
 memoria() { "$ORQUESTA_DIR/bin/orquesta-memoria" "$@"; }
 espera_ci() { "$ORQUESTA_DIR/bin/orquesta-espera-ci" "$@"; }
+metricas() { "$ORQUESTA_DIR/bin/orquesta-metricas" "$@"; }

@@ -31,13 +31,16 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 
 ## 6. Implementar
 - Chico: lo editas tú.
-- Normal o complejo: `orquesta:implementador`, con `model` y `effort` según la tabla. El brief es todo lo que sabrá: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
-- Si se detiene o algo falla, ajusta el plan y sigue con `SendMessage` al mismo agente.
+- Normal o complejo: el encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
+- Si `git config orquesta.modo` es `mixto`, corre `orquesta-cuota --recomendar <clase>` (`mecanico`, `normal` o `dificil`, según la fila de la tabla) y sigue la respuesta. Si no, o si responde `claude`: `orquesta:implementador`, con `model` y `effort` según la tabla.
+  - `codex`: deja instaladas las dependencias del worktree (Codex no escribe fuera de él) y lanza `orquesta-codex --clase <clase> --encargo -`, con el encargo por stdin y `run_in_background`. Al terminar imprime un resumen y el reporte.
+  - `comparar`: lanza a la vez `orquesta:implementador` con el encargo y `orquesta-codex --aparte --clase <clase> --preparar "<comando que instala las dependencias>" --encargo -` con el mismo encargo. Codex trabaja en `<worktree>--codex`. Cuando terminen los dos, verifica los dos (paso 7) y quédate con el mejor. Si es el de Codex, `orquesta-codex --adoptar` lo trae al worktree de la tarea y guarda el de Sonnet en un respaldo.
+- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador: `SendMessage` a Sonnet u `orquesta-codex --continuar "<qué corregir>"` (con `--aparte` en una comparación). Si a Codex se le acaba la cuota en todas las cuentas (sale con 3) o falla, revisa lo que dejó y sigue con `orquesta:implementador`, con el `model` y el `effort` de su última línea. Si Sonnet se corta por un límite de uso, sigue con `orquesta-codex`, con el mismo encargo más lo que ya dejó.
 
 ## 7. Verificar
 - `git status --short` y `git diff --stat`; lee el diff de lo sustantivo.
-- Corre o confirma las pruebas del área y los chequeos previos al PR que pida el proyecto.
-- Revisa el diff contra las reglas del proyecto: comentarios, alcance de más, secretos, patrones existentes.
+- Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta-metricas verificar -- <comando>`: devuelve el código del comando y mide si pasó al primer intento. En una comparación, los mismos comandos en los dos worktrees.
+- Revisa el diff contra las reglas del proyecto: comentarios, alcance de más, secretos, patrones existentes. Cuenta los hallazgos que pidieron una corrección: van al cierre.
 - Si es complejo o riesgoso, revísalo con `orquesta:a-fondo`.
 
 ## 8. Integrar
@@ -47,6 +50,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 - Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.
 
 ## 9. Cerrar
+- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta-metricas cerrar --clase <clase> --implementador codex|sonnet --rondas <correcciones pedidas> --hallazgos <n>`. En una comparación, el implementador es el ganador y se suman `--ganador codex|sonnet|empate --hallazgos-sonnet <n> --hallazgos-codex <n>`; el cierre borra `<worktree>--codex` y descuenta una comparación.
 - PR fusionado y worktree creado con `EnterWorktree` en esta sesión: `ExitWorktree` con `remove`. Si se niega por commits que no ve en la rama original (pasa con squash o con el principal atrasado), no uses `discard_changes`: sal con `keep` y corre `orquesta-limpiar`, que borra el worktree y la rama solo después de confirmar el merge en GitHub.
 - Sesión nacida en el worktree (`claude -w`): se borra al salir, si eliges quitarlo, o cuando corra la limpieza (`orquesta-limpiar` a mano, o la automática si está activada).
 - PR todavía abierto (review o merge humano): deja el worktree; la limpieza lo borra cuando se fusione y corra.

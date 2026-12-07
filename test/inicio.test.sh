@@ -84,6 +84,38 @@ done
 sleep 0.5
 comprobar "la limpieza no se lanza en clear, compact ni resume" "no" "$([ -e "$REGISTRO" ] && echo si || echo no)"
 
+verificar_reglas_de_codex() {
+  python3 -c '
+import json, sys
+contexto = json.loads(sys.argv[1])["hookSpecificOutput"]["additionalContext"]
+reglas = open(sys.argv[2], encoding="utf-8").read()
+codex = open(sys.argv[3], encoding="utf-8").read()
+assert contexto.startswith(reglas), "empieza con las reglas del director"
+assert contexto.endswith(codex), "termina con las reglas de Codex"
+assert "## Modo mixto: Claude + Codex" in contexto
+assert 0 < len(contexto) < 10000, len(contexto)
+' "$1" "$AQUI/plugin/reglas.md" "$AQUI/plugin/reglas-codex.md"
+}
+
+REPO_MIXTO="$TMP/repo-mixto"
+git init -q -b main "$REPO_MIXTO"
+REPO_CLAUDE="$TMP/repo-claude"
+git init -q -b main "$REPO_CLAUDE"
+git -C "$REPO_CLAUDE" config orquesta.modo claude
+git -C "$REPO_MIXTO" config orquesta.modo mixto
+
+inicio_en() {
+  printf '{"source":"clear","cwd":"%s"}' "$1" | CLAUDE_CONFIG_DIR="$CUENTA" "$INICIO"
+}
+
+if verificar_reglas_de_codex "$(inicio_en "$REPO_MIXTO")"; then echo "ok   en modo mixto suma las reglas de Codex y queda bajo 10.000 caracteres"; else echo "FALLA modo mixto sin las reglas de Codex"; fallos=$((fallos + 1)); fi
+if verificar_reglas "$(inicio_en "$REPO_CLAUDE")"; then echo "ok   en modo claude solo van las reglas del director"; else echo "FALLA modo claude con reglas de más"; fallos=$((fallos + 1)); fi
+if verificar_reglas "$(inicio_en "$CWD")"; then echo "ok   sin configuración solo van las reglas del director"; else echo "FALLA sin configuración con reglas de más"; fallos=$((fallos + 1)); fi
+if verificar_reglas "$(inicio_en "$TMP/no-existe")"; then echo "ok   con un cwd inexistente solo van las reglas del director"; else echo "FALLA cwd inexistente"; fallos=$((fallos + 1)); fi
+mv "$PLUGIN/reglas-codex.md" "$PLUGIN/reglas-codex.md.ausente"
+if verificar_reglas "$(inicio_en "$REPO_MIXTO")"; then echo "ok   modo mixto sin reglas-codex.md deja las reglas del director"; else echo "FALLA modo mixto sin el archivo de Codex"; fallos=$((fallos + 1)); fi
+mv "$PLUGIN/reglas-codex.md.ausente" "$PLUGIN/reglas-codex.md"
+
 comprobar "origen desconocido no imprime nada" "" "$(inicio_con otro)"
 
 resultado_tiempo="$(python3 -c '

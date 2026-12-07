@@ -437,6 +437,69 @@ caso_19_limpieza_automatica_apagada_en_el_repo() {
   verificar "19. repo false con global true: sale con 0" [ "$CODIGO" = 0 ]
 }
 
+crear_aparte() {
+  git -C "$PRIN" worktree add -q --detach "$WT/$1--codex" main
+  git -C "$PRIN" worktree lock --reason "${2:-orquesta-comparacion}" "$WT/$1--codex"
+}
+
+registrar_pid_de_codex() {
+  local gitdir
+  gitdir=$(git -C "$WT/$1--codex" rev-parse --absolute-git-dir)
+  mkdir -p "$gitdir/orquesta"
+  echo "$2" > "$gitdir/orquesta/codex.pid"
+}
+
+caso_20_aparte_huerfano() {
+  nuevo_escenario
+  crear_aparte huerfana
+  ejecutar "$PRIN"
+  verificar "20. aparte sin tarea: se borra" negar existe_worktree huerfana--codex
+  verificar "20. aparte sin tarea: lo anuncia como los demás" salida_contiene "borrado worktree $WT_FISICO/huerfana--codex"
+  verificar "20. aparte sin tarea: cuenta como worktree borrado" salida_contiene "1 worktrees"
+}
+
+caso_21_aparte_con_tarea_viva() {
+  nuevo_escenario
+  crear_worktree_con_commit viva
+  crear_aparte viva
+  ejecutar "$PRIN"
+  verificar "21. aparte con su tarea viva: se queda" existe_worktree viva--codex
+  verificar "21. aparte con su tarea viva: sigue bloqueado" esta_bloqueado
+  verificar "21. aparte con su tarea viva: la tarea se queda" existe_worktree viva
+}
+
+caso_22_aparte_con_codex_corriendo() {
+  local pid
+  nuevo_escenario
+  crear_aparte corriendo
+  (cd "$ESC" && exec sleep 300) &
+  pid=$!
+  PIDS_A_MATAR="$PIDS_A_MATAR $pid"
+  registrar_pid_de_codex corriendo "$pid"
+  ejecutar "$PRIN"
+  verificar "22. aparte con codex vivo: se queda" existe_worktree corriendo--codex
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  ejecutar "$PRIN"
+  verificar "22. aparte con el pid ya muerto: se borra" negar existe_worktree corriendo--codex
+  crear_aparte basura
+  registrar_pid_de_codex basura "$(pid_inexistente)"
+  ejecutar "$PRIN"
+  verificar "22. aparte con un pid inexistente: se borra" negar existe_worktree basura--codex
+}
+
+caso_23_aparte_en_simulacro_y_con_otro_motivo() {
+  nuevo_escenario
+  crear_aparte sim
+  crear_aparte ajeno "disco externo"
+  ejecutar "$PRIN" --simulacro
+  verificar "23. simulacro: anuncia el aparte huérfano" salida_contiene "borraría worktree $WT_FISICO/sim--codex"
+  verificar "23. simulacro: no lo borra" existe_worktree sim--codex
+  ejecutar "$PRIN"
+  verificar "23. aparte con otro motivo de bloqueo: se queda" existe_worktree ajeno--codex
+  verificar "23. el huérfano de verdad sí se borra" negar existe_worktree sim--codex
+}
+
 caso_1_fusionada_por_merge
 caso_2_fusionada_por_squash
 caso_3_abierta
@@ -456,6 +519,10 @@ caso_16_simulacro_con_lock_vencido
 caso_17_limpieza_automatica_sin_activar
 caso_18_limpieza_automatica_activada_en_global
 caso_19_limpieza_automatica_apagada_en_el_repo
+caso_20_aparte_huerfano
+caso_21_aparte_con_tarea_viva
+caso_22_aparte_con_codex_corriendo
+caso_23_aparte_en_simulacro_y_con_otro_motivo
 
 if [ "$FALLAS" -gt 0 ]; then
   echo "$FALLAS verificaciones fallaron"
