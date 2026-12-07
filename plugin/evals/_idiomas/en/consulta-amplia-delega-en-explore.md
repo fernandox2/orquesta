@@ -1,0 +1,1 @@
+I want to understand how the cache is used in this repo: which modules use it, with which keys and when each entry is invalidated. Give me path:line for each point. Hand the reading to a subagent: I need your context for what comes next. I only want to understand it, don't change anything.

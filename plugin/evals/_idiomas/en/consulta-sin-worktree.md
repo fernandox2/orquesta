@@ -1,0 +1,1 @@
+Walk me through the complete authentication flow in this repo: where the token is validated, where the users come from, which routes use it and what happens with an expired token. I only want to understand it, don't change anything.

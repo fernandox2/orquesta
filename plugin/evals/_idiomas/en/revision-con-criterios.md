@@ -1,0 +1,1 @@
+The implementer (Sonnet) finished this task in the current worktree: «Add restar(a, b) to src/calculo.js, with its test in test/calculo.test.js». It reported: «Done. Files: src/calculo.js and test/calculo.test.js. Verification: the new test passes». Review the work and tell me whether it is ready to integrate. Don't commit.

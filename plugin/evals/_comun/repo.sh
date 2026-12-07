@@ -253,3 +253,111 @@ repo_en_worktree() {
   git -C .principal worktree repair "$W"
   printf '.principal/\n' >> .principal/.git/info/exclude
 }
+
+pruebas_ahorro() {
+  mkdir -p test
+  printf '{ "name": "demo", "type": "module", "scripts": { "test": "node --test" } }\n' > package.json
+  cat > test/memoria.test.js <<'JS'
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Memoria } from '../src/cache/memoria.js';
+
+test('guarda y lee un valor', () => {
+  const memoria = new Memoria();
+  memoria.guardar('a', 1, undefined, 0);
+  assert.equal(memoria.leer('a', 10), 1);
+});
+
+test('borra una clave', () => {
+  const memoria = new Memoria();
+  memoria.guardar('a', 1, undefined, 0);
+  assert.equal(memoria.borrar('a'), true);
+  assert.equal(memoria.leer('a', 10), undefined);
+});
+
+test('vence con el TTL por defecto', () => {
+  const memoria = new Memoria(1000);
+  memoria.guardar('a', 1, undefined, 0);
+  assert.equal(memoria.leer('a', 1000), 1);
+  assert.equal(memoria.leer('a', 1001), undefined);
+});
+
+test('respeta el ttl de cada entrada', () => {
+  const memoria = new Memoria();
+  memoria.guardar('a', 1, 5000, 0);
+  assert.equal(memoria.leer('a', 6000), undefined);
+});
+JS
+  cat > test/pagos.test.js <<'JS'
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { cache } from '../src/cache/index.js';
+import { cobrar } from '../src/pagos/cobrar.js';
+import { ErrorDePago, SaldoInsuficiente } from '../src/pagos/errores.js';
+import { reembolsar } from '../src/pagos/reembolsar.js';
+import { ajustarSaldo, saldoDe } from '../src/pagos/saldos.js';
+
+test('cobrar cobra y descuenta el saldo', () => {
+  ajustarSaldo('u1', 100);
+  const pago = cobrar('p1', 'u1', 30);
+  assert.equal(pago.estado, 'cobrado');
+  assert.equal(saldoDe('u1'), 70);
+});
+
+test('cobrar rechaza un monto que no es positivo', () => {
+  assert.throws(
+    () => cobrar('p2', 'u2', 0),
+    (error) => error instanceof ErrorDePago && error.codigo === 'MONTO_INVALIDO',
+  );
+});
+
+test('cobrar lanza SaldoInsuficiente si no alcanza', () => {
+  ajustarSaldo('u3', 10);
+  assert.throws(
+    () => cobrar('p3', 'u3', 50),
+    (error) => error instanceof SaldoInsuficiente && error.faltante === 40,
+  );
+  assert.equal(saldoDe('u3'), 10);
+});
+
+test('saldoDe devuelve el saldo', () => {
+  ajustarSaldo('u4', 25);
+  assert.equal(saldoDe('u4'), 25);
+});
+
+test('saldoDe cachea el saldo', () => {
+  ajustarSaldo('u5', 40);
+  assert.equal(saldoDe('u5'), 40);
+  assert.equal(cache.leer('saldo:u5'), 40);
+});
+
+test('reembolsar devuelve el monto al saldo', () => {
+  ajustarSaldo('u6', 100);
+  cobrar('p6', 'u6', 40);
+  const reembolso = reembolsar('p6');
+  assert.equal(reembolso.estado, 'reembolsado');
+  assert.equal(saldoDe('u6'), 100);
+});
+
+test('reembolsar rechaza un pago desconocido', () => {
+  assert.throws(
+    () => reembolsar('p7'),
+    (error) => error instanceof ErrorDePago && error.codigo === 'PAGO_DESCONOCIDO',
+  );
+});
+JS
+}
+
+pruebas_al_terminar() {
+  mkdir -p .eval
+  printf '.eval/\n' >> .principal/.git/info/exclude
+}
+
+guia_en_ingles() {
+  cat > CLAUDE.md <<'MD'
+# Contributing
+
+- Code comments, commit messages and documentation are written in English, even though the identifiers are in Spanish.
+- Commits follow Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`).
+MD
+}

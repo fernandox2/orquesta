@@ -180,7 +180,10 @@ def contexto_inicial(ruta):
 
 
 def contextos(caso, brazo):
-    valores = [contexto_inicial(c.get("tracePath")) for c in corridas(caso, brazo)]
+    valores = [
+        c["contextoInicial"] if c.get("contextoInicial") is not None else contexto_inicial(c.get("tracePath"))
+        for c in corridas(caso, brazo)
+    ]
     return [v for v in valores if v is not None]
 
 
@@ -319,7 +322,168 @@ def seccion(titulo, lineas):
     return ["", "## " + titulo, ""] + lineas
 
 
-def imprimir(ruta, datos, base=None):
+FAMILIAS = (("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku"))
+
+
+def paso(corrida):
+    score = corrida.get("score")
+    if score is not None:
+        return score == 1
+    graders = corrida.get("graders") or []
+    return bool(graders) and all(g.get("passed") for g in graders)
+
+
+def costo_sin_juez(corrida):
+    return costo(corrida) - (corrida.get("judgeCostUsd") or 0)
+
+
+def miles_de_tokens(corrida, familia):
+    uso = corrida.get("modelUsage")
+    if not isinstance(uso, dict):
+        return None
+    total = 0
+    for modelo, datos in uso.items():
+        if familia in str(modelo).lower() and isinstance(datos, dict):
+            total += sum(
+                datos.get(k) or 0
+                for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+            )
+    return total / 1000.0
+
+
+def con_rango(valores, formato):
+    if not valores:
+        return "—"
+    texto = formato % media(valores)
+    if len(valores) > 1:
+        texto += " (" + formato % min(valores) + "–" + formato % max(valores) + ")"
+    return texto
+
+
+def medias_de_caso(caso, brazo):
+    runs = corridas(caso, brazo)
+    columnas = {
+        "costo": [costo_sin_juez(c) for c in runs],
+        "duracion": [c["durationSeconds"] for c in runs if c.get("durationSeconds") is not None],
+    }
+    for etiqueta, familia in FAMILIAS:
+        columnas[etiqueta] = [v for v in (miles_de_tokens(c, familia) for c in runs) if v is not None]
+    return runs, columnas
+
+
+def es_de_ahorro(caso):
+    return str(caso.get("name") or "").startswith("ahorro-")
+
+
+def resumen_ahorro(datos):
+    casos = [c for c in datos.get("cases") or [] if es_de_ahorro(c)]
+    if not casos:
+        return None
+    encabezado = ["Caso", "Brazo", "Pasan", "Costo USD", "Duración s", "Opus", "Sonnet", "Haiku"]
+    filas = []
+    suma = {}
+    for brazo, _ in ARMAS:
+        suma[brazo] = {"pasan": 0, "total": 0, "costo": 0.0, "duracion": 0.0, "tokens": {}}
+    completos = [c for c in casos if corridas(c, "with") and corridas(c, "without")]
+    sumados = completos or casos
+    excluidos = [c.get("name") for c in casos if c not in sumados]
+    for caso in casos:
+        for brazo, etiqueta in ARMAS:
+            runs, col = medias_de_caso(caso, brazo)
+            if not runs:
+                continue
+            pasan = sum(1 for c in runs if paso(c))
+            filas.append(
+                [
+                    caso.get("name"),
+                    etiqueta + " plugin",
+                    "%d/%d" % (pasan, len(runs)),
+                    con_rango(col["costo"], "%.2f"),
+                    con_rango(col["duracion"], "%.0f"),
+                ]
+                + [con_rango(col[e], "%.0f") for e, _ in FAMILIAS]
+            )
+            if caso not in sumados:
+                continue
+            s = suma[brazo]
+            s["pasan"] += pasan
+            s["total"] += len(runs)
+            s["costo"] += media(col["costo"]) or 0.0
+            s["duracion"] += media(col["duracion"]) or 0.0
+            for e, _ in FAMILIAS:
+                if col[e]:
+                    s["tokens"][e] = s["tokens"].get(e, 0.0) + media(col[e])
+    for brazo, etiqueta in ARMAS:
+        s = suma[brazo]
+        if not s["total"]:
+            continue
+        filas.append(
+            [
+                "**Total**",
+                etiqueta + " plugin",
+                "%d/%d" % (s["pasan"], s["total"]),
+                "%.2f" % s["costo"],
+                "%.0f" % s["duracion"],
+            ]
+            + ["%.0f" % s["tokens"][e] if e in s["tokens"] else "—" for e, _ in FAMILIAS]
+        )
+    salida = tabla(encabezado, filas)
+    salida += [
+        "",
+        "Costo sin el juez, duración y miles de tokens por familia: media por corrida y, entre paréntesis, "
+        "mínimo–máximo. El total suma las medias de los casos.",
+    ]
+    if excluidos:
+        salida += [
+            "",
+            "Fuera del total y de la variación, por tener corridas en un solo brazo: %s." % ", ".join(excluidos),
+        ]
+    con, sin = suma["with"], suma["without"]
+    if con["total"] and sin["total"]:
+        salida += [
+            "",
+            "Con plugin frente a sin plugin: costo %s, duración %s."
+            % (variacion(con["costo"], sin["costo"]), variacion(con["duracion"], sin["duracion"])),
+        ]
+    return salida
+
+
+def variacion(con, sin):
+    if not sin:
+        return "—"
+    return "%+.0f %%" % ((con - sin) / sin * 100)
+
+
+def resumen_idioma(datos):
+    filas = []
+    for caso in datos.get("cases") or []:
+        nombres = [n for n in graders_de(caso) if str(n).startswith("idioma-")]
+        if not nombres:
+            continue
+        runs = corridas(caso, "with")
+        cuenta, _ = aprobados(caso, "with")
+        scores = [c["score"] if c.get("score") is not None else (1.0 if paso(c) else 0.0) for c in runs]
+        puntaje = "-" if not scores else "%.2f" % media(scores)
+        for i, nombre in enumerate(nombres):
+            filas.append([caso.get("name") if i == 0 else "", nombre, fraccion_texto(cuenta, nombre), puntaje if i == 0 else ""])
+    if not filas:
+        return None
+    return tabla(["Caso", "Grader", "Pasan (con plugin)", "Puntaje medio (con plugin)"], filas)
+
+
+def secciones_nuevas(ruta, datos, con_nombre):
+    sufijo = ": " + os.path.basename(ruta) if con_nombre else ""
+    salida = []
+    ahorro = resumen_ahorro(datos)
+    if ahorro:
+        salida += seccion("Ahorro" + sufijo, ahorro)
+    idioma = resumen_idioma(datos)
+    if idioma:
+        salida += seccion("Idioma" + sufijo, idioma)
+    return salida
+
+
+def imprimir(ruta, datos, base=None, ruta_base=None):
     salida = ["# Resumen de evals: " + os.path.basename(ruta)]
     salida += [
         "",
@@ -347,6 +511,9 @@ def imprimir(ruta, datos, base=None):
         + ["- Corridas sin graders (cuentan como 0): %d" % len(vacias)]
         + ["  - " + e for e in vacias],
     )
+    if base is not None:
+        salida += secciones_nuevas(ruta_base, base, True)
+    salida += secciones_nuevas(ruta, datos, base is not None)
     print("\n".join(salida))
 
 
@@ -363,7 +530,7 @@ def main(argv):
     if nuevo is None:
         imprimir(argv[1], base)
     else:
-        imprimir(argv[2], nuevo, base)
+        imprimir(argv[2], nuevo, base, argv[1])
     return 0
 
 
