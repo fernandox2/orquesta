@@ -1,40 +1,43 @@
-# Orquesta: desarrollo
+# Orquesta development
 
-Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Orquesta; las reglas que recibe el director viven en `plugin/rules.md`.
+Orquesta is a Claude Code plugin with its own marketplace. This guide is for Orquesta developers. The director's rules live in `plugin/rules.md`.
 
-## Estructura
+## Structure
 
-| Ruta | Qué es |
+| Path | Purpose |
 |---|---|
-| `.claude-plugin/marketplace.json` | El marketplace; apunta a `./plugin` |
-| `plugin/.claude-plugin/plugin.json` | El manifiesto. Su `version` decide qué recibe el equipo: ver «Publicar una versión» |
-| `CHANGELOG.md` | Lo que trae cada versión, con su fecha |
-| `plugin/rules.md` | Las reglas del director. Un `CLAUDE.md` dentro del plugin no se carga, así que `orquesta hook session-start` las entrega (tope de 10.000 caracteres, sumando `rules-codex.md`) |
-| `plugin/rules-codex.md` | Lo que se suma a las reglas con `orquesta.mode mixed` |
-| `plugin/agents/`, `plugin/skills/`, `plugin/hooks/hooks.json` | Lo que Claude Code carga del plugin |
-| `plugin/extras/Explore.md` | El lector; un plugin no puede reemplazar al `Explore` integrado, así que `orquesta configure` lo copia a la cuenta |
-| `plugin/bin/orquesta`, `plugin/bin/orquesta.cmd` | Lanzadores para shells POSIX y para cmd y PowerShell en Windows |
-| `plugin/lib/orquesta_main.py` | Tabla de subcomandos, despacho y versión |
-| `plugin/lib/cmd_*.py` | Implementación de cada subcomando de `orquesta` |
-| `plugin/lib/orquesta_platform.py` | Rutas, procesos, enlaces y operaciones que dependen del sistema |
-| `plugin/lib/orquesta_cuenta.py` | Copia estable con los lanzadores, comandos y bibliotecas, scripts de shell, manifiesto, reglas, implementador y `extras/Explore.md`. La comparten `orquesta configure` y `orquesta hook session-start` |
-| `plugin/lib/orquesta_registro.py` | Directorio de datos (`ORQUESTA_DATA`), identidad de la tarea, registro de `metricas.jsonl` y `cuota.jsonl` y los tres estados de lectura: datos, sin datos y formato desconocido |
-| `plugin/lib/orquesta_codex.py` | Cuentas y cuota de Codex y la recomendación de quién implementa |
-| `plugin/lib/orquesta_transcripciones.py` | Lectura de las conversaciones guardadas para `orquesta tokens` y `orquesta metrics` |
-| `plugin/shell/orquesta.sh`, `plugin/shell/orquesta.zsh` | Agregan el lanzador de la copia estable al PATH. La carga de zsh de 1.x también indica los nombres nuevos |
-| `plugin/evals/` | Los evals del director: un directorio por caso (`prompt.md`, `scaffold.sh`, `graders/`), `_comun/repo.sh` con los repos de ejemplo, `correr.sh` (lanza `claude plugin eval` con el `PATH` limpio), `resumen.py` (resume y compara corridas) y `LEEME.md` (qué mide cada caso, el costo y las pruebas manuales) |
-| `test/test_*.py` | Pruebas de `unittest` |
-| `test/evals.test.sh` | Pruebas de las herramientas de los evals (`trazas.py`, `resumen.py`, `idiomas.py` y `correr.sh`); solo macOS y Linux |
+| `.claude-plugin/marketplace.json` | Marketplace manifest pointing to `./plugin` |
+| `plugin/.claude-plugin/plugin.json` | Plugin manifest. Its `version` determines what the team receives. See “Release a version.” |
+| `CHANGELOG.md` | Changes and dates for each release |
+| `plugin/rules.md` | Director rules. Claude Code skips a plugin's `CLAUDE.md`, so `orquesta hook session-start` delivers the rules, capped at 10,000 characters including `rules-codex.md`. |
+| `plugin/rules-codex.md` | Additional rules for `orquesta.mode mixed` |
+| `plugin/agents/`, `plugin/skills/`, `plugin/hooks/hooks.json` | Plugin components loaded by Claude Code |
+| `plugin/extras/Explore.md` | Read-only agent. Plugins cannot replace the built-in `Explore`, so `orquesta configure` copies it to the account. |
+| `plugin/bin/orquesta`, `plugin/bin/orquesta.cmd` | Launchers for POSIX shells and for cmd and PowerShell on Windows |
+| `plugin/lib/orquesta_main.py` | Subcommand table, dispatch, and version |
+| `plugin/lib/cmd_*.py` | Implementation of each `orquesta` subcommand |
+| `plugin/lib/orquesta_platform.py` | Platform-specific paths, processes, links, and operations |
+| `plugin/lib/orquesta_cuenta.py` | Stable copy of the launchers, commands and libraries, shell scripts, manifest, rules, implementer, and `extras/Explore.md`. Used by `orquesta configure` and `orquesta hook session-start`. |
+| `plugin/lib/orquesta_registro.py` | Data directory (`ORQUESTA_DATA`), task identity, `metricas.jsonl` and `cuota.jsonl` logs, and three read states (data, no data, and unknown format) |
+| `plugin/lib/orquesta_codex.py` | Codex accounts and quota, and the implementation recommendation |
+| `plugin/lib/orquesta_transcripciones.py` | Reads saved conversations for `orquesta tokens` and `orquesta metrics` |
+| `plugin/shell/orquesta.sh`, `plugin/shell/orquesta.zsh` | Add the stable launcher's directory to the PATH. The 1.x zsh setup also indicates the new command names. |
+| `plugin/evals/` | Director evals. Each case has a directory (`prompt.md`, `scaffold.sh`, `graders/`). Other files include the sample repos in `_comun/repo.sh`, the `correr.sh` runner (runs `claude plugin eval` with a clean `PATH`), `resumen.py` (summarizes and compares runs), and [the eval guide](plugin/evals/README.md) (case coverage, cost, and manual tests). |
+| `test/test_*.py` | `unittest` tests |
+| `test/evals.test.sh` | Tests for eval tools (`trazas.py`, `resumen.py`, `idiomas.py`, and `correr.sh`) on macOS and Linux only |
 
-## Convenciones
+## Conventions
 
-- Comandos, opciones y mensajes del CLI 2.0 en inglés. La prosa de la documentación, las reglas y las skills sigue en español.
-- Sin comentarios en el código, salvo un POR QUÉ que no se pueda inferir.
-- Bash compatible con 3.2 (el de macOS). Python 3.8 o posterior, solo con la biblioteca estándar.
-- Nombres y rutas genéricos: ninguna ruta, cuenta ni dato personal en archivos del repo.
-- Las reglas y las skills nombran los agentes y las skills con su prefijo (`orquesta:implementer`, `orquesta:task`, `orquesta:deep`, `orquesta:configure`, `orquesta:prepare`). `Explore` conserva su nombre.
+- The repo is in English, including new code, CLI messages, docs, commits, and PRs.
+- `README.md` and `README.es.md` change in the same PR.
+- Existing internal names, including Spanish identifiers in older code and data keys on disk, stay as they are.
+- Replies to the user follow Claude Code's `language` setting.
+- Add code comments only to explain a reason that cannot be inferred.
+- Keep Bash compatible with 3.2 (the macOS version). Use Python 3.8 or later with only the standard library.
+- Use generic names and paths. Keep personal paths, accounts, and data out of repo files.
+- Use the namespaced agent and skill names in rules and skills (`orquesta:implementer`, `orquesta:task`, `orquesta:deep`, `orquesta:configure`, `orquesta:prepare`). `Explore` keeps its unprefixed name.
 
-## Pruebas
+## Tests
 
 ```sh
 python3 -m unittest discover -s test -p "test_*.py"
@@ -46,31 +49,31 @@ bash -n plugin/shell/orquesta.sh
 zsh -n plugin/shell/orquesta.zsh
 ```
 
-Las pruebas corren en directorios temporales con un `HOME` falso: nunca tocan las cuentas ni los repos reales. Un cambio de comportamiento lleva su prueba.
+Tests run in temporary directories with a fake `HOME` and never touch the real accounts or repos. Include a test for each behavior change.
 
-## Publicar una versión
+## Release a version
 
-1. Un PR sube `version` en `plugin/.claude-plugin/plugin.json` (semver: PARCHE para arreglos, MENOR para algo nuevo compatible, MAYOR si rompe algo) y agrega su entrada arriba en `CHANGELOG.md`. La `version` va solo en `plugin.json`, no en la entrada del marketplace.
-2. Con el CI verde, se fusiona.
-3. Desde un checkout de main al día y limpio, `claude plugin tag plugin --dry-run` y después `claude plugin tag plugin --push`.
-4. `estable` avanza a la etiqueta, sin forzar: `git push origin "orquesta--v<versión>^{commit}:refs/heads/estable"`.
+1. A PR bumps `version` in `plugin/.claude-plugin/plugin.json` and adds its entry at the top of `CHANGELOG.md`. Follow semver (PATCH for fixes, MINOR for compatible additions, MAJOR for breaking changes). Set `version` only in `plugin.json`, not in the marketplace entry.
+2. Merge when CI is green.
+3. From a clean, up-to-date checkout of main, run `claude plugin tag plugin --dry-run` and then `claude plugin tag plugin --push`.
+4. Fast-forward `estable` to the tag with `git push origin "orquesta--v<version>^{commit}:refs/heads/estable"`.
 
-Un commit en main sin subir `version` no le llega a nadie que instale desde GitHub.
+GitHub installs receive changes on main only after a version bump.
 
-## Seguir main
+## Follow main
 
-Quien mantiene el plugin carga su checkout principal con un marketplace local, que lee los archivos vigentes en cada sesión. En cada cuenta:
+Maintainers load their main checkout as a local marketplace, which reads the current files each session. In each account, run these commands.
 
 ```sh
 claude plugin marketplace remove orquesta
-claude plugin marketplace add "<ruta del checkout principal>"
+claude plugin marketplace add "<path to the main checkout>"
 claude plugin install orquesta@orquesta
 ```
 
-El checkout tiene que estar en main y al día. Lo que dejó `/orquesta:configure` no se toca.
+Keep the checkout on main and up to date. Leave the files installed by `/orquesta:configure` alone.
 
-## Para probar a mano
+## Manual testing
 
-`claude --plugin-dir ./plugin` carga el plugin sin instalarlo. Una cuenta de prueba aparte: `CLAUDE_CONFIG_DIR=<carpeta temporal> claude --plugin-dir ./plugin`.
+`claude --plugin-dir ./plugin` loads the plugin without installing it. To use a separate test account, run `CLAUDE_CONFIG_DIR=<temporary directory> claude --plugin-dir ./plugin`.
 
-Las pruebas usan un `codex` falso. Contra Codex de verdad, que gasta cuota real: un repo de juguete con remoto, un worktree, `ORQUESTA_DATA=<carpeta temporal>` y `orquesta codex --brief -` desde el worktree.
+Automated tests use a fake `codex`. To test against real Codex, use a sample repo with a remote, a worktree, and `ORQUESTA_DATA=<temporary directory>`. Run `orquesta codex --brief -` from the worktree. This uses real quota.

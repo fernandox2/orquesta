@@ -1,19 +1,19 @@
 ---
 name: prepare
-description: Prepara el proyecto actual para trabajar con Orquesta: .worktreeinclude, exclusiones de .claude/worktrees/ y una sección «Orquesta» en el CLAUDE.md del proyecto.
+description: "Prepares the current project for Orquesta with .worktreeinclude, exclusions for .claude/worktrees/, and an Orquesta section in the project's CLAUDE.md."
 disable-model-invocation: true
 ---
 
-Prepara este proyecto para el método. Los worktrees y el PR siguen el procedimiento de `orquesta:task`: haz este cambio como cualquier otro, en un worktree y con un PR, no sobre el checkout principal.
+Prepare this project for Orquesta. Follow `orquesta:task` for the worktree and PR. Make this change in a worktree and submit it in a PR, with no edits to the main checkout.
 
-Primero mira lo que el proyecto ya tiene (`.worktreeinclude`, `.gitignore`, `.gcloudignore`, `.dockerignore`, su `CLAUDE.md`) y haz solo lo que falte.
+First check what the project already has (`.worktreeinclude`, `.gitignore`, `.gcloudignore`, `.dockerignore`, and its `CLAUDE.md`). Add only what is missing.
 
-1. **`.worktreeinclude`.** Pregunta qué archivos ignorados por git necesita cada worktree para funcionar, normalmente `**/.env` de desarrollo. Nunca credenciales de producción ni respaldos. Con la respuesta, crea o completa el archivo en la raíz, un patrón por línea.
-2. **Exclusiones.** Agrega `.claude/worktrees/` al `.gitignore` y a las exclusiones de despliegue que existan (`.gcloudignore`, `.dockerignore`, etc.). Antes de tocar una de despliegue, avisa si el cambio puede disparar un despliegue.
-3. **CLAUDE.md del proyecto.** Agrega una sección «Orquesta», corta, con lo que falte entre estos puntos; pregunta lo que no puedas leer del repo:
-   - cómo se prueba;
-   - los envoltorios de comandos pesados (builds, suites de pruebas);
-   - si hay que preguntar antes de commitear;
-   - el script de espera del CI, si existe.
+1. **`.worktreeinclude`.** Ask which files ignored by Git each worktree needs, typically development `**/.env` files. Never include production credentials or backups. Use the answer to create or complete the file at the repo root, with one pattern per line.
+2. **Exclusions.** Add `.claude/worktrees/` to `.gitignore` and any existing deployment exclusions (`.gcloudignore`, `.dockerignore`, etc.). Before changing a deployment exclusion, warn the user if the edit can trigger a deployment.
+3. **Project `CLAUDE.md`.** Add a short “Orquesta” section with the missing items below. Ask for anything you cannot determine from the repo.
+   - How to run tests.
+   - Wrappers for heavy commands such as builds and test suites.
+   - Whether to ask before committing.
+   - The CI wait script, if one exists.
 
-Termina con un resumen de lo que cambiaste y lo que dejaste como estaba.
+Finish with a summary of your changes and what you left intact.

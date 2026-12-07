@@ -1,12 +1,12 @@
 {
   "name": "orquesta",
   "version": "1.0.0",
-  "description": "Método de trabajo para Claude Code: Opus dirige, Sonnet implementa y Haiku lee, con un worktree por cambio y limpieza de lo ya fusionado.",
+  "description": "A workflow for Claude Code with Opus as director, Sonnet as implementer, and Haiku as reader. Each change gets a worktree, with cleanup for merged work.",
   "author": {
     "name": "fernandox2"
   },
   "license": "MIT",
   "repository": "https://github.com/fernandox2/orquesta",
   "homepage": "https://github.com/fernandox2/orquesta",
-  "keywords": ["orquesta", "worktree", "subagentes", "flujo-de-trabajo", "cuota"]
+  "keywords": ["orquesta", "worktree", "subagents", "workflow", "quota"]
 }

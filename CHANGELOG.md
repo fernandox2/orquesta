@@ -1,17 +1,17 @@
-# Cambios
+# Changelog
 
-Las versiones siguen [semver](https://semver.org/lang/es/). El equipo las recibe desde la rama `estable`.
+Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
 ## 1.0.0 · 2026-12-07
 
-Primera versión estable.
+First stable release.
 
-- Las reglas del director: clasificar el pedido, delegar con `model` y `effort` según una tabla, y frenar con la cuota alta.
-- `orquesta:tarea`: cada cambio en un worktree aislado, con verificación, revisión con criterios fijos y segunda opinión de otro modelo.
-- `orquesta:implementador` y el `Explore` de Orquesta, que lee con Haiku.
-- El modo mixto con Codex: quién implementa según la cuota, comparación pareada y segunda opinión.
-- En la terminal: `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria`, `metricas`, `espera_ci` y `formatos`.
-- Traspaso entre cuentas, memoria compartida y métricas por tarea.
-- Avisos de formato desconocido en la cuota y en los tokens, en vez de mostrar 0.
-- La revisión de Codex lleva el diff en el pedido y lee solo lo necesario.
-- Evals del director, con y sin el plugin.
+- Director rules for classifying requests, delegating with `model` and `effort` from a table, and slowing down at high quota usage.
+- `orquesta:tarea` gives each change an isolated worktree, with verification, review against fixed criteria, and a second opinion from another model.
+- `orquesta:implementador` and Orquesta's `Explore`, which reads with Haiku.
+- Mixed mode with Codex for quota-based delegation, paired comparisons, and second opinions.
+- Terminal commands `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria`, `metricas`, `espera_ci`, and `formatos`.
+- Handoffs between accounts, shared memory, and per-task metrics.
+- Warnings when quota or token data uses an unknown format, replacing misleading zeroes.
+- Codex reviews receive the diff in the brief and read only what is necessary.
+- Director evals run with and without the plugin.
