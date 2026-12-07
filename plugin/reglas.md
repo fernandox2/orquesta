@@ -25,7 +25,7 @@ Pasa `model` y `effort` en cada llamada al Agent, según esta tabla:
 | Cambio mecánico: renombres, boilerplate, ajustar pruebas | `orquesta:implementador` | sonnet | medium |
 | Implementación normal | `orquesta:implementador` | sonnet | high |
 | Implementación difícil | `orquesta:implementador` | sonnet | max |
-| Segunda opinión de lo que implementó Codex | `Explore` | sonnet | high |
+| Segunda opinión | `Explore` | sonnet | high |
 
 - Una o dos lecturas o ediciones puntuales las haces tú: cada subagente paga un arranque fijo.
 - Junta las preguntas relacionadas en un solo `Explore` y relee tú las líneas citadas de las que dependa el plan.

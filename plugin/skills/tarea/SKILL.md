@@ -32,14 +32,12 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 ## 6. Implementar
 - Chico: lo editas tú.
 - Normal o complejo: el encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
-- Si `git config orquesta.modo` es `mixto`, corre `orquesta-cuota --recomendar <clase>` (`mecanico`, `normal` o `dificil`, según la fila de la tabla) y sigue la respuesta. Si no, o si responde `claude`: `orquesta:implementador`, con `model` y `effort` según la tabla.
-  - `codex`: deja instaladas las dependencias del worktree (Codex no escribe fuera de él) y lanza `orquesta-codex --clase <clase> --encargo -`, con el encargo por stdin y `run_in_background`. Al terminar imprime un resumen y el reporte.
-  - `comparar`: lanza a la vez `orquesta:implementador` con el encargo y `orquesta-codex --aparte --clase <clase> --preparar "<comando que instala las dependencias>" --encargo -` con el mismo encargo. Codex trabaja en `<worktree>--codex`. Cuando terminen los dos, verifica los dos (paso 7) y quédate con el mejor. Si es el de Codex, `orquesta-codex --adoptar` lo trae al worktree de la tarea y guarda el de Sonnet en un respaldo.
-- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador: `SendMessage` a Sonnet u `orquesta-codex --continuar "<qué corregir>"` (con `--aparte` en una comparación). Si a Codex se le acaba la cuota en todas las cuentas (sale con 3) o falla, revisa lo que dejó y sigue con `orquesta:implementador`, con el `model` y el `effort` de su última línea. Si Sonnet se corta por un límite de uso, sigue con `orquesta-codex`, con el mismo encargo más lo que ya dejó.
+- Lanza `orquesta:implementador` con `model` y `effort` según la tabla. En modo mixto, antes sigue las reglas de Codex.
+- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador, por `SendMessage`.
 
 ## 7. Verificar
 - `git status --short` y `git diff --stat`; lee el diff de lo sustantivo.
-- Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta-metricas verificar -- <comando>`: devuelve el código del comando y mide si pasó al primer intento. En una comparación, los mismos comandos en los dos worktrees.
+- Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta-metricas verificar -- <comando>`: devuelve el código del comando y mide si pasó al primer intento.
 - Revisa el diff con estos criterios, siempre, y marca cada hallazgo como bloqueante o menor:
   - **Objetivo:** cumple cada punto del encargo y nada más.
   - **Correcto:** casos borde, errores, datos existentes y concurrencia, si aplica.
@@ -48,9 +46,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
   - **Reglas:** comentarios, secretos y convenciones del proyecto.
 - Segunda opinión, si la tarea no es chica: la da el modelo que no implementó, sin tu opinión.
   - Si implementó Sonnet: `orquesta-codex --revisar --encargo -`, con el mismo encargo que recibió Sonnet por stdin. En las normales, solo si hay Codex con cuota; en las complejas o riesgosas, siempre.
-  - Si implementó Codex: `Explore` con `model: sonnet` y `effort: high`, con el encargo y la consigna de revisar el diff con los mismos criterios, sin tu opinión.
-  - En una comparación, Codex revisa el worktree de la tarea (el brazo de Sonnet, sin `--aparte`) y `Explore` revisa `<worktree>--codex`.
-  - Si `--revisar` sale distinto de 0 (sin cuota, sin Codex o por tiempo), la segunda opinión la da `Explore`, igual que arriba; en las complejas o riesgosas no se integra sin ella.
+  - Si implementó Codex, o si `--revisar` sale distinto de 0 (sin cuota, sin Codex o por tiempo): `Explore` con `model: sonnet` y `effort: high`, con el encargo y la consigna de revisar el diff con los mismos criterios. En las complejas o riesgosas no se integra sin ella.
   - Verifica cada hallazgo contra el código antes de aceptarlo.
 - Los bloqueantes vuelven al mismo implementador, con `ruta:línea` y qué se espera; después, otra verificación. Repite hasta que no quede ninguno, con un máximo de 3 rondas; si no alcanza, corrige tú o replantea el plan. Los menores se corrigen o se anotan en el PR.
 - Si es complejo o riesgoso, haz tu revisión con `orquesta:a-fondo`.
@@ -63,7 +59,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 - Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.
 
 ## 9. Cerrar
-- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta-metricas cerrar --clase <clase> --implementador codex|sonnet --rondas <correcciones pedidas> --hallazgos <n> --hallazgos-revisor <n>`, este último si hubo segunda opinión. En una comparación, el implementador es el ganador y se suman `--ganador codex|sonnet|empate --hallazgos-sonnet <n> --hallazgos-codex <n>`; el cierre borra `<worktree>--codex` y descuenta una comparación.
+- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta-metricas cerrar --clase <clase> --implementador codex|sonnet --rondas <correcciones pedidas> --hallazgos <n> --hallazgos-revisor <n>`, este último si hubo segunda opinión.
 - PR fusionado y worktree creado con `EnterWorktree` en esta sesión: `ExitWorktree` con `remove`. Si se niega por commits que no ve en la rama original (pasa con squash o con el principal atrasado), no uses `discard_changes`: sal con `keep` y corre `orquesta-limpiar`, que borra el worktree y la rama solo después de confirmar el merge en GitHub.
 - Sesión nacida en el worktree (`claude -w`): se borra al salir, si eliges quitarlo, o cuando corra la limpieza (`orquesta-limpiar` a mano, o la automática si está activada).
 - PR todavía abierto (review o merge humano): deja el worktree; la limpieza lo borra cuando se fusione y corra.
