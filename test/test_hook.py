@@ -18,12 +18,10 @@ class SessionStartTests(OrquestaTestCase):
         self.copy_plugin(commands=True)
         self.source = Path(self.plugin_root)
         plugin = Path(PLUGIN)
-        for part in ("extras", "shell"):
+        for part in ("agents", "extras", "shell"):
             shutil.copytree(plugin / part, self.source / part)
-        self.rules = next(plugin / name for name in ("rules.md", "reglas.md") if (plugin / name).is_file())
-        self.codex_rules = next(
-            plugin / name for name in ("rules-codex.md", "reglas-codex.md") if (plugin / name).is_file()
-        )
+        self.rules = plugin / "rules.md"
+        self.codex_rules = plugin / "rules-codex.md"
         for rules in (self.rules, self.codex_rules):
             shutil.copy2(rules, self.source / rules.name)
         self.account = Path(self.home) / ".claude-test account"
@@ -73,7 +71,7 @@ class SessionStartTests(OrquestaTestCase):
                 self.assertEqual(self.start(source).stdout, "")
         self.assertFalse(self.fake_calls("session_probe"))
 
-    def test_rule_candidates_and_mixed_mode(self):
+    def test_rules_and_mixed_mode(self):
         self.git("init", "-q", cwd=self.cwd)
         base = self.rules.read_text(encoding="utf-8")
         codex = self.codex_rules.read_text(encoding="utf-8")
@@ -89,11 +87,6 @@ class SessionStartTests(OrquestaTestCase):
         self.git("config", "orquesta.mode", "mixed", cwd=self.cwd)
         (self.source / self.codex_rules.name).unlink()
         self.assertEqual(self.context(self.start("clear")), base)
-        write_file(self.source / "reglas.md", "old rules")
-        write_file(self.source / "reglas-codex.md", "old Codex rules")
-        self.assertEqual(self.context(self.start("clear")), (
-            "old rules" if self.rules.name == "reglas.md" else base
-        ) + "\nold Codex rules")
         write_file(self.source / "rules.md", "new rules")
         write_file(self.source / "rules-codex.md", "new Codex rules")
         self.assertEqual(self.context(self.start("clear")), "new rules\nnew Codex rules")
@@ -164,6 +157,22 @@ class SessionStartTests(OrquestaTestCase):
         self.start()
         self.wait_for_probes(2)
         self.assertEqual(explore.read_bytes(), b"User's Explore\n")
+
+    def test_startup_refreshes_the_stable_rules_and_implementer(self):
+        sincronizar_copia_estable(self.source, self.account, True)
+        stable = self.account / "orquesta"
+        self.git("init", "-q", cwd=self.cwd)
+        self.git("config", "orquesta.mode", "mixed", cwd=self.cwd)
+        files = ("rules.md", "rules-codex.md", "agents/implementer.md")
+        for relative in files:
+            write_file(self.source / relative, relative + "\n")
+        expected = "rules.md\n\nrules-codex.md\n"
+        self.assertEqual(self.context(self.start()), expected)
+        self.wait_for_probes(1)
+        for relative in files:
+            self.assertEqual((stable / relative).read_bytes(), (self.source / relative).read_bytes())
+        self.plugin_root = stable
+        self.assertEqual(self.context(self.start("clear")), expected)
 
     def test_invalid_input_missing_cwd_and_missing_rules_are_tolerated(self):
         for data in ('{"source":', "", "[]"):

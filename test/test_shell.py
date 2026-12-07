@@ -75,3 +75,14 @@ class ShellTests(OrquestaTestCase):
                 if old == "tarea":
                     self.assertIn("--account instead of -c", result.stderr)
                     self.assertIn("'orquesta handoff' instead of --traspasar", result.stderr)
+
+    def test_legacy_handoff_forms_show_the_migration_notice_without_launching_claude(self):
+        self.fake("claude")
+        script = self.stable / "shell" / "orquesta.zsh"
+        for args in ((), ("task-one",), ("task-one", "-c", "second"),
+                     ("task-one", "extra"), ("task-one", "-c")):
+            with self.subTest(args=args):
+                result = self.shell("zsh", '. "$1"; shift; tarea --traspasar "$@"', script, *args)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertIn("'orquesta handoff' instead of --traspasar", result.stderr)
+        self.assertEqual(self.fake_calls("claude"), [])

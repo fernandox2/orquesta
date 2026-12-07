@@ -246,7 +246,7 @@ def cuenta_para_la_corrida(etiqueta_pedida, directorio):
 
 
 def cuerpo_del_implementador():
-    with open(os.path.join(RAIZ_PLUGIN, "agents", "implementador.md"), encoding="utf-8") as archivo:
+    with open(os.path.join(RAIZ_PLUGIN, "agents", "implementer.md"), encoding="utf-8") as archivo:
         texto = archivo.read()
     cierre = texto.find("\n---\n", 3) if texto.startswith("---\n") else -1
     return (texto[cierre + 5:] if cierre != -1 else texto).strip()

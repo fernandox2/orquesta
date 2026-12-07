@@ -9,8 +9,8 @@ from orquesta_registro import config_value
 
 RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 ORIGENES_CON_REGLAS = ("startup", "clear", "compact")
-BASE_RULES = ("rules.md", "reglas.md")
-CODEX_RULES = ("rules-codex.md", "reglas-codex.md")
+BASE_RULES = "rules.md"
+CODEX_RULES = "rules-codex.md"
 MIGRATION_NOTICE = "Orquesta updated this account to 2.0: status line and terminal commands now use 'orquesta <command>'"
 USO = "usage: orquesta hook {session-start,guard}"
 
@@ -23,14 +23,12 @@ def leer_entrada():
     return entrada if isinstance(entrada, dict) else {}
 
 
-def leer_reglas(candidatos):
-    for nombre in candidatos:
-        try:
-            with open(os.path.join(RAIZ_PLUGIN, nombre), encoding="utf-8") as archivo:
-                return archivo.read()
-        except OSError:
-            continue
-    return ""
+def leer_reglas(nombre):
+    try:
+        with open(os.path.join(RAIZ_PLUGIN, nombre), encoding="utf-8") as archivo:
+            return archivo.read()
+    except OSError:
+        return ""
 
 
 def reglas_de_codex(directorio):

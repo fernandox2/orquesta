@@ -9,6 +9,7 @@ import sys
 import time
 import types
 import unittest
+import uuid
 from unittest import mock
 
 from support import IS_WINDOWS, LIB, OrquestaTestCase, wait_until, write_file
@@ -255,6 +256,19 @@ class ProcessTests(OrquestaTestCase):
         self.assertEqual(run.call_args_list[1][0][0], ["taskkill", "/T", "/F", "/PID", "99"])
         proc.wait.assert_called_once()
 
+    def test_terminate_tree_ignores_nonpositive_pids(self):
+        for windows in (False, True):
+            proc = types.SimpleNamespace(pid=0, wait=mock.Mock())
+            with self.subTest(windows=windows), mock.patch.object(plat, "IS_WINDOWS", windows):
+                with mock.patch.object(plat, "_terminate_group") as group, mock.patch.object(
+                    plat.subprocess, "run"
+                ) as run:
+                    for target in (0, -1, proc):
+                        plat.terminate_tree(target)
+                    group.assert_not_called()
+                    run.assert_not_called()
+                    proc.wait.assert_not_called()
+
     def test_hangup_signal(self):
         self.assertEqual(plat.hangup_signal(), getattr(signal, "SIGHUP", None))
         with mock.patch.object(plat, "signal", types.SimpleNamespace()):
@@ -487,6 +501,46 @@ class InUseTests(OrquestaTestCase):
         self.assertEqual(len(calls), 4)
         self.assertTrue(os.path.isfile(os.path.join(directory, "sub", "file.txt")))
 
+    def test_the_rename_probe_restores_the_directory_after_an_interrupt(self):
+        directory = self.make_dir()
+        real_rename = os.rename
+        for interruption in (1, 2):
+            calls = []
+
+            def rename(source, destination):
+                calls.append((source, destination))
+                if len(calls) == 2 and interruption == 2:
+                    raise KeyboardInterrupt
+                real_rename(source, destination)
+                if len(calls) == 1 and interruption == 1:
+                    raise KeyboardInterrupt
+
+            with self.subTest(interruption=interruption), mock.patch.object(plat.os, "rename", rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    plat._rename_probe(directory)
+                self.assertTrue(os.path.isfile(os.path.join(directory, "sub", "file.txt")))
+                self.assertFalse(os.path.exists(calls[0][1]))
+
+    def test_an_interrupted_probe_names_both_paths_if_recovery_fails(self):
+        directory = self.make_dir()
+        real_rename = os.rename
+        for failure in (PermissionError(errno.EACCES, "denied"), KeyboardInterrupt()):
+            probe = []
+
+            def rename(source, destination):
+                if not probe:
+                    real_rename(source, destination)
+                    probe.append(destination)
+                    raise KeyboardInterrupt
+                raise failure
+
+            with self.subTest(failure=type(failure)), mock.patch.object(plat.os, "rename", rename):
+                with mock.patch.object(plat.time, "sleep"), self.assertRaises(OSError) as raised:
+                    plat._rename_probe(directory)
+                real_rename(probe[0], directory)
+                self.assertIn(directory, str(raised.exception))
+                self.assertIn(probe[0], str(raised.exception))
+
 
 class FakeKey:
     def __init__(self, values):
@@ -514,6 +568,12 @@ class FakeRegistry:
     def CreateKeyEx(self, root, subkey, reserved, access):
         self.opened.append((root, subkey))
         return FakeKey(self.keys.setdefault(subkey, {}))
+
+    def OpenKey(self, root, subkey, reserved, access):
+        self.opened.append((root, subkey))
+        if subkey not in self.keys:
+            raise FileNotFoundError(subkey)
+        return FakeKey(self.keys[subkey])
 
     def QueryValueEx(self, key, name):
         if name not in key.values:
@@ -576,8 +636,14 @@ class UserPathLogicTests(OrquestaTestCase):
         self.assertFalse(plat.user_path_remove("D:\\Tools\\bin"))
 
     def test_remove_without_a_value_changes_nothing(self):
+        self.registry.keys[self.TEST_KEY] = {}
         self.assertFalse(plat.user_path_remove("D:\\Tools\\bin"))
         self.assertNotIn("Path", self.registry.keys[self.TEST_KEY])
+
+    def test_remove_does_not_create_a_missing_key(self):
+        self.assertFalse(plat.user_path_remove("D:\\Tools\\bin"))
+        self.assertNotIn(self.TEST_KEY, self.registry.keys)
+        self.broadcast.assert_not_called()
 
     def test_a_value_of_another_type_is_left_alone(self):
         self.seed("whatever", FakeRegistry.REG_DWORD)
@@ -614,18 +680,17 @@ class WindowsUserPathTests(OrquestaTestCase):
         import winreg
 
         self.winreg = winreg
-        self.key = "Software\\OrquestaTest\\Environment-%d-%s" % (os.getpid(), os.urandom(3).hex())
+        self.key = "Software\\OrquestaTest-" + uuid.uuid4().hex
         self.addCleanup(self.delete_key)
         patcher = mock.patch.dict(os.environ, {"ORQUESTA_TEST_REGISTRY_KEY": self.key})
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def delete_key(self):
-        for key in (self.key, "Software\\OrquestaTest"):
-            try:
-                self.winreg.DeleteKey(self.winreg.HKEY_CURRENT_USER, key)
-            except OSError:
-                pass
+        try:
+            self.winreg.DeleteKey(self.winreg.HKEY_CURRENT_USER, self.key)
+        except FileNotFoundError:
+            pass
 
     def read(self):
         with self.winreg.OpenKey(self.winreg.HKEY_CURRENT_USER, self.key) as handle:
@@ -646,6 +711,11 @@ class WindowsUserPathTests(OrquestaTestCase):
         self.assertTrue(plat.user_path_remove(directory))
         self.assertFalse(plat.user_path_remove(directory))
         self.assertEqual(self.read()[0], "")
+
+    def test_removing_from_a_missing_key_does_not_create_it(self):
+        self.assertFalse(plat.user_path_remove(os.path.join(self.tmp, "bin")))
+        with self.assertRaises(FileNotFoundError):
+            self.winreg.OpenKey(self.winreg.HKEY_CURRENT_USER, self.key)
 
     def test_the_type_and_the_other_entries_are_kept(self):
         directory = os.path.join(self.tmp, "tools", "bin")

@@ -1,5 +1,5 @@
 ---
-name: a-fondo
+name: deep
 description: Sube el razonamiento al máximo por el resto del turno. Invócala antes de planear un cambio complejo o riesgoso, al buscar la causa raíz de una falla difícil, al revisar un diff complejo o riesgoso o al decidir arquitectura. No la uses para trabajo mecánico.
 effort: max
 ---

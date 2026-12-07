@@ -1,10 +1,12 @@
-#!/usr/bin/env python3
 import json
+import math
 import subprocess
 import sys
 import time
 
-USO = "uso: orquesta-espera-ci <pr> [--sha <sha>] [--intervalo <s>=30] [--max-min <m>=60]"
+from orquesta_platform import which
+
+USO = "usage: orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]"
 SALIDA_USO = 64
 BUCKETS_FALLIDOS = ("fail", "cancel")
 
@@ -14,8 +16,8 @@ def leer_argumentos(argumentos):
         return None
     opciones = {"pr": argumentos[0], "sha": None, "intervalo": 30.0, "max_min": 60.0}
     resto = argumentos[1:]
-    conversores = {"--sha": str, "--intervalo": float, "--max-min": float}
-    claves = {"--sha": "sha", "--intervalo": "intervalo", "--max-min": "max_min"}
+    conversores = {"--sha": str, "--interval": float, "--max-minutes": float}
+    claves = {"--sha": "sha", "--interval": "intervalo", "--max-minutes": "max_min"}
     while resto:
         if len(resto) < 2 or resto[0] not in conversores:
             return None
@@ -24,16 +26,21 @@ def leer_argumentos(argumentos):
         except ValueError:
             return None
         resto = resto[2:]
-    if opciones["intervalo"] < 0 or opciones["max_min"] < 0:
+    if not all(math.isfinite(opciones[key]) and opciones[key] >= 0 for key in ("intervalo", "max_min")):
         return None
     return opciones
 
 
 def ejecutar_gh(argumentos):
+    gh = which("gh")
+    if not gh:
+        return None
     try:
-        resultado = subprocess.run(["gh", *argumentos], capture_output=True, text=True)
+        resultado = subprocess.run(
+            [gh, *argumentos], capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+        )
         return json.loads(resultado.stdout)
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -45,51 +52,51 @@ def head_del_pr(pr):
 
 def checks_del_pr(pr):
     contenido = ejecutar_gh(["pr", "checks", pr, "--json", "name,state,bucket,link"])
-    return contenido if isinstance(contenido, list) else None
+    return contenido if isinstance(contenido, list) and all(isinstance(check, dict) for check in contenido) else None
 
 
 def evaluar(opciones):
     if opciones["sha"]:
         head = head_del_pr(opciones["pr"])
         if head is None:
-            return None, "no pude leer el PR"
+            return None, "could not read the PR"
         if not head.startswith(opciones["sha"]):
-            return None, f"el head del PR es {head[:9]}, no {opciones['sha'][:9]}"
+            return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
     checks = checks_del_pr(opciones["pr"])
     if not checks:
-        return None, "el PR no tiene checks todavía"
+        return None, "PR has no checks yet"
     pendientes = [c for c in checks if c.get("bucket") == "pending"]
     if pendientes:
-        return None, f"{len(pendientes)} de {len(checks)} checks pendientes"
+        return None, f"{len(pendientes)} of {len(checks)} checks pending"
     return checks, None
 
 
 def informar(checks):
     fallidos = [c for c in checks if c.get("bucket") in BUCKETS_FALLIDOS]
     if not fallidos:
-        print(f"verde: {len(checks)} checks")
+        print(f"Green: {len(checks)} checks")
         return 0
-    print(f"fallan {len(fallidos)} de {len(checks)} checks:")
+    print(f"{len(fallidos)} of {len(checks)} checks failed:")
     for check in fallidos:
-        print(f"- {check.get('name')}: {check.get('link') or 'sin enlace'}")
+        print(f"- {check.get('name')}: {check.get('link') or 'no link'}")
     return 1
 
 
 def main(argumentos):
+    if argumentos in (["--help"], ["-h"]):
+        print(USO)
+        return 0
     opciones = leer_argumentos(argumentos)
     if opciones is None:
-        print(USO, file=sys.stderr)
+        print(f"orquesta wait-ci: invalid arguments\n{USO}", file=sys.stderr)
         return SALIDA_USO
     limite = time.monotonic() + opciones["max_min"] * 60
     while True:
         checks, motivo = evaluar(opciones)
         if checks is not None:
             return informar(checks)
-        if time.monotonic() >= limite:
-            print(f"tiempo agotado tras {opciones['max_min']:g} min: {motivo}", file=sys.stderr)
+        remaining = limite - time.monotonic()
+        if remaining <= 0:
+            print(f"orquesta wait-ci: timed out after {opciones['max_min']:g} min: {motivo}", file=sys.stderr)
             return 2
-        time.sleep(opciones["intervalo"])
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+        time.sleep(min(opciones["intervalo"], remaining))

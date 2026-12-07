@@ -1,0 +1,102 @@
+import sys
+from pathlib import Path
+from unittest import skipUnless
+
+from support import IS_WINDOWS, OrquestaTestCase
+
+PENDING = [
+    {"name": "build", "bucket": "pending", "link": "https://ci/1"},
+    {"name": "lint", "bucket": "pass", "link": "https://ci/2"},
+]
+GREEN = [
+    {"name": "build", "bucket": "pass", "link": "https://ci/1"},
+    {"name": "lint", "bucket": "pass", "link": "https://ci/2"},
+    {"name": "extra", "bucket": "skipping", "link": ""},
+]
+FAILED = [
+    {"name": "build", "bucket": "fail", "link": "https://ci/1"},
+    {"name": "lint", "bucket": "pass", "link": "https://ci/2"},
+]
+
+
+class WaitCiTests(OrquestaTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["ORQUESTA_PYTHON"] = sys.executable
+
+    def scenario(self, checks=(), heads=()):
+        self.fake("gh", f"""
+            options = {{"checks": {checks!r}, "view": {heads!r}}}
+            if ARGV[0] != "pr" or not options[ARGV[1]]:
+                sys.exit(2)
+            with open(LOG, encoding="utf-8") as handle:
+                seen = sum(json.loads(line)["argv"][1] == ARGV[1] for line in handle)
+            sequence = options[ARGV[1]]
+            item = sequence[min(seen, len(sequence)) - 1]
+            if ARGV[1] == "view":
+                print(json.dumps({{"headRefOid": item}}))
+            else:
+                print(json.dumps(item))
+                buckets = {{check["bucket"] for check in item}}
+                sys.exit(1 if "fail" in buckets else 8 if "pending" in buckets else 0)
+            """)
+
+    def wait_ci(self, *args, minutes="1"):
+        return self.run_orquesta("wait-ci", "7", "--interval", "0", "--max-minutes", minutes, *args)
+
+    def queries(self):
+        return [call["argv"][1] for call in self.fake_calls("gh")]
+
+    def test_waits_until_all_checks_are_green(self):
+        self.scenario(checks=[PENDING, PENDING, GREEN])
+        result = self.wait_ci()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Green: 3 checks\n", ""))
+        self.assertEqual(self.queries(), ["checks"] * 3)
+
+    def test_failed_check_includes_its_link(self):
+        self.scenario(checks=[PENDING, FAILED])
+        result = self.wait_ci()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "1 of 2 checks failed:\n- build: https://ci/1\n")
+
+    def test_waits_for_checks_to_appear(self):
+        self.scenario(checks=[[], [], GREEN])
+        self.assertEqual(self.wait_ci().returncode, 0)
+        self.assertEqual(self.queries(), ["checks"] * 3)
+
+    def test_waits_for_requested_head_before_checking(self):
+        self.scenario(checks=[FAILED], heads=["aaaaaaaaaaaa1111"] * 2 + ["bbbbbbbbbbbb2222"])
+        result = self.wait_ci("--sha", "bbbbbbb")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.queries(), ["view"] * 3 + ["checks"])
+
+    def test_timeout_reports_unmatched_head(self):
+        self.scenario(checks=[GREEN], heads=["aaaaaaaaaaaa1111"])
+        result = self.wait_ci("--sha", "bbbbbbb", minutes="0")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "orquesta wait-ci: timed out after 0 min: PR head is aaaaaaaaa, waiting for bbbbbbb\n")
+        self.assertEqual(self.queries(), ["view"])
+
+    def test_timeout_reports_pending_checks(self):
+        self.scenario(checks=[PENDING])
+        result = self.wait_ci(minutes="0.01")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "orquesta wait-ci: timed out after 0.01 min: 1 of 2 checks pending\n")
+
+    def test_failed_gh_times_out(self):
+        self.scenario()
+        self.assertEqual(self.wait_ci(minutes="0").returncode, 2)
+
+    def test_invalid_arguments(self):
+        for args in ((), ("7", "--interval", "abc"), ("7", "--interval", "nan"), ("7", "--max-minutes", "-1")):
+            with self.subTest(args=args):
+                result = self.run_orquesta("wait-ci", *args)
+                self.assertEqual(result.returncode, 64)
+                self.assertIn("usage: orquesta wait-ci", result.stderr)
+
+    @skipUnless(IS_WINDOWS, "Windows executable resolution of gh.cmd")
+    def test_windows_gh_cmd(self):
+        self.scenario(checks=[GREEN])
+        self.assertTrue((Path(self.bin) / "gh.cmd").is_file())
+        self.assertEqual(self.wait_ci().returncode, 0)
+        self.assertEqual(self.queries(), ["checks"])

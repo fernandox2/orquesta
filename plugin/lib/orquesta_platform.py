@@ -132,6 +132,8 @@ def popen_detached(args, **kwargs):
 def terminate_tree(proc_or_pid, grace_seconds=5):
     proc = proc_or_pid if hasattr(proc_or_pid, "pid") else None
     pid = proc.pid if proc is not None else proc_or_pid
+    if pid <= 0:
+        return
     if IS_WINDOWS:
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
@@ -271,14 +273,24 @@ def _rename_probe(path):
     source = os.path.abspath(path)
     probe = "%s.orquesta-probe-%d-%s" % (source, os.getpid(), os.urandom(4).hex())
     try:
-        os.rename(source, probe)
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        if isinstance(error, PermissionError) or getattr(error, "winerror", None) in IN_USE_WINERRORS:
-            return True
+        try:
+            os.rename(source, probe)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if isinstance(error, PermissionError) or getattr(error, "winerror", None) in IN_USE_WINERRORS:
+                return True
+            raise
+        _restore_probe(probe, source)
+    except KeyboardInterrupt:
+        if os.path.lexists(probe):
+            try:
+                _restore_probe(probe, source)
+            except KeyboardInterrupt as interruption:
+                if os.path.lexists(probe):
+                    raise OSError(f"could not rename {probe} back to {source}: interrupted") from interruption
+                raise
         raise
-    _restore_probe(probe, source)
     return False
 
 
@@ -316,7 +328,14 @@ def _edit_user_path(directory, add):
     test_key = os.environ.get("ORQUESTA_TEST_REGISTRY_KEY")
     wanted = _path_entry_key(directory)
     access = winreg.KEY_READ | winreg.KEY_WRITE
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, test_key or USER_ENVIRONMENT_KEY, 0, access) as key:
+    open_key = winreg.CreateKeyEx if add else winreg.OpenKey
+    try:
+        key = open_key(winreg.HKEY_CURRENT_USER, test_key or USER_ENVIRONMENT_KEY, 0, access)
+    except FileNotFoundError:
+        if not add:
+            return False
+        raise
+    with key:
         try:
             value, kind = winreg.QueryValueEx(key, "Path")
         except FileNotFoundError:

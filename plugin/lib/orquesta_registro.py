@@ -91,9 +91,18 @@ def leer_config(clave, directorio=None, defecto=None):
     return valor if valor else defecto
 
 
+def _config_entry(key, directory, args):
+    value = git(["config", *args, "--get", key], directory)
+    if value == "false" and "--type=bool" in args:
+        raw_args = [arg for arg in args if arg != "--type=bool"]
+        if not git(["config", *raw_args, "--get", key], directory):
+            return None
+    return value
+
+
 def config_value(key, directory=None, default=None, args=()):
     for candidate in (key, CONFIG_ALIASES.get(key)):
-        value = git(["config", *args, "--get", candidate], directory) if candidate else None
+        value = _config_entry(candidate, directory, args) if candidate else None
         if value:
             return VALUE_ALIASES.get(key, {}).get(value.lower(), value)
     return default
@@ -101,9 +110,9 @@ def config_value(key, directory=None, default=None, args=()):
 
 def config_key_in_use(key, directory=None, args=()):
     old = CONFIG_ALIASES.get(key)
-    if not old or git(["config", *args, "--get", key], directory):
+    if not old or _config_entry(key, directory, args):
         return key
-    return old if git(["config", *args, "--get", old], directory) else key
+    return old if _config_entry(old, directory, args) else key
 
 
 def es_worktree_enlazado(directorio):

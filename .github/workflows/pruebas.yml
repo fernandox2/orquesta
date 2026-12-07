@@ -35,16 +35,13 @@ jobs:
           $PYTHON --version
           $PYTHON -m unittest discover -s test -p "test_*.py" -v
 
-      - name: Bash tests
-        if: runner.os != 'Windows'
-        run: for t in test/*.test.sh; do bash "$t" || exit 1; done
-
       - name: Shell syntax
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: |
-          bash -n plugin/bin/orquesta
           sh -n plugin/bin/orquesta
-          if command -v zsh >/dev/null; then zsh -n plugin/shell/orquesta.zsh; fi
+          bash -n plugin/bin/orquesta
+          bash -n plugin/shell/orquesta.sh
+          zsh -n plugin/shell/orquesta.zsh
 
       - name: Windows launcher from cmd
         if: runner.os == 'Windows'

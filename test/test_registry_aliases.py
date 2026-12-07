@@ -62,6 +62,24 @@ class ConfigTests(OrquestaTestCase):
         self.assertEqual(registro.config_value("orquesta.cleanup", args=("--type=bool",)), "true")
         self.assertEqual(registro.config_value("orquesta.cleanup"), "yes")
 
+    def test_bool_uses_the_legacy_key_when_the_new_value_is_empty(self):
+        self.set_config("orquesta.limpieza", "yes")
+        self.set_config("orquesta.cleanup", "")
+        args = ("--global", "--type=bool")
+        self.assertEqual(registro.config_value("orquesta.cleanup", args=args), "true")
+        self.assertEqual(registro.config_key_in_use("orquesta.cleanup", args=args), "orquesta.limpieza")
+        self.set_config("orquesta.cleanup", "false")
+        self.assertEqual(registro.config_value("orquesta.cleanup", args=args), "false")
+        self.assertEqual(registro.config_key_in_use("orquesta.cleanup", args=args), "orquesta.cleanup")
+
+    def test_implicit_bool_is_still_true(self):
+        self.set_config("orquesta.limpieza", "false")
+        with open(self.env["GIT_CONFIG_GLOBAL"], "a", encoding="utf-8", newline="\n") as config:
+            config.write("[orquesta]\n\tcleanup\n")
+        args = ("--global", "--type=bool")
+        self.assertEqual(registro.config_value("orquesta.cleanup", args=args), "true")
+        self.assertEqual(registro.config_key_in_use("orquesta.cleanup", args=args), "orquesta.cleanup")
+
     def test_reads_the_config_of_the_given_directory(self):
         repo = self.git_repo(os.path.join(self.tmp, "repo"), remote=False)
         self.git("config", "orquesta.directo", "true", cwd=repo)

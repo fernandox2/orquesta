@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import json
 import os
 import re
@@ -10,32 +9,27 @@ import time
 from collections import defaultdict
 from datetime import datetime
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-
-import orquesta_registro as registro_lib  # noqa: E402
-from orquesta_transcripciones import (  # noqa: E402
-    cuentas_claude,
-    desconocidas_de,
-    leer_respuestas,
-    listar_conversaciones,
-    marca_de_tiempo,
-)
+import orquesta_registro as registro_lib
+from cmd_formats import unknown_format
+from orquesta_platform import IS_WINDOWS, native_path, same_path, which
+from orquesta_transcripciones import cuentas_claude, desconocidas_de, leer_respuestas, listar_conversaciones, marca_de_tiempo
 
 USO = (
-    "uso: orquesta-metricas verificar -- <comando> [args…]\n"
-    "     orquesta-metricas cerrar --clase <c> --implementador codex|sonnet|director [--rondas N] [--hallazgos N] [--hallazgos-revisor N]\n"
-    "                              [--ganador codex|sonnet|empate --hallazgos-sonnet N --hallazgos-codex N] [--sin-ci]\n"
-    "     orquesta-metricas informe [--desde 30d|AAAA-MM-DD] [--json]"
+    "usage: orquesta metrics verify -- <command> [args...]\n"
+    "       orquesta metrics close --class <class> --implementer codex|sonnet|director "
+    "[--rounds N] [--findings N] [--reviewer-findings N]\n"
+    "                              [--winner codex|sonnet|tie --sonnet-findings N --codex-findings N] [--no-ci]\n"
+    "       orquesta metrics report [--since 30d|YYYY-MM-DD] [--json]"
 )
 SALIDA_USO = 64
 SALIDA_SIN_EJECUTAR = 127
 LIMITE_DE_COMANDO = 300
 CLASES = ("mecanico", "normal", "dificil")
-ALIAS_DE_CLASE = {"mecánico": "mecanico", "difícil": "dificil"}
+ALIAS_DE_CLASE = {"mecánico": "mecanico", "difícil": "dificil", "mechanical": "mecanico", "hard": "dificil"}
+CLASS_LABELS = {"mecanico": "mechanical", "normal": "normal", "dificil": "hard"}
 IMPLEMENTADORES = ("codex", "sonnet", "director")
 GANADORES = ("codex", "sonnet", "empate")
-AGENTES_IMPLEMENTADORES = ("orquesta:implementador", "implementador")
+AGENTES_IMPLEMENTADORES = ("orquesta:implementer", "implementer", "orquesta:implementador", "implementador")
 FALLAS_DE_CI = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
 SEGUNDOS_DE_ESPERA_DE_GH = 60
 DESDE_PREDETERMINADO = "30d"
@@ -43,12 +37,12 @@ DIAS_PREVIOS_AL_CIERRE = 14
 SEGUNDOS_POR_DIA = 86400
 MUESTRA_MINIMA = 5
 VENTANAS_SEMANALES = 4
-ETIQUETAS_DE_VENTANA = {300: "5 h", 10080: "semanal"}
+ETIQUETAS_DE_VENTANA = {300: "5h", 10080: "7d"}
 SIN_DATO = "—"
 
 
 def avisar(texto):
-    print(f"orquesta-metricas: {texto}", file=sys.stderr)
+    print(f"orquesta metrics: {texto}", file=sys.stderr)
 
 
 def leer_opciones(argumentos, con_valor, banderas):
@@ -75,20 +69,51 @@ def entero_opcional(texto):
     return int(texto)
 
 
+def invalid_arguments():
+    avisar("invalid arguments")
+    print(USO, file=sys.stderr)
+    return SALIDA_USO
+
+
+def class_label(clase):
+    return CLASS_LABELS.get(clase, clase)
+
+
+def winner_label(ganador):
+    return "tie" if ganador == "empate" else ganador
+
+
+def same_logged_path(path, expected):
+    return isinstance(path, str) and bool(path) and (
+        path == expected or same_path(native_path(path), native_path(expected))
+    )
+
+
+def path_key(path):
+    return os.path.normcase(os.path.realpath(native_path(path))) if isinstance(path, str) and path else path
+
+
 def verificar(argumentos):
     if not argumentos or argumentos[0] != "--" or len(argumentos) < 2:
-        print(USO, file=sys.stderr)
-        return SALIDA_USO
+        return invalid_arguments()
     comando = argumentos[1:]
     identidad = registro_lib.identidad()
     if identidad is None:
-        avisar("fuera de un repo git: el comando corre pero no se registra")
+        avisar("running outside a Git repository without recording metrics")
     inicio = time.monotonic()
-    try:
-        codigo = subprocess.run(comando).returncode
-    except OSError as error:
-        avisar(f"no se pudo ejecutar {comando[0]}: {error.strerror or error}")
+    programa = native_path(comando[0])
+    if IS_WINDOWS and programa.lower() == "npm":
+        programa = "npm.cmd"
+    executable = which(programa)
+    if not executable:
+        avisar(f"could not run {comando[0]}: executable not found")
         codigo = SALIDA_SIN_EJECUTAR
+    else:
+        try:
+            codigo = subprocess.run([executable, *comando[1:]], shell=False).returncode
+        except OSError as error:
+            avisar(f"could not run {comando[0]}: {error.strerror or error}")
+            codigo = SALIDA_SIN_EJECUTAR
     segundos = round(time.monotonic() - inicio, 1)
     if identidad is not None:
         texto = shlex.join(comando)[:LIMITE_DE_COMANDO]
@@ -111,8 +136,8 @@ def verificaciones_previas(identidad, comando):
         1
         for evento in registro_lib.leer_lineas(registro_lib.METRICAS)
         if evento.get("evento") == "verificacion"
-        and evento.get("tarea") == identidad["tarea"]
-        and evento.get("worktree") == identidad["worktree"]
+        and same_logged_path(evento.get("tarea"), identidad["tarea"])
+        and same_logged_path(evento.get("worktree"), identidad["worktree"])
         and evento.get("comando") == comando
     )
 
@@ -122,8 +147,8 @@ def rondas_de_codex(identidad):
         1
         for evento in registro_lib.leer_lineas(registro_lib.METRICAS)
         if evento.get("evento") == "codex"
-        and evento.get("tarea") == identidad["tarea"]
-        and evento.get("worktree") == identidad["tarea"]
+        and same_logged_path(evento.get("tarea"), identidad["tarea"])
+        and same_logged_path(evento.get("worktree"), identidad["tarea"])
     )
     return max(0, corridas - 1)
 
@@ -135,22 +160,27 @@ def borrar_aparte(identidad):
     base = identidad["tarea"] if os.path.isdir(identidad["tarea"]) else identidad["repo"]
     registro_lib.git(["worktree", "unlock", aparte], base)
     if registro_lib.git(["worktree", "remove", "--force", aparte], base) is None:
-        avisar(f"no se pudo borrar el worktree aparte {aparte}")
+        avisar(f"could not remove the separate worktree {aparte}")
 
 
 def bajar_comparaciones_pendientes():
-    actual = registro_lib.git(["config", "--global", "--get", "orquesta.comparar"])
+    actual = registro_lib.config_value("orquesta.compare", args=("--global",))
     if actual and actual.isdigit() and int(actual) > 0:
-        registro_lib.git(["config", "--global", "orquesta.comparar", str(int(actual) - 1)])
+        clave = registro_lib.config_key_in_use("orquesta.compare", args=("--global",))
+        registro_lib.git(["config", "--global", clave, str(int(actual) - 1)])
 
 
 def consultar_gh(argumentos, directorio):
+    gh = which("gh")
+    if not gh:
+        return None
     try:
         resultado = subprocess.run(
-            ["gh", *argumentos],
+            [gh, *argumentos],
             cwd=directorio,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             stdin=subprocess.DEVNULL,
             timeout=SEGUNDOS_DE_ESPERA_DE_GH,
         )
@@ -195,10 +225,10 @@ def ci_del_primer_intento(rama, tarea):
 
 
 def validar_cierre(opciones):
-    clase = ALIAS_DE_CLASE.get(opciones["clase"], opciones["clase"])
-    ganador = opciones["ganador"]
-    hallazgos_de_brazos = (opciones["hallazgos-sonnet"], opciones["hallazgos-codex"])
-    if clase not in CLASES or opciones["implementador"] not in IMPLEMENTADORES:
+    clase = ALIAS_DE_CLASE.get(opciones["class"], opciones["class"])
+    ganador = "empate" if opciones["winner"] == "tie" else opciones["winner"]
+    hallazgos_de_brazos = (opciones["sonnet-findings"], opciones["codex-findings"])
+    if clase not in CLASES or opciones["implementer"] not in IMPLEMENTADORES:
         return None
     if ganador is not None and (ganador not in GANADORES or None in hallazgos_de_brazos):
         return None
@@ -208,32 +238,32 @@ def validar_cierre(opciones):
     if ganador is not None:
         comparacion = {
             "ganador": ganador,
-            "hallazgos_sonnet": entero_opcional(opciones["hallazgos-sonnet"]),
-            "hallazgos_codex": entero_opcional(opciones["hallazgos-codex"]),
+            "hallazgos_sonnet": entero_opcional(opciones["sonnet-findings"]),
+            "hallazgos_codex": entero_opcional(opciones["codex-findings"]),
         }
     return {
         "clase": clase,
-        "implementador": opciones["implementador"],
-        "rondas": entero_opcional(opciones["rondas"]),
-        "hallazgos": entero_opcional(opciones["hallazgos"]),
-        "hallazgos_revisor": entero_opcional(opciones["hallazgos-revisor"]),
+        "implementador": opciones["implementer"],
+        "rondas": entero_opcional(opciones["rounds"]),
+        "hallazgos": entero_opcional(opciones["findings"]),
+        "hallazgos_revisor": entero_opcional(opciones["reviewer-findings"]),
         "comparacion": comparacion,
     }
 
 
 def resumen_de_cierre(identidad, datos):
     pr = f"#{datos['pr']['numero']}" if datos["pr"] else SIN_DATO
-    ci = {True: "verde", False: "con fallas", None: SIN_DATO}[datos["ci_primer_intento"]]
+    ci = {True: "green", False: "failed", None: SIN_DATO}[datos["ci_primer_intento"]]
     rondas = SIN_DATO if datos["rondas"] is None else datos["rondas"]
     hallazgos = SIN_DATO if datos["hallazgos"] is None else datos["hallazgos"]
     hallazgos_revisor = SIN_DATO if datos["hallazgos_revisor"] is None else datos["hallazgos_revisor"]
     resumen = (
-        f"cierre registrado: {os.path.basename(identidad['tarea'])} · clase {datos['clase']} · "
-        f"{datos['implementador']} · rondas {rondas} · hallazgos {hallazgos} · "
-        f"hallazgos del revisor {hallazgos_revisor} · PR {pr} · CI al primer intento {ci}"
+        f"Closure recorded: {os.path.basename(identidad['tarea'])} · class {class_label(datos['clase'])} · "
+        f"{datos['implementador']} · rounds {rondas} · findings {hallazgos} · "
+        f"reviewer findings {hallazgos_revisor} · PR {pr} · CI on first attempt {ci}"
     )
     if datos["comparacion"]:
-        resumen += f" · comparación ganada por {datos['comparacion']['ganador']}"
+        resumen += f" · comparison winner {winner_label(datos['comparacion']['ganador'])}"
     return resumen
 
 
@@ -241,21 +271,20 @@ def cerrar(argumentos):
     opciones = leer_opciones(
         argumentos,
         (
-            "clase", "implementador", "rondas", "hallazgos", "hallazgos-revisor",
-            "ganador", "hallazgos-sonnet", "hallazgos-codex",
+            "class", "implementer", "rounds", "findings", "reviewer-findings",
+            "winner", "sonnet-findings", "codex-findings",
         ),
-        ("sin-ci",),
+        ("no-ci",),
     )
     try:
-        datos = validar_cierre(opciones) if opciones and opciones["clase"] else None
+        datos = validar_cierre(opciones) if opciones and opciones["class"] else None
     except ValueError:
         datos = None
     if datos is None:
-        print(USO, file=sys.stderr)
-        return SALIDA_USO
+        return invalid_arguments()
     identidad = registro_lib.identidad()
     if identidad is None:
-        avisar("hay que estar dentro de un repo git")
+        avisar("run this command inside a Git repository")
         return 1
     if datos["rondas"] is None and datos["implementador"] == "codex":
         datos["rondas"] = rondas_de_codex(identidad)
@@ -264,7 +293,7 @@ def cerrar(argumentos):
         bajar_comparaciones_pendientes()
     datos["pr"] = None
     datos["ci_primer_intento"] = None
-    if not opciones["sin-ci"]:
+    if not opciones["no-ci"]:
         datos["pr"] = pr_de_la_tarea(identidad["tarea"])
         datos["ci_primer_intento"] = ci_del_primer_intento(identidad["rama"], identidad["tarea"])
     registro_lib.registrar("cierre", datos, identidad)
@@ -372,12 +401,17 @@ def vacio_de_claude():
 
 
 def tareas_que_contienen(cwd, tareas):
-    candidatos = {cwd, os.path.realpath(cwd)}
-    return [
-        tarea
-        for tarea in tareas
-        if any(candidato == tarea or candidato.startswith(tarea + "/") for candidato in candidatos)
-    ]
+    path = path_key(cwd)
+    contenidas = []
+    for tarea in tareas:
+        root = path_key(tarea)
+        try:
+            parent = os.path.commonpath((path, root))
+        except ValueError:
+            continue
+        if parent and same_path(parent, root):
+            contenidas.append(tarea)
+    return contenidas
 
 
 def acumular_respuesta(uso, registro):
@@ -446,7 +480,7 @@ def verificacion_al_primer_intento(eventos, worktree):
         evento
         for evento in eventos
         if evento.get("evento") == "verificacion"
-        and evento.get("worktree") == worktree
+        and same_logged_path(evento.get("worktree"), worktree)
         and evento.get("intento") == 1
     ]
     return all(evento.get("ok") is True for evento in primeras) if primeras else None
@@ -456,8 +490,8 @@ def armar_tarea(cierre, eventos, uso_de_claude):
     tarea = cierre["tarea"]
     aparte = registro_lib.ruta_aparte(tarea)
     codex = [evento for evento in eventos if evento.get("evento") == "codex"]
-    de_la_tarea = [e for e in codex if e.get("worktree") == tarea]
-    del_aparte = [e for e in codex if e.get("worktree") == aparte]
+    de_la_tarea = [e for e in codex if same_logged_path(e.get("worktree"), tarea)]
+    del_aparte = [e for e in codex if same_logged_path(e.get("worktree"), aparte)]
     revisiones = [e for e in eventos if e.get("evento") == "revision"]
     resumen = {
         "tarea": tarea,
@@ -492,7 +526,7 @@ def eventos_por_tarea(eventos):
     agrupados = defaultdict(list)
     for evento in eventos:
         if evento.get("evento") != "cierre":
-            agrupados[evento.get("tarea")].append(evento)
+            agrupados[path_key(evento.get("tarea"))].append(evento)
     return agrupados
 
 
@@ -515,13 +549,14 @@ def armar_tareas(eventos, desde, diagnostico):
     anterior_por_tarea = {}
     previos = {}
     for cierre in cierres:
-        previos[id(cierre)] = anterior_por_tarea.get(cierre.get("tarea"), 0)
-        anterior_por_tarea[cierre.get("tarea")] = cierre["_t"]
+        key = path_key(cierre.get("tarea"))
+        previos[id(cierre)] = anterior_por_tarea.get(key, 0)
+        anterior_por_tarea[key] = cierre["_t"]
     tareas = []
     for cierre in elegidos:
         propios = [
             evento
-            for evento in agrupados[cierre["tarea"]]
+            for evento in agrupados[path_key(cierre["tarea"])]
             if previos[id(cierre)] < evento["_t"] <= cierre["_t"]
         ]
         tareas.append(armar_tarea(cierre, propios, uso[id(cierre)]))
@@ -538,7 +573,8 @@ def calcular_muestra(tareas):
     por_implementador = {}
     for tarea in tareas:
         clases = por_implementador.setdefault(tarea["implementador"], {})
-        clases[tarea["clase"]] = clases.get(tarea["clase"], 0) + 1
+        label = class_label(tarea["clase"])
+        clases[label] = clases.get(label, 0) + 1
     return {
         "tareas": len(tareas),
         "por_implementador": por_implementador,
@@ -630,7 +666,7 @@ def calcular_calidad(tareas):
         filas.append(
             {
                 "implementador": implementador,
-                "clase": clase,
+                "clase": class_label(clase),
                 "n": len(grupo),
                 "verificacion_primer_intento": medida(porcentaje(con_verificacion), len(con_verificacion)),
                 "rondas": medida(promedio(rondas), len(rondas)),
@@ -674,8 +710,8 @@ def calcular_comparaciones(tareas):
     detalle = [
         {
             "tarea": tarea["nombre"],
-            "clase": tarea["clase"],
-            "ganador": tarea["comparacion"]["ganador"],
+            "clase": class_label(tarea["clase"]),
+            "ganador": winner_label(tarea["comparacion"]["ganador"]),
             "sonnet": brazo_de_comparacion(tarea, "sonnet"),
             "codex": brazo_de_comparacion(tarea, "codex"),
         }
@@ -689,7 +725,7 @@ def calcular_comparaciones(tareas):
     ]
     total_sonnet = sum(fila["sonnet"]["tokens_nuevos"] for fila in con_tokens)
     total_codex = sum(fila["codex"]["tokens_nuevos"] for fila in con_tokens)
-    cuenta = {ganador: sum(1 for fila in detalle if fila["ganador"] == ganador) for ganador in GANADORES}
+    cuenta = {ganador: sum(1 for fila in detalle if fila["ganador"] == winner_label(ganador)) for ganador in GANADORES}
     return {
         "tareas": detalle,
         "codex_gano": cuenta["codex"],
@@ -718,7 +754,8 @@ def picos_semanales_de_claude():
         usado = semanal.get("used_percentage")
         if reinicia is None or not isinstance(usado, (int, float)):
             continue
-        cuenta = picos[linea.get("cuenta") or SIN_DATO]
+        label = linea.get("cuenta") or SIN_DATO
+        cuenta = picos["default" if label == "cuenta1" else label]
         cuenta[reinicia] = max(cuenta.get(reinicia, usado), usado)
     return picos
 
@@ -766,6 +803,13 @@ def formato_desconocido_del_informe(tareas, diagnostico):
     return formato
 
 
+def public_task(tarea):
+    comparacion = tarea["comparacion"]
+    if comparacion:
+        comparacion = {**comparacion, "ganador": winner_label(comparacion["ganador"])}
+    return {**tarea, "clase": class_label(tarea["clase"]), "comparacion": comparacion}
+
+
 def calcular_informe(desde):
     eventos = cargar_eventos()
     diagnostico = {}
@@ -777,7 +821,7 @@ def calcular_informe(desde):
         "calidad": calcular_calidad(tareas),
         "comparaciones": calcular_comparaciones(tareas),
         "cuota_semanal": calcular_cuota_semanal(eventos),
-        "tareas": tareas,
+        "tareas": [public_task(tarea) for tarea in tareas],
     }
     formato = formato_desconocido_del_informe(tareas, diagnostico)
     if formato:
@@ -786,11 +830,11 @@ def calcular_informe(desde):
 
 
 def miles(valor):
-    return f"{valor:,}".replace(",", ".")
+    return f"{valor:,}"
 
 
 def decimal(valor):
-    return f"{valor:.1f}".replace(".", ",")
+    return f"{valor:.1f}"
 
 
 def etiqueta_de_ventana(minutos):
@@ -826,15 +870,16 @@ def tabla(filas):
 
 def clases_presentes(por_implementador):
     clases = {clase for grupo in por_implementador.values() for clase in grupo}
-    return sorted(clases, key=lambda clase: (CLASES.index(clase) if clase in CLASES else len(CLASES), str(clase)))
+    order = tuple(class_label(clase) for clase in CLASES)
+    return sorted(clases, key=lambda clase: (order.index(clase) if clase in order else len(order), str(clase)))
 
 
 def seccion_de_muestra(muestra):
-    lineas = ["Muestra", f"  {muestra['tareas']} tareas cerradas · {muestra['comparaciones']} comparaciones"]
+    lineas = ["Sample", f"  {muestra['tareas']} closed tasks · {muestra['comparaciones']} comparisons"]
     if not muestra["tareas"]:
-        return lineas + ["  sin datos", ""]
+        return lineas + ["  no data", ""]
     clases = clases_presentes(muestra["por_implementador"])
-    filas = [("implementador", *clases, "total")]
+    filas = [("implementer", *clases, "total")]
     for implementador in sorted(muestra["por_implementador"], key=lambda i: clave_de_orden(i, "")):
         grupo = muestra["por_implementador"][implementador]
         filas.append((implementador, *(str(grupo.get(clase, 0)) for clase in clases), str(sum(grupo.values()))))
@@ -844,18 +889,18 @@ def seccion_de_muestra(muestra):
 def texto_de_cuota(cuota):
     if not cuota:
         return SIN_DATO
-    return " · ".join(f"{etiqueta_de_ventana(minutos)} {decimal(valor)} %" for minutos, valor in cuota.items())
+    return " · ".join(f"{etiqueta_de_ventana(minutos)} {decimal(valor)}%" for minutos, valor in cuota.items())
 
 
 def nota_de_tokens(datos):
     if datos["n_tokens"] == datos["n"]:
         return ""
-    return f" (sobre {datos['n_tokens']} con tokens conocidos)"
+    return f" (among {datos['n_tokens']} with known tokens)"
 
 
 def seccion_de_ahorro(ahorro):
-    lineas = ["Ahorro", "  Tokens nuevos de Claude por tarea, mediana, sin comparaciones"]
-    filas = [("implementador", "tareas", "director", "implementador", "total")]
+    lineas = ["Savings", "  Median new Claude tokens per task, excluding comparisons"]
+    filas = [("implementer", "tasks", "director", "implementer", "total")]
     for implementador, datos in ahorro["claude"].items():
         n = datos["n"]
         filas.append(
@@ -868,35 +913,35 @@ def seccion_de_ahorro(ahorro):
     lineas += tabla(filas)
     codex = ahorro["codex"]
     lineas.append(
-        f"  Codex por tarea, mediana de {codex['n']} tareas: "
-        f"{texto_de_cantidad(codex['tokens_nuevos'], codex['n_tokens'])} tokens nuevos{nota_de_tokens(codex)} "
-        f"· cuota {texto_de_cuota(codex['cuota'])}"
+        f"  Codex per task, median across {codex['n']} tasks: "
+        f"{texto_de_cantidad(codex['tokens_nuevos'], codex['n_tokens'])} new tokens{nota_de_tokens(codex)} "
+        f"· quota {texto_de_cuota(codex['cuota'])}"
     )
     revision = ahorro["revision"]
     lineas.append(
-        f"  Revisiones de Codex por tarea, mediana de {revision['n']} tareas: "
-        f"{texto_de_cantidad(revision['tokens_nuevos'], revision['n_tokens'])} tokens nuevos{nota_de_tokens(revision)} "
-        f"· cuota {texto_de_cuota(revision['cuota'])}"
+        f"  Codex reviews per task, median across {revision['n']} tasks: "
+        f"{texto_de_cantidad(revision['tokens_nuevos'], revision['n_tokens'])} new tokens{nota_de_tokens(revision)} "
+        f"· quota {texto_de_cuota(revision['cuota'])}"
     )
     evitado = ahorro["sonnet_evitado"]
     if evitado["tokens"] is None:
-        lineas.append("  Tokens de Sonnet evitados: sin base de tareas de Sonnet para estimarlos")
+        lineas.append("  Sonnet tokens avoided: no Sonnet baseline")
     else:
         lineas.append(
-            f"  Tokens de Sonnet evitados ≈ {texto_de_cantidad(evitado['tokens'], evitado['base_n'])} "
-            f"en {evitado['tareas_de_codex']} tareas de Codex, con base de {evitado['base_n']} tareas de Sonnet"
+            f"  Sonnet tokens avoided ≈ {texto_de_cantidad(evitado['tokens'], evitado['base_n'])} "
+            f"across {evitado['tareas_de_codex']} Codex tasks, based on {evitado['base_n']} Sonnet tasks"
         )
     return lineas + [""]
 
 
 def seccion_de_calidad(calidad):
-    lineas = ["Calidad por implementador y clase"]
+    lineas = ["Quality by implementer and class"]
     if not calidad:
-        return lineas + ["  sin datos", ""]
+        return lineas + ["  no data", ""]
     filas = [
         (
-            "implementador", "clase", "n", "verificación 1.er intento", "rondas",
-            "hallazgos", "hallazgos del revisor", "CI 1.er intento",
+            "implementer", "class", "n", "first-attempt verification", "rounds",
+            "findings", "reviewer findings", "first-attempt CI",
         )
     ]
     for fila in calidad:
@@ -905,18 +950,18 @@ def seccion_de_calidad(calidad):
                 fila["implementador"],
                 str(fila["clase"]),
                 con_marca(str(fila["n"]), fila["n"] < MUESTRA_MINIMA),
-                texto_de_medida(fila["verificacion_primer_intento"], lambda v: f"{v} %"),
+                texto_de_medida(fila["verificacion_primer_intento"], lambda v: f"{v}%"),
                 texto_de_medida(fila["rondas"], decimal),
                 texto_de_medida(fila["hallazgos"], decimal),
                 texto_de_medida(fila["hallazgos_revisor"], decimal),
-                texto_de_medida(fila["ci_primer_intento"], lambda v: f"{v} %"),
+                texto_de_medida(fila["ci_primer_intento"], lambda v: f"{v}%"),
             )
         )
     return lineas + tabla(filas) + [""]
 
 
 def texto_de_brazo(brazo):
-    verificacion = {True: "sí", False: "no", None: SIN_DATO}[brazo["verificacion_primer_intento"]]
+    verificacion = {True: "yes", False: "no", None: SIN_DATO}[brazo["verificacion_primer_intento"]]
     hallazgos = SIN_DATO if brazo["hallazgos"] is None else str(brazo["hallazgos"])
     minutos = SIN_DATO if brazo["minutos"] is None else decimal(brazo["minutos"])
     tokens = SIN_DATO if brazo["tokens_nuevos"] is None else miles(brazo["tokens_nuevos"])
@@ -924,14 +969,14 @@ def texto_de_brazo(brazo):
 
 
 def seccion_de_comparaciones(comparaciones):
-    lineas = ["Comparaciones"]
+    lineas = ["Comparisons"]
     if not comparaciones["tareas"]:
-        return lineas + ["  sin datos", ""]
+        return lineas + ["  no data", ""]
     filas = [
         (
-            "tarea", "clase", "ganador",
-            "sonnet verif.", "hallaz.", "tokens", "min",
-            "codex verif.", "hallaz.", "tokens", "min",
+            "task", "class", "winner",
+            "sonnet verify", "findings", "tokens", "min",
+            "codex verify", "findings", "tokens", "min",
         )
     ]
     for fila in comparaciones["tareas"]:
@@ -943,27 +988,27 @@ def seccion_de_comparaciones(comparaciones):
     lineas += tabla(filas)
     lineas.append(
         con_marca(
-            f"  Codex ganó {comparaciones['codex_gano']}, empató {comparaciones['codex_empato']} "
-            f"y perdió {comparaciones['codex_perdio']} de {n}",
+            f"  Codex won {comparaciones['codex_gano']}, tied {comparaciones['codex_empato']} "
+            f"and lost {comparaciones['codex_perdio']} of {n}",
             n < MUESTRA_MINIMA,
         )
     )
-    lineas.append(f"  Razón de tokens Codex/Sonnet: {texto_de_medida(razon, lambda v: f'{v:.2f}'.replace('.', ','))}")
+    lineas.append(f"  Codex/Sonnet token ratio: {texto_de_medida(razon, lambda v: f'{v:.2f}')}")
     return lineas + [""]
 
 
 def seccion_de_cuota_semanal(cuota_semanal):
-    lineas = ["Cuota semanal de Claude"]
+    lineas = ["Claude weekly quota"]
     if not cuota_semanal:
-        return lineas + ["  sin datos", ""]
-    filas = [("cuenta", "ventana hasta", "pico", "tareas", "con Codex")]
+        return lineas + ["  no data", ""]
+    filas = [("account", "window ending", "peak", "tasks", "with Codex")]
     for cuenta, ventanas in cuota_semanal.items():
         for ventana in ventanas:
             filas.append(
                 (
                     cuenta,
                     ventana["reinicia"],
-                    f"{decimal(ventana['pico'])} %",
+                    f"{decimal(ventana['pico'])}%",
                     con_marca(str(ventana["tareas"]), ventana["tareas"] < MUESTRA_MINIMA),
                     str(ventana["tareas_de_codex"]),
                 )
@@ -979,55 +1024,54 @@ def avisos_de_formato(informe):
     formato = informe.get("formato", {})
     lineas = []
     if "codex" in formato:
-        corridas = plural(formato["codex"]["corridas"], "corrida", "corridas")
+        corridas = plural(formato["codex"]["corridas"], "run", "runs")
         lineas.append(
-            f"Aviso: {corridas} de Codex sin contar en los tokens, con "
-            f"{registro_lib.texto_de_formato_desconocido(formato['codex']['falta'])}"
+            f"Notice: {corridas} from Codex excluded from token totals due to "
+            f"{unknown_format(formato['codex']['falta'])} · {registro_lib.REVISAR_FORMATOS}"
         )
     if "claude" in formato:
-        respuestas = plural(formato["claude"]["respuestas"], "respuesta", "respuestas")
+        respuestas = plural(formato["claude"]["respuestas"], "response", "responses")
         lineas.append(
-            f"Aviso: {respuestas} de Claude sin contar, con "
-            f"{registro_lib.texto_de_formato_desconocido(formato['claude']['falta'])}"
+            f"Notice: {respuestas} from Claude excluded due to "
+            f"{unknown_format(formato['claude']['falta'])} · {registro_lib.REVISAR_FORMATOS}"
         )
     return lineas + [""] if lineas else []
 
 
 def describir(informe):
-    lineas = [f"Informe de Orquesta desde {informe['desde']}", ""]
+    lineas = [f"Orquesta report since {informe['desde']}", ""]
     lineas += avisos_de_formato(informe)
     lineas += seccion_de_muestra(informe["muestra"])
     lineas += seccion_de_ahorro(informe["ahorro"])
     lineas += seccion_de_calidad(informe["calidad"])
     lineas += seccion_de_comparaciones(informe["comparaciones"])
     lineas += seccion_de_cuota_semanal(informe["cuota_semanal"])
-    lineas.append("* muestra chica, no concluyente: menos de 5 casos")
+    lineas.append("* small sample, fewer than 5 cases")
     return "\n".join(lineas) + "\n"
 
 
 def informe(argumentos):
-    opciones = leer_opciones(argumentos, ("desde",), ("json",))
+    opciones = leer_opciones(argumentos, ("since",), ("json",))
     desde = None
     if opciones is not None:
-        desde = calcular_desde(opciones["desde"] or DESDE_PREDETERMINADO, time.time())
+        desde = calcular_desde(opciones["since"] or DESDE_PREDETERMINADO, time.time())
     if desde is None:
-        print(USO, file=sys.stderr)
-        return SALIDA_USO
+        return invalid_arguments()
     resultado = calcular_informe(desde)
     if opciones["json"]:
         print(json.dumps(resultado, ensure_ascii=False, indent=2))
     else:
-        sys.stdout.buffer.write(describir(resultado).encode("utf-8"))
+        print(describir(resultado), end="")
     return 0
 
 
 def main(argumentos):
-    comandos = {"verificar": verificar, "cerrar": cerrar, "informe": informe}
+    comandos = {"verify": verificar, "close": cerrar, "report": informe}
+    if argumentos in (["--help"], ["-h"]) or (
+        len(argumentos) == 2 and argumentos[0] in comandos and argumentos[1] in ("--help", "-h")
+    ):
+        print(USO)
+        return 0
     if not argumentos or argumentos[0] not in comandos:
-        print(USO, file=sys.stderr)
-        return SALIDA_USO
+        return invalid_arguments()
     return comandos[argumentos[0]](argumentos[1:])
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

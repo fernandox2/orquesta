@@ -2,6 +2,10 @@
 # with CDPATH set, cd prints the directory it enters and corrupts the captured path below
 unset CDPATH
 orq_script=$0
+case $orq_script in
+  */*) ;;
+  *) [ -f "$orq_script" ] || orq_script=$(command -v "$orq_script") || exit 127 ;;
+esac
 orq_hops=0
 while [ -h "$orq_script" ] && [ "$orq_hops" -lt 32 ]; do
   orq_hops=$((orq_hops + 1))
@@ -32,12 +36,19 @@ orq_works() {
 }
 
 orq_find() {
-  orq_candidate=$(command -v "$1" 2>/dev/null) || return 1
-  case $orq_candidate in
-    *WindowsApps*) return 1 ;;
-  esac
-  orq_works "$orq_candidate" || return 1
-  orq_python=$orq_candidate
+  orq_path=${PATH}:
+  while [ -n "$orq_path" ]; do
+    orq_dir=${orq_path%%:*}
+    orq_path=${orq_path#*:}
+    orq_candidate=$(PATH="${orq_dir:-.}" command -v "$1" 2>/dev/null) || continue
+    case $orq_candidate in
+      *WindowsApps*) continue ;;
+    esac
+    orq_works "$orq_candidate" || return 1
+    orq_python=$orq_candidate
+    return 0
+  done
+  return 1
 }
 
 orq_python=

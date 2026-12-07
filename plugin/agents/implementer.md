@@ -1,5 +1,5 @@
 ---
-name: implementador
+name: implementer
 description: Implementa un plan ya aprobado en el worktree de la tarea; edita, corre las verificaciones y reporta. Commit, push y PR quedan para el director.
 tools: Read, Edit, Write, Bash
 model: sonnet

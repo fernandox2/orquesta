@@ -256,7 +256,8 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     estable = ruta_estable(cuenta)
     metadata = os.path.join(estable, ".claude-plugin")
     manifest = os.path.join(".claude-plugin", "plugin.json")
-    if platform.is_dir_link(estable) or platform.is_dir_link(metadata):
+    agents = os.path.join(estable, "agents")
+    if any(platform.is_dir_link(path) for path in (estable, metadata, agents)):
         raise OSError(f"cannot update a linked stable copy at {estable}")
     if platform.same_path(raiz_plugin, estable):
         return []
@@ -269,6 +270,10 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     # An overlapping refresh may prune old files in bin, lib and shell.
     if aplicar:
         os.makedirs(metadata, exist_ok=True)
+    assets = ("rules.md", "rules-codex.md", os.path.join("agents", "implementer.md"))
+    for relative in assets:
+        if mirror_file(os.path.join(raiz_plugin, relative), os.path.join(estable, relative), aplicar, metadata):
+            cambiados.append(relative)
     # Publish the launchers only after their libraries are in place.
     for carpeta, nombres in (("lib", libraries), ("shell", shell), ("bin", STABLE_LAUNCHERS)):
         mirror_directory(raiz_plugin, estable, carpeta, nombres, aplicar, cambiados, metadata)

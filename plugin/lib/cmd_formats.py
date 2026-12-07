@@ -1,27 +1,22 @@
-#!/usr/bin/env python3
 import glob
 import json
 import os
-import shutil
 import subprocess
 import sys
 
-sys.dont_write_bytecode = True
-RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
-sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
+import orquesta_codex as codex_lib
+import orquesta_cuenta as cuenta_lib
+import orquesta_registro as registro_lib
+import orquesta_transcripciones as transcripciones_lib
+from orquesta_platform import which
 
-import orquesta_codex as codex_lib  # noqa: E402
-import orquesta_cuenta as cuenta_lib  # noqa: E402
-import orquesta_registro as registro_lib  # noqa: E402
-import orquesta_transcripciones as transcripciones_lib  # noqa: E402
-
-USO = "uso: orquesta-formatos"
+USO = "usage: orquesta formats"
 SALIDA_USO = 64
 SALIDA_DESCONOCIDO = 1
 SEGUNDOS_DE_ESPERA_DE_VERSION = 10
 TRANSCRIPCIONES_A_REVISAR = 5
 REGISTROS_PARA_REVISION = 500
-SIN_VERSION = "no se pudo leer la versión"
+SIN_VERSION = "could not read version"
 
 
 def datos():
@@ -40,18 +35,25 @@ def texto_de(resultado):
     if resultado["estado"] == registro_lib.DATOS:
         return "ok"
     if resultado["estado"] == registro_lib.SIN_DATOS:
-        return "sin datos"
-    return "formato desconocido: falta " + ", ".join(resultado["falta"])
+        return "no data"
+    return unknown_format(resultado["falta"])
+
+
+def unknown_format(fields):
+    detail = f" (missing {', '.join(fields)})" if fields else ""
+    return f"unknown format{detail}"
 
 
 def version_de(programa):
-    if shutil.which(programa) is None:
-        return "no instalado"
+    executable = which(programa)
+    if not executable:
+        return "not installed"
     try:
         proceso = subprocess.run(
-            [programa, "--version"],
+            [executable, "--version"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             stdin=subprocess.DEVNULL,
             timeout=SEGUNDOS_DE_ESPERA_DE_VERSION,
         )
@@ -120,8 +122,8 @@ def revisar_meta(cuenta):
 
 def revisar_cuenta_de_claude(cuenta):
     return [
-        ("última respuesta", revisar_respuesta(cuenta)),
-        ("subagente (agent-*.meta.json)", revisar_meta(cuenta)),
+        ("latest response", revisar_respuesta(cuenta)),
+        ("subagent (agent-*.meta.json)", revisar_meta(cuenta)),
         ("orquesta-cuota.json", cuenta_lib.formato_de_cuota(cuenta_lib.leer_cuota(cuenta))),
     ]
 
@@ -186,8 +188,8 @@ def revisar_cuenta_de_codex(home):
         ("session_meta", del_principal[0]),
         ("turn_context", del_principal[1]),
         ("token_count", del_principal[2]),
-        ("sesión hija de revisión · session_meta", de_la_hija[0]),
-        ("sesión hija de revisión · token_count", de_la_hija[2]),
+        ("review child session · session_meta", de_la_hija[0]),
+        ("review child session · token_count", de_la_hija[2]),
     ]
 
 
@@ -202,8 +204,11 @@ def imprimir(grupos):
 
 
 def main(argumentos):
+    if argumentos in (["--help"], ["-h"]):
+        print(USO)
+        return 0
     if argumentos:
-        print(USO, file=sys.stderr)
+        print(f"orquesta formats: invalid arguments\n{USO}", file=sys.stderr)
         return SALIDA_USO
     print(f"claude: {version_de('claude')}")
     print(f"codex: {version_de('codex')}")
@@ -214,13 +219,9 @@ def main(argumentos):
     cuentas_de_codex = codex_lib.cuentas_codex(os.getcwd())
     grupos += [(f"Codex · {codex_lib.etiqueta(home)}", revisar_cuenta_de_codex(home)) for home in cuentas_de_codex]
     if not cuentas_de_codex:
-        grupos.append(("Codex · sin cuentas con sesión iniciada", []))
+        grupos.append(("Codex · no signed-in accounts", []))
     desconocidos = imprimir(grupos)
     if desconocidos:
-        print(f"{desconocidos} {'chequeo' if desconocidos == 1 else 'chequeos'} con formato desconocido")
+        print(f"{desconocidos} {'check' if desconocidos == 1 else 'checks'} with unknown format")
         return SALIDA_DESCONOCIDO
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

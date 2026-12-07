@@ -1,10 +1,10 @@
 ---
-name: preparar
+name: prepare
 description: Prepara el proyecto actual para trabajar con Orquesta: .worktreeinclude, exclusiones de .claude/worktrees/ y una sección «Orquesta» en el CLAUDE.md del proyecto.
 disable-model-invocation: true
 ---
 
-Prepara este proyecto para el método. Los worktrees y el PR siguen el procedimiento de `orquesta:tarea`: haz este cambio como cualquier otro, en un worktree y con un PR, no sobre el checkout principal.
+Prepara este proyecto para el método. Los worktrees y el PR siguen el procedimiento de `orquesta:task`: haz este cambio como cualquier otro, en un worktree y con un PR, no sobre el checkout principal.
 
 Primero mira lo que el proyecto ya tiene (`.worktreeinclude`, `.gitignore`, `.gcloudignore`, `.dockerignore`, su `CLAUDE.md`) y haz solo lo que falte.
 

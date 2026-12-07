@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -74,13 +74,13 @@ def unknown_command(name):
 
 def dispatch(name, args):
     module_name = COMMANDS[name][0]
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name != module_name:
-            raise
+    path = os.path.join(LIB_DIR, module_name + ".py")
+    if not os.path.isfile(path):
         sys.stderr.write("orquesta: %s is not available in this installation\n" % name)
         return EXIT_UNAVAILABLE
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     code = module.main(args)
     return 0 if code is None else code
 

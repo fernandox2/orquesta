@@ -5,11 +5,9 @@ import os
 import shutil
 import subprocess
 import sys
-import types
 import unittest
-from unittest import mock
 
-from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, shell_quote, write_file
+from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, find_shell, shell_quote, write_file
 
 import orquesta_main
 
@@ -90,38 +88,6 @@ class DispatchTableTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = orquesta_main.main(argv)
         return code, out.getvalue(), err.getvalue()
-
-    def test_a_command_gets_the_arguments_after_its_name_and_its_exit_code(self):
-        seen = []
-        module = types.SimpleNamespace(main=lambda argv: seen.append(argv) or 5)
-        with mock.patch.object(orquesta_main.importlib, "import_module", return_value=module) as import_module:
-            code, out, err = self.run_main(["wait-ci", "12", "--sha", "abc"])
-        import_module.assert_called_once_with("cmd_wait_ci")
-        self.assertEqual((code, seen), (5, [["12", "--sha", "abc"]]))
-
-    def test_a_command_that_returns_nothing_exits_with_zero(self):
-        module = types.SimpleNamespace(main=lambda argv: None)
-        with mock.patch.object(orquesta_main.importlib, "import_module", return_value=module):
-            self.assertEqual(self.run_main(["task"])[0], 0)
-
-    def test_only_a_missing_command_module_is_reported_as_unavailable(self):
-        missing = ModuleNotFoundError("No module named 'cmd_task'", name="cmd_task")
-        with mock.patch.object(orquesta_main.importlib, "import_module", side_effect=missing):
-            code, out, err = self.run_main(["task"])
-        self.assertEqual((code, out, err), (70, "", "orquesta: task is not available in this installation\n"))
-        inner = ModuleNotFoundError("No module named 'other'", name="other")
-        with mock.patch.object(orquesta_main.importlib, "import_module", side_effect=inner):
-            with self.assertRaises(ModuleNotFoundError):
-                self.run_main(["task"])
-
-    def test_a_keyboard_interrupt_exits_130(self):
-        def interrupted(argv):
-            raise KeyboardInterrupt
-
-        with mock.patch.object(
-            orquesta_main.importlib, "import_module", return_value=types.SimpleNamespace(main=interrupted)
-        ):
-            self.assertEqual(self.run_main(["task"]), (130, "", ""))
 
     def test_every_legacy_name_points_to_its_new_command(self):
         for old, new in LEGACY.items():
@@ -210,6 +176,14 @@ class LauncherTests(OrquestaTestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(result.stderr, "orquesta: %s is not available in this installation\n" % name)
 
+    def test_a_missing_command_is_not_loaded_from_pythonpath(self):
+        self.copy_plugin()
+        external = os.path.join(self.tmp, "external lib")
+        write_file(os.path.join(external, "cmd_task.py"), "raise AssertionError('external command loaded')\n")
+        result = self.run_orquesta("task", env_extra={"PYTHONPATH": external})
+        self.assertEqual((result.returncode, result.stdout), (70, ""))
+        self.assertEqual(result.stderr, "orquesta: task is not available in this installation\n")
+
     def test_arguments_arrive_intact_and_the_exit_code_is_the_one_of_the_command(self):
         self.write_command(ECHO_COMMAND)
         for via in VIAS:
@@ -249,11 +223,27 @@ class LauncherTests(OrquestaTestCase):
 
     def test_orquesta_python_beats_the_search(self):
         self.fake("python3", FAKE_PYTHON)
+        name = "preferred_python"
+        self.fake(name, "if ARGV[:1] != ['-c']:\n    print('PREFERRED INTERPRETER')\n")
+        posix = os.path.join(self.bin, name)
+        if IS_WINDOWS:
+            script = shell_quote((posix + ".py").replace("\\", "/"))
+            interpreter = shell_quote(sys.executable.replace("\\", "/"))
+            write_file(posix, f'#!/bin/sh\nexec {interpreter} {script} "$@"\n')
         for via in VIAS:
             with self.subTest(via=via):
-                result = self.run_orquesta("--version", via=via, env_extra={"ORQUESTA_PYTHON": sys.executable})
+                if via and not find_shell(via):
+                    continue
+                before = len(self.fake_calls(name))
+                override = posix + ".cmd" if IS_WINDOWS and via is None else posix
+                if IS_WINDOWS and via:
+                    override = override.replace("\\", "/")
+                result = self.run_orquesta("--version", via=via, env_extra={"ORQUESTA_PYTHON": override})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "orquesta %s\n" % self.plugin_version())
+                self.assertEqual(result.stdout.splitlines(), ["PREFERRED INTERPRETER"])
+                probe, launch = self.fake_calls(name)[before:]
+                self.assertEqual(probe["argv"][0], "-c")
+                self.assertEqual(launch["argv"][-1], "--version")
         self.assertEqual(self.fake_calls("python3"), [])
 
     @unittest.skipIf(IS_WINDOWS, "the search order of the cmd launcher is different")
@@ -271,13 +261,28 @@ class LauncherTests(OrquestaTestCase):
         apps = os.path.join(self.tmp, "WindowsApps")
         os.chmod(write_file(os.path.join(apps, "python3"), wrong), 0o755)
         working = "#!/bin/sh\nexec %s \"$@\"\n" % shell_quote(sys.executable)
-        os.chmod(write_file(os.path.join(self.bin, "python"), working), 0o755)
+        os.chmod(write_file(os.path.join(self.bin, "python3"), working), 0o755)
+        self.fake("python", FAKE_PYTHON)
         path = os.pathsep.join([apps, self.bin, self.env["PATH"]])
         for via in VIAS:
             with self.subTest(via=via):
                 result = self.run_orquesta("--version", via=via, env_extra={"PATH": path})
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(result.stdout, "orquesta %s\n" % self.plugin_version())
+        self.assertEqual(self.fake_calls("python"), [])
+
+    def test_bash_finds_the_launcher_by_name_from_another_directory(self):
+        bash = find_shell("bash")
+        if not bash:
+            self.skipTest("bash not found")
+        bin_dir = os.path.join(PLUGIN, "bin").replace("\\", "/")
+        env = {**self.env, "BASH_ENV": "", "PATH": bin_dir + os.pathsep + self.env["PATH"]}
+        result = subprocess.run(
+            [bash, "orquesta", "--version"], cwd=self.tmp, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "orquesta %s\n" % self.plugin_version())
 
     @unittest.skipIf(IS_WINDOWS, "the cmd launcher needs where.exe and cmd.exe in the path")
     def test_without_any_python_it_exits_with_127(self):
