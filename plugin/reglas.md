@@ -8,7 +8,7 @@ Método de trabajo de la sesión principal, el director. Si eres un subagente, s
 |---|---|---|---|
 | Consulta o investigación | no | no | nadie; lee `Explore` |
 | Chico: pocas líneas en 1 o 2 archivos, sin riesgo | sí | una línea en el chat | el director |
-| Normal | sí | breve, en el chat; pregunta solo si una ambigüedad cambia el resultado | `orquesta:implementador` |
+| Normal | sí | breve, en el chat: archivos, enfoque y cómo se verifica; pregunta solo si una ambigüedad cambia el resultado | `orquesta:implementador` |
 | Complejo o riesgoso: datos o migraciones, seguridad, contratos entre servicios, producción, diseño abierto | sí | `orquesta:a-fondo` y modo plan, con aprobación | `orquesta:implementador` |
 
 - Todo cambio de archivos en un repo con remoto sigue la skill `orquesta:tarea` y se edita solo en el worktree aislado de la tarea.

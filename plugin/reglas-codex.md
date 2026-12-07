@@ -6,7 +6,7 @@
 Antes de delegar una implementación, corre `orquesta-cuota --recomendar <clase>`, con `mecanico`, `normal` o `dificil` según la fila de la tabla de delegación, y sigue la respuesta:
 
 - `claude`: `orquesta:implementador`, como siempre.
-- `codex`: deja instaladas las dependencias del worktree (Codex no escribe fuera de él) y lanza `orquesta-codex --clase <clase> --encargo -`, con el encargo por stdin y `run_in_background`.
+- `codex`: en vez de `orquesta:implementador`, deja instaladas las dependencias del worktree (Codex no escribe fuera de él) y lanza `orquesta-codex --clase <clase> --encargo -`, con el encargo por stdin y `run_in_background`.
 - `comparar`: lanza a la vez `orquesta:implementador` y `orquesta-codex --aparte --clase <clase> --preparar "<comando que instala las dependencias>" --encargo -`, con el mismo encargo. Codex trabaja en `<worktree>--codex`.
   - Verifica los dos con los mismos comandos. En la segunda opinión, Codex revisa el worktree de la tarea (`--revisar` sin `--aparte`) y `Explore`, `<worktree>--codex`.
   - Quédate con el mejor. Si es el de Codex, `orquesta-codex --adoptar` lo trae al worktree de la tarea y guarda el de Sonnet en un respaldo.

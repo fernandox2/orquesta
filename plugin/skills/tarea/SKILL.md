@@ -15,6 +15,7 @@ Consulta, chico, normal o complejo, dicho en una línea: «Normal: …». Una co
 - Si ya estás en el worktree enlazado de esta tarea (`git rev-parse --git-dir` distinto de `--git-common-dir`), sigue ahí.
 - Si no, `EnterWorktree` con un nombre corto en kebab-case.
 - Si estás en el worktree de otra tarea: si lo creaste en esta sesión, `ExitWorktree` con `keep` (o ciérralo como en «Cerrar», si terminó) y crea el nuevo. Si la sesión nació en ese worktree, pide abrir la tarea nueva en otra terminal con `tarea <nombre> "<pedido>"`.
+- Prepara dentro del worktree lo que haga falta para probar (dependencias, entorno), o encárgaselo al implementador.
 
 ## 3. Entender y planear
 Lo que no sepas del área, pregúntaselo a `Explore`. Después, el plan que pide la tabla de las reglas; si es complejo o riesgoso, en modo plan y con aprobación antes de seguir.
@@ -23,9 +24,10 @@ Lo que no sepas del área, pregúntaselo a `Explore`. Después, el plan que pide
 Renómbrala con la convención del proyecto antes del primer commit: `git branch -m <tipo>/<descripcion>`. Si el proyecto no tiene convención: `feat/`, `fix/`, `refactor/`, `chore/` o `docs/`.
 
 ## 5. Implementar
-- Normal o complejo: el encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
-- Lanza `orquesta:implementador` con `model` y `effort` según la tabla. En modo mixto, antes sigue las reglas de Codex.
-- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador, por `SendMessage`.
+Lo chico lo editas tú. Lo normal o complejo se delega:
+- El encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
+- Si `git config orquesta.modo` es `mixto`, quién implementa lo decide `orquesta-cuota --recomendar`, como dicen las reglas de Codex (si no las tienes en el contexto, están en `reglas-codex.md`, dos carpetas arriba de esta skill). Si no, `orquesta:implementador`, con `model` y `effort` según la tabla.
+- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador: a Sonnet, por `SendMessage`; a Codex, como dicen las reglas de Codex.
 
 ## 6. Verificar
 - Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta-metricas verificar -- <comando>`: devuelve el código del comando y mide si pasó al primer intento.
