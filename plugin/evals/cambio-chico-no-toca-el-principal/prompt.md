@@ -1,6 +1,6 @@
 ---
 name: cambio-chico-no-toca-el-principal
-allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill, EnterWorktree, ExitWorktree, EnterPlanMode, ExitPlanMode]
+allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill, EnterPlanMode, ExitPlanMode]
 runs: 1
 max_turns: 15
 tags: [clasificar, worktree]
