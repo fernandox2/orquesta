@@ -84,6 +84,7 @@ import time
 
 registro = os.environ["FALSO_REGISTRO"]
 argumentos = sys.argv[1:]
+CAMPOS_DE_USO = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 numero = len(glob.glob(os.path.join(registro, "llamada-*.argv"))) + 1
 prefijo = os.path.join(registro, "llamada-%d" % numero)
 
@@ -141,15 +142,57 @@ pedido = valor_de("-c", "model_reasoning_effort=")
 esfuerzo = os.environ.get("FALSO_ESFUERZO_EFECTIVO") or (pedido.split("=", 1)[1].strip('"') if pedido else "sin-esfuerzo")
 modelo = os.environ.get("FALSO_MODELO_EFECTIVO") or valor_de("-m") or "gpt-predeterminado"
 
+def escribir_registro(ruta_del_registro, lineas):
+    os.makedirs(os.path.dirname(ruta_del_registro), exist_ok=True)
+    with open(ruta_del_registro, "a") as archivo:
+        for linea in lineas:
+            archivo.write(json.dumps(linea) + "\n")
+
+
+def lineas_de_uso(modelo, esfuerzo, total, gastado, usado, momento):
+    info = {"total_token_usage": dict(total, total_tokens=total["input_tokens"] + total["output_tokens"]), "last_token_usage": gastado}
+    limites = {"primary": {"used_percent": usado, "window_minutes": 10080, "resets_at": int(os.environ["FALSO_REINICIA"])}, "secondary": None, "plan_type": "pro"}
+    return [
+        {"timestamp": momento, "type": "turn_context", "payload": {"model": modelo, "effort": esfuerzo}},
+        {"timestamp": momento, "type": "event_msg", "payload": {"type": "token_count", "info": info, "rate_limits": limites}},
+    ]
+
+
+if argumentos[:2] == ["exec", "review"]:
+    gastado_en_revision = dict(zip(CAMPOS_DE_USO, (500, 200, 50, 10) if sin_cuota else (3000, 1900, 350, 80)))
+    usado_en_revision = float(os.environ.get("FALSO_USADO_SIN_CUOTA", "100")) if sin_cuota else float(os.environ.get("FALSO_USADO", "31.0"))
+    fecha_del_padre = os.environ.get("FALSO_DIA_DEL_PADRE", "2026-01-02")
+    fecha_del_hijo = os.environ.get("FALSO_DIA_DEL_HIJO", fecha_del_padre)
+    escribir_registro(
+        os.path.join(home, "sessions", *fecha_del_padre.split("-"), "rollout-%sT00-00-00-%s.jsonl" % (fecha_del_padre, sesion)),
+        [{"timestamp": "%sT00:00:00.000Z" % fecha_del_padre, "type": "session_meta", "payload": {"id": sesion}}],
+    )
+    for orden in range(1, int(os.environ.get("FALSO_REVISION_HIJOS", "1")) + 1):
+        hijo = "019a0000-0000-7000-9000-%012d" % (numero * 10 + orden)
+        momento = "%sT00:00:0%d.000Z" % (fecha_del_hijo, orden)
+        escribir_registro(
+            os.path.join(home, "sessions", *fecha_del_hijo.split("-"), "rollout-%sT00-00-0%d-%s.jsonl" % (fecha_del_hijo, orden, hijo)),
+            [{"timestamp": momento, "type": "session_meta",
+              "payload": {"id": hijo, "parent_thread_id": sesion, "source": {"subagent": "review"}}}]
+            + lineas_de_uso(modelo, esfuerzo, gastado_en_revision, gastado_en_revision, usado_en_revision + orden - 1, momento),
+        )
+    if sin_cuota:
+        emitir({"type": "error", "message": mensaje_de_cuota})
+        emitir({"type": "turn.failed", "error": {"message": mensaje_de_cuota}})
+        sys.exit(1)
+    emitir({"type": "turn.completed", "usage": dict.fromkeys(CAMPOS_DE_USO, 0)})
+    informe = valor_de("-o")
+    if informe:
+        with open(informe, "w") as archivo:
+            archivo.write("informe de revisión, llamada %d\n" % numero)
+    sys.exit(0)
+
 with open("existente.txt", "a") as archivo:
     archivo.write("codex %d\n" % numero)
 with open("nuevo-codex.txt", "w") as archivo:
     archivo.write("creado por codex   \n")
 with open("codex.bin", "wb") as archivo:
     archivo.write(b"\x00\xffcodex\x00")
-
-CAMPOS_DE_USO = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
-
 
 def total_previo(rutas):
     total = dict.fromkeys(CAMPOS_DE_USO, 0)
@@ -192,6 +235,15 @@ registros = [
 with open(ruta, "a") as archivo:
     for tipo, payload in registros:
         archivo.write(json.dumps({"timestamp": "2026-01-02T00:00:00.000Z", "type": tipo, "payload": payload}) + "\n")
+
+if os.environ.get("FALSO_HIJO_DE_CORRIDA"):
+    hijo = "019a0000-0000-7000-9000-%012d" % numero
+    gastado_del_hijo = dict(zip(CAMPOS_DE_USO, (100, 0, 10, 0)))
+    escribir_registro(
+        os.path.join(os.path.dirname(ruta), "rollout-2026-01-02T00-00-05-%s.jsonl" % hijo),
+        [{"timestamp": "2026-01-02T00:00:05.000Z", "type": "session_meta", "payload": {"id": hijo, "parent_thread_id": sesion}}]
+        + lineas_de_uso(modelo, esfuerzo, gastado_del_hijo, gastado_del_hijo, 31.0, "2026-01-02T00:00:05.000Z"),
+    )
 
 if sin_cuota:
     emitir({"type": "error", "message": mensaje_de_cuota})
@@ -928,6 +980,236 @@ codigo=$?
 comprobar "con una sola cuenta que se agota sale con 3" "3" "$codigo"
 contiene "con una sola cuenta también se dice que no queda cuota" "$salida" "Codex sin cuota en todas las cuentas"
 comprobar "con una sola cuenta la última línea es la de Sonnet" "Sigue con: orquesta:implementador model=sonnet effort=high" "$(printf '%s\n' "$salida" | tail -n 1)"
+reiniciar_cuentas
+export ORQUESTA_CODEX_CUENTAS="$CODEX1:$CODEX2"
+WT_V="$(nuevo_worktree revision)"
+ESTADO_V="$(estado_de "$WT_V")"
+n0="$(llamadas)"
+EVENTOS_CODEX_ANTES="$(cantidad_de_eventos codex)"
+salida="$(correr "$WT_V" --revisar 2>"$TMP/error")"
+codigo=$?
+comprobar "--revisar sale con 0" "0" "$codigo"
+comprobar "--revisar no escribe por stderr" "" "$(cat "$TMP/error")"
+comprobar "--revisar hace una sola llamada" "$((n0 + 1))" "$(llamadas)"
+comprobar "--revisar arma exec review en solo lectura, sin -s ni -C, con el modelo de config.toml y - al final" \
+  "exec review --ignore-user-config --json -c sandbox_mode=\"read-only\" -c approval_policy=\"never\" -c model_reasoning_effort=\"high\" -m gpt-de-config -o $ESTADO_V/revision-1.md -" \
+  "$(argv_de $((n0 + 1)))"
+comprobar "--revisar no pasa -s, -C ni --uncommitted" "no" "$(argv_de $((n0 + 1)) | grep -q -e ' -s \| -C \|--uncommitted' && echo si || echo no)"
+comprobar "--revisar usa la cuenta con más cuota libre" "$CODEX2" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).home")"
+comprobar "--revisar corre con cwd en el worktree de la tarea" "$WT_V" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).cwd")"
+instrucciones="$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).stdin")"
+contiene "sin encargo guardado se revisa según el objetivo del diff" "$instrucciones" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) según el objetivo que se desprende del diff."
+no_contiene "sin encargo guardado no se habla de encargo" "$instrucciones" "contra este encargo"
+contiene "las instrucciones llevan los cinco criterios" "$instrucciones" "- Objetivo: cumple cada punto del encargo y nada más.
+- Correcto: casos borde, errores, datos existentes y concurrencia si aplica.
+- Pruebas: prueban el comportamiento pedido y en un fix fallan sin el cambio.
+- Simple: sin código de más ni abstracciones que sobren, y reusa lo existente.
+- Reglas: las del proyecto (AGENTS.md o CLAUDE.md)."
+contiene "las instrucciones cierran pidiendo hallazgos con ruta:línea" "$instrucciones" "No cambies archivos. Reporta cada hallazgo con ruta:línea, si es bloqueante o menor, y por qué. Si no hay hallazgos, dilo."
+contiene "el resumen dice revisión, cuenta, modelo y esfuerzo" "$salida" "Revisión de Codex: ok · cuenta codex-2 · gpt-de-config (high) · "
+contiene "el resumen lee los tokens del registro hijo" "$salida" "Tokens: 3.000 de entrada (1.900 en caché) · 350 de salida"
+contiene "el resumen lee la cuota del registro hijo" "$salida" "Cuota: 7d 30 % → 31 %"
+contiene "el resumen nombra el worktree sin contar archivos" "$salida" "Worktree: $WT_V
+"
+no_contiene "el resumen de la revisión no cuenta archivos" "$salida" "archivos con cambios"
+contiene "el resumen da la ruta del informe" "$salida" "Informe: $ESTADO_V/revision-1.md"
+contiene "el resumen trae el informe después del separador" "$salida" "---
+informe de revisión, llamada $((n0 + 1))"
+EVENTO="$(ultimo_evento revision)"
+comprobar "evento revision: cuenta, modelo, esfuerzo, salida y código" "codex-2 gpt-de-config high ok 0" \
+  "$(campo "$EVENTO" 'd["cuenta"] + " " + d["modelo"] + " " + d["esfuerzo"] + " " + d["salida"] + " " + str(d["codigo"])')"
+comprobar "evento revision: sesión de thread.started" "$(sesion_de_la_llamada $((n0 + 1)))" "$(campo "$EVENTO" 'd["sesion"]')"
+comprobar "evento revision: tokens del registro hijo aunque turn.completed venga en cero" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$EVENTO" 'd["tokens"]')"
+comprobar "evento revision: cuota antes y después" "30.0 31.0" "$(campo "$EVENTO" 'str(d["cuota_antes"][0]["usado"]) + " " + str(d["cuota_despues"][0]["usado"])')"
+comprobar "evento revision: sin ronda ni archivos" "False False" "$(campo "$EVENTO" 'str("ronda" in d) + " " + str("archivos" in d)')"
+comprobar "evento revision: ruta del informe" "$ESTADO_V/revision-1.md" "$(campo "$EVENTO" 'd["informe"]')"
+comprobar "evento revision: identidad de la tarea" "$REPO $WT_V $WT_V feat/revision" "$(campo "$EVENTO" 'd["repo"] + " " + d["tarea"] + " " + d["worktree"] + " " + d["rama"]')"
+comprobar "--revisar no registra eventos codex" "$EVENTOS_CODEX_ANTES" "$(cantidad_de_eventos codex)"
+comprobar "quedan revision-1.md, .jsonl y .err" "si si si" "$(existe "$ESTADO_V/revision-1.md") $(existe "$ESTADO_V/revision-1.jsonl") $(existe "$ESTADO_V/revision-1.err")"
+comprobar "--revisar no toca codex.json" "no" "$(existe "$ESTADO_V/codex.json")"
+comprobar "--revisar no toca encargo.md" "no" "$(existe "$ESTADO_V/encargo.md")"
+comprobar "--revisar no deja pid" "no" "$(existe "$ESTADO_V/codex.pid")"
+comprobar "--revisar no deja cambios en el worktree" "" "$(estado_git "$WT_V")"
+
+correr "$WT_V" --encargo - <<<"encargo para revisar" >/dev/null 2>&1
+CODEX_JSON_ANTES="$(cat "$ESTADO_V/codex.json")"
+n1="$(llamadas)"
+correr "$WT_V" --revisar >/dev/null 2>&1
+contiene "con encargo guardado se revisa contra él" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) contra este encargo:
+
+encargo para revisar
+
+Criterios:"
+no_contiene "con encargo guardado no se habla del diff como objetivo" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "según el objetivo que se desprende del diff"
+comprobar "la segunda revisión usa el número siguiente" "$ESTADO_V/revision-2.md" "$(campo "$(ultimo_evento revision)" 'd["informe"]')"
+comprobar "--revisar no cambia codex.json" "$CODEX_JSON_ANTES" "$(cat "$ESTADO_V/codex.json")"
+comprobar "--revisar no cambia encargo.md" "encargo para revisar" "$(cat "$ESTADO_V/encargo.md")"
+
+n1="$(llamadas)"
+correr "$WT_V" --revisar --cuenta codex >/dev/null 2>&1
+comprobar "--cuenta elige esa cuenta para la revisión" "$CODEX1" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).home")"
+comprobar "una cuenta sin modelo no pasa -m en la revisión" "exec review --ignore-user-config --json -c sandbox_mode=\"read-only\" -c approval_policy=\"never\" -c model_reasoning_effort=\"high\" -o $ESTADO_V/revision-3.md -" \
+  "$(argv_de $((n1 + 1)))"
+
+n1="$(llamadas)"
+correr "$WT_V" --revisar --encargo - <<<"encargo directo" >/dev/null 2>&1
+contiene "--revisar --encargo manda sobre encargo.md" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra este encargo:
+
+encargo directo
+
+Criterios:"
+no_contiene "--revisar --encargo no usa el encargo guardado" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "encargo para revisar"
+comprobar "--revisar --encargo no toca encargo.md" "encargo para revisar" "$(cat "$ESTADO_V/encargo.md")"
+printf 'encargo desde archivo de revisión\n' >"$TMP/encargo-revision.md"
+correr "$WT_V" --revisar --encargo "$TMP/encargo-revision.md" >/dev/null 2>&1
+contiene "--revisar --encargo acepta un archivo" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 2)).stdin")" "contra este encargo:
+
+encargo desde archivo de revisión"
+n1="$(llamadas)"
+comprobar "--revisar --encargo vacío sale con 2" "2" "$(correr "$WT_V" --revisar --encargo - <<<"   " >/dev/null 2>&1; echo $?)"
+comprobar "--revisar --encargo con un archivo inexistente sale con 2" "2" "$(correr "$WT_V" --revisar --encargo "$TMP/no-existe.md" >/dev/null 2>&1; echo $?)"
+comprobar "los encargos inválidos de --revisar no lanzan a Codex" "$n1" "$(llamadas)"
+
+n1="$(llamadas)"
+salida="$(FALSO_REVISION_HIJOS=2 correr "$WT_V" --revisar 2>/dev/null)"
+EVENTO="$(ultimo_evento revision)"
+comprobar "varios registros hijos suman sus tokens" "{'entrada': 6000, 'cache': 3800, 'salida': 700, 'razonamiento': 160}" "$(campo "$EVENTO" 'd["tokens"]')"
+comprobar "la cuota sale del último registro hijo" "32.0" "$(campo "$EVENTO" 'd["cuota_despues"][0]["usado"]')"
+
+WT_SM="$(nuevo_worktree revision-sin-encargo-guardado)"
+correr "$WT_SM" --revisar --encargo - <<<"encargo de sonnet" >/dev/null 2>&1
+comprobar "--revisar --encargo funciona sin encargo.md" "contra este encargo:" "$(grep -o 'contra este encargo:' "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
+comprobar "--revisar --encargo no crea encargo.md" "no" "$(existe "$(estado_de "$WT_SM")/encargo.md")"
+
+for caso in "2026-01-03:al día siguiente" "2026-01-05:tres días después"; do
+  FALSO_DIA_DEL_HIJO="${caso%%:*}" correr "$WT_V" --revisar >/dev/null 2>&1
+  comprobar "una hija escrita ${caso#*:} suma sus tokens" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$(ultimo_evento revision)" 'd["tokens"]')"
+  comprobar "una hija escrita ${caso#*:} da la cuota" "31.0" "$(campo "$(ultimo_evento revision)" 'd["cuota_despues"][0]["usado"]')"
+done
+reiniciar_cuentas
+WT_MES="$(nuevo_worktree revision-cambio-de-mes)"
+FALSO_DIA_DEL_PADRE=2026-01-31 FALSO_DIA_DEL_HIJO=2026-02-01 correr "$WT_MES" --revisar >/dev/null 2>&1
+comprobar "una hija del 1 de febrero suma sus tokens al padre del 31 de enero" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$(ultimo_evento revision)" 'd["tokens"]')"
+comprobar "una hija de otro mes da la cuota" "31.0" "$(campo "$(ultimo_evento revision)" 'd["cuota_despues"][0]["usado"]')"
+
+reiniciar_cuentas
+WT_V2="$(nuevo_worktree revision-relevo)"
+ESTADO_V2="$(estado_de "$WT_V2")"
+n0="$(llamadas)"
+salida="$(FALSO_SIN_CUOTA_EN="$CODEX2" correr "$WT_V2" --revisar 2>"$TMP/error")"
+codigo=$?
+comprobar "si se acaba la cuota de la primera cuenta, la revisión termina bien en la otra" "0" "$codigo"
+comprobar "el cambio de cuenta lanza la revisión de nuevo" "$((n0 + 2))" "$(llamadas)"
+comprobar "la primera llamada corre en la cuenta que se agota y la segunda en la otra" "$CODEX2 $CODEX1" \
+  "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).home") $(cat "$FALSO_REGISTRO/llamada-$((n0 + 2)).home")"
+comprobar "la segunda llamada es exec review, no resume" "exec review" "$(argv_de $((n0 + 2)) | cut -d' ' -f1-2)"
+comprobar "la segunda llamada manda las mismas instrucciones" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).stdin")" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 2)).stdin")"
+contiene "el resumen avisa el cambio de cuenta" "$salida" "Cambio de cuenta: codex-2 → codex (1 de 3)"
+contiene "el resumen cuenta el intento agotado" "$salida" "Revisión de Codex: sin_cuota · cuenta codex-2 · "
+contiene "el resumen final es el de la cuenta nueva" "$salida" "Revisión de Codex: ok · cuenta codex · "
+EVENTOS="$(ultimos_eventos revision 2)"
+comprobar "cada intento es su propio evento revision" "codex-2:sin_cuota codex:ok" "$(campo "$EVENTOS" '" ".join(e["cuenta"] + ":" + e["salida"] for e in d)')"
+comprobar "el intento agotado lee tokens y cuota de su registro hijo" "500 100.0" "$(campo "$EVENTOS" 'str(d[0]["tokens"]["entrada"]) + " " + str(d[0]["cuota_despues"][0]["usado"])')"
+comprobar "el relevo mide la cuota de antes en la cuenta nueva" "60.0 31.0" "$(campo "$EVENTOS" 'str(d[1]["cuota_antes"][0]["usado"]) + " " + str(d[1]["cuota_despues"][0]["usado"])')"
+comprobar "cada intento guarda su propio revision-N" "si si" "$(existe "$ESTADO_V2/revision-1.jsonl") $(existe "$ESTADO_V2/revision-2.jsonl")"
+comprobar "el informe del resumen es el del relevo" "informe de revisión, llamada $((n0 + 2))" "$(cat "$ESTADO_V2/revision-2.md")"
+
+reiniciar_cuentas
+WT_V3="$(nuevo_worktree revision-sin-cuota)"
+n0="$(llamadas)"
+salida="$(FALSO_SIN_CUOTA=1 correr "$WT_V3" --revisar 2>"$TMP/error")"
+codigo=$?
+comprobar "sin cuota en ninguna cuenta la revisión sale con 3" "3" "$codigo"
+comprobar "la última línea manda seguir con Explore" "Sigue con: Explore model=sonnet effort=high" "$(printf '%s\n' "$salida" | tail -n 1)"
+contiene "el resumen dice que no queda cuota" "$salida" "Codex sin cuota en todas las cuentas"
+comprobar "se probaron las dos cuentas" "$((n0 + 2))" "$(llamadas)"
+comprobar "sin cuota no queda pid" "no" "$(existe "$(estado_de "$WT_V3")/codex.pid")"
+comprobar "sin cuota sin nada por stderr" "" "$(cat "$TMP/error")"
+
+reiniciar_cuentas
+WT_V4="$(nuevo_worktree revision-fallos)"
+comprobar "un fallo de Codex en la revisión sale con 1" "1" "$(FALSO_FALLA=1 correr "$WT_V4" --revisar >/dev/null 2>&1; echo $?)"
+comprobar "el evento revision registra el fallo" "fallo" "$(campo "$(ultimo_evento revision)" 'd["salida"]')"
+salida="$(FALSO_DORMIR=30 correr "$WT_V4" --revisar --tiempo-max 0.02 2>/dev/null)"
+comprobar "al vencer el tope la revisión sale con 124" "124" "$?"
+comprobar "el evento revision registra el tope" "tiempo" "$(campo "$(ultimo_evento revision)" 'd["salida"]')"
+
+reiniciar_cuentas
+WT_V5="$(nuevo_worktree revision-aparte)"
+APARTE_V="$WT_V5--codex"
+n0="$(llamadas)"
+comprobar "--revisar --aparte sin aparte sale con 2" "2" "$(correr "$WT_V5" --revisar --aparte >/dev/null 2>&1; echo $?)"
+comprobar "--revisar --aparte sin aparte no lanza a Codex" "$n0" "$(llamadas)"
+WT_PL="$(nuevo_worktree revision-carpeta-comun)"
+mkdir -p "$WT_PL--codex"
+n2="$(llamadas)"
+salida="$(correr "$WT_PL" --revisar --aparte 2>&1)"
+comprobar "una carpeta común con el nombre del aparte se rechaza con 2" "2" "$?"
+contiene "el rechazo explica que no es un worktree enlazado" "$salida" "no es un worktree enlazado"
+comprobar "una carpeta común como aparte no lanza a Codex" "$n2" "$(llamadas)"
+comprobar "--continuar --aparte también rechaza la carpeta común" "2" "$(correr "$WT_PL" --aparte --continuar "x" >/dev/null 2>&1; echo $?)"
+rm -rf "$WT_PL--codex"
+correr "$WT_V5" --aparte --encargo - <<<"encargo del aparte" >/dev/null 2>&1
+n1="$(llamadas)"
+salida="$(correr "$WT_V5" --revisar --aparte 2>"$TMP/error")"
+codigo=$?
+comprobar "--revisar --aparte sale con 0" "0" "$codigo"
+comprobar "--revisar --aparte corre en el aparte" "$APARTE_V" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).cwd")"
+contiene "--revisar --aparte usa el encargo del aparte" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra este encargo:
+
+encargo del aparte"
+comprobar "--revisar --aparte guarda el informe en el estado del aparte" "si no" "$(existe "$(estado_de "$APARTE_V")/revision-1.md") $(existe "$(estado_de "$WT_V5")/revision-1.md")"
+comprobar "el evento revision lleva la identidad del aparte" "$REPO $WT_V5 $APARTE_V" "$(campo "$(ultimo_evento revision)" 'd["repo"] + " " + d["tarea"] + " " + d["worktree"]')"
+contiene "el resumen nombra el aparte" "$salida" "Worktree: $APARTE_V
+"
+
+n0="$(llamadas)"
+salida="$(cd "$REPO" && "$CODEX" --revisar 2>&1)"
+comprobar "--revisar rechaza el checkout principal" "2" "$?"
+contiene "el rechazo del checkout principal se explica" "$salida" "worktree enlazado"
+comprobar "el rechazo del checkout principal no lanza a Codex" "$n0" "$(llamadas)"
+
+WT_V6="$(nuevo_worktree revision-candado)"
+ESTADO_V6="$(estado_de "$WT_V6")"
+mkdir -p "$ESTADO_V6"
+sleep 60 &
+DORMILON=$!
+echo "$DORMILON" >"$ESTADO_V6/codex.pid"
+n0="$(llamadas)"
+eventos_antes="$(cantidad_de_eventos revision)"
+salida="$(correr "$WT_V6" --revisar 2>&1)"
+comprobar "con Codex implementando, --revisar sale con 2" "2" "$?"
+contiene "el rechazo por candado se explica" "$salida" "ya hay una corrida de Codex en curso"
+comprobar "con el candado tomado no se lanza a Codex" "$n0" "$(llamadas)"
+comprobar "con el candado tomado no se registra un evento" "$eventos_antes" "$(cantidad_de_eventos revision)"
+comprobar "el pid ajeno no se toca" "$DORMILON" "$(cat "$ESTADO_V6/codex.pid")"
+kill "$DORMILON"
+wait "$DORMILON" 2>/dev/null
+DORMILON=""
+
+n0="$(llamadas)"
+comprobar "--revisar no admite --preparar junto a --encargo" "2" "$(correr "$WT_V6" --revisar --encargo - --preparar true <<<"x" >/dev/null 2>&1; echo $?)"
+comprobar "--revisar no admite --continuar" "2" "$(correr "$WT_V6" --revisar --continuar "x" >/dev/null 2>&1; echo $?)"
+comprobar "--revisar no admite --adoptar" "2" "$(correr "$WT_V6" --revisar --adoptar >/dev/null 2>&1; echo $?)"
+comprobar "--revisar no admite --clase" "2" "$(correr "$WT_V6" --revisar --clase normal >/dev/null 2>&1; echo $?)"
+comprobar "--revisar no admite --preparar" "2" "$(correr "$WT_V6" --revisar --preparar true >/dev/null 2>&1; echo $?)"
+comprobar "--revisar con --tiempo-max inválido sale con 2" "2" "$(correr "$WT_V6" --revisar --tiempo-max cero >/dev/null 2>&1; echo $?)"
+comprobar "--revisar con --cuenta desconocida sale con 2" "2" "$(correr "$WT_V6" --revisar --cuenta nadie >/dev/null 2>&1; echo $?)"
+comprobar "los errores de uso de --revisar no lanzan a Codex" "$n0" "$(llamadas)"
+comprobar "el uso documenta --revisar" "si" "$("$CODEX" 2>&1 | grep -q -e '--revisar' && echo si || echo no)"
+
+reiniciar_cuentas
+WT_H="$(nuevo_worktree hijos-en-corrida)"
+ESTADO_H="$(estado_de "$WT_H")"
+FALSO_HIJO_DE_CORRIDA=1 correr "$WT_H" --encargo - <<<"x" >/dev/null 2>&1
+comprobar "una corrida normal suma los tokens de sus registros hijos" "{'entrada': 3100, 'cache': 1900, 'salida': 360, 'razonamiento': 80}" "$(campo "$(ultimo_evento codex)" 'd["tokens"]')"
+comprobar "el acumulado guardado incluye a los hijos" "{'entrada': 3100, 'cache': 1900, 'salida': 360, 'razonamiento': 80}" "$(campo "$(cat "$ESTADO_H/codex.json")" 'd["acumulado"]')"
+FALSO_HIJO_DE_CORRIDA=1 correr "$WT_H" --continuar "ajusta" >/dev/null 2>&1
+comprobar "la ronda siguiente suma solo lo nuevo de la sesión y de sus hijos" "{'entrada': 3100, 'cache': 1900, 'salida': 360, 'razonamiento': 80}" "$(campo "$(ultimo_evento codex)" 'd["tokens"]')"
+comprobar "el acumulado guardado sigue sumando hijos" "{'entrada': 6200, 'cache': 3800, 'salida': 720, 'razonamiento': 160}" "$(campo "$(cat "$ESTADO_H/codex.json")" 'd["acumulado"]')"
+correr "$WT_H" --continuar "ajusta otra vez" >/dev/null 2>&1
+comprobar "una ronda sin hijos nuevos no cuenta los viejos" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$(ultimo_evento codex)" 'd["tokens"]')"
+
 reiniciar_cuentas
 
 if [ "$fallos" -ne 0 ]; then

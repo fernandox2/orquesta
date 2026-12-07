@@ -10,4 +10,5 @@
 - Correcciones a Codex: `orquesta-codex --continuar "<qué corregir>"`.
 - Si una cuenta de Codex se queda sin cuota, `orquesta-codex` sigue solo en otra. Si no queda ninguna, sale con 3 y su última línea dice con qué seguir (`orquesta:implementador` con su `model` y `effort`): pásale el encargo, el reporte de Codex y lo que ya está en el worktree. Si falla por otra causa, revisa lo que dejó y sigue igual.
 - Si Sonnet se corta por un límite de uso, sigue con `orquesta-codex --clase <clase> --encargo -`: el mismo encargo, más lo que ya dejó en el worktree.
+- La segunda opinión de lo que implementó Sonnet la da Codex, con `orquesta-codex --revisar` (paso 7 de `orquesta:tarea`).
 - Las lecturas siguen en `Explore`.

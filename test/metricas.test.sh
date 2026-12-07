@@ -147,6 +147,16 @@ cerrar_en "$TMP/tarea-v" --clase normal --implementador sonnet --sin-ci >/dev/nu
 comprobar "--sin-ci no llama a gh y deja null" "None|None|0" \
   "$(ultimo_evento cierre 'str(e["pr"]) + "|" + str(e["ci_primer_intento"])')|$(wc -l <"$FALSO_GH_REGISTRO" | tr -d ' ')"
 
+cerrar_en "$TMP/tarea-v" --clase normal --implementador sonnet --hallazgos 1 --hallazgos-revisor 2 --sin-ci >"$TMP/cierre-revisor"
+comprobar "cerrar guarda los hallazgos del revisor" "2" "$(ultimo_evento cierre 'e["hallazgos_revisor"]')"
+comprobar "cerrar muestra los hallazgos del revisor" "si" "$(grep -q 'hallazgos 1 · hallazgos del revisor 2 ·' "$TMP/cierre-revisor" && echo si || echo no)"
+cerrar_en "$TMP/tarea-v" --clase normal --implementador sonnet --hallazgos-revisor 0 --sin-ci >/dev/null
+comprobar "cero hallazgos del revisor se guarda como 0" "0" "$(ultimo_evento cierre 'e["hallazgos_revisor"]')"
+cerrar_en "$TMP/tarea-v" --clase normal --implementador sonnet --sin-ci >"$TMP/cierre-sin-revisor"
+comprobar "sin --hallazgos-revisor queda null" "None" "$(ultimo_evento cierre 'e["hallazgos_revisor"]')"
+comprobar "sin --hallazgos-revisor el resumen muestra el guion" "si" "$(grep -q 'hallazgos del revisor — ·' "$TMP/cierre-sin-revisor" && echo si || echo no)"
+comprobar "--hallazgos-revisor no numérico es error de uso" "64" \
+  "$(cerrar_en "$TMP/tarea-v" --clase normal --implementador sonnet --hallazgos-revisor muchos >/dev/null 2>&1; echo $?)"
 comprobar "cerrar con clase inválida es error de uso" "64" "$(cerrar_en "$TMP/tarea-v" --clase rara --implementador sonnet >/dev/null 2>&1; echo $?)"
 comprobar "cerrar sin implementador es error de uso" "64" "$(cerrar_en "$TMP/tarea-v" --clase normal >/dev/null 2>&1; echo $?)"
 comprobar "--ganador sin hallazgos por brazo es error de uso" "64" \
@@ -211,9 +221,17 @@ def evento(nombre, quien, segundos_antes, **campos):
             "tarea": tarea(quien), "worktree": campos.pop("worktree", tarea(quien)), "rama": "feat/" + quien, **campos}
 
 
-def cierre_de(quien, clase, implementador, rondas, hallazgos, ci, comparacion=None):
+def cierre_de(quien, clase, implementador, rondas, hallazgos, ci, comparacion=None, hallazgos_revisor=None):
     return evento("cierre", quien, 0, clase=clase, implementador=implementador, rondas=rondas,
-                  hallazgos=hallazgos, comparacion=comparacion, pr=None, ci_primer_intento=ci)
+                  hallazgos=hallazgos, hallazgos_revisor=hallazgos_revisor, comparacion=comparacion,
+                  pr=None, ci_primer_intento=ci)
+
+
+def revision(quien, entrada, cache, salida, antes, despues):
+    return evento("revision", quien, 1800, cuenta="codex", modelo="m", esfuerzo="high", sesion="r",
+                  segundos=30, salida="ok", codigo=0,
+                  tokens={"entrada": entrada, "cache": cache, "salida": salida, "razonamiento": 0},
+                  cuota_antes=antes, cuota_despues=despues, informe="")
 
 
 def verificacion(quien, comando, intento, ok, worktree=None, segundos_antes=10800):
@@ -247,9 +265,11 @@ eventos = [
     corrida("c2", 2000, 500, 300, ventanas(20, 100, 23, 900), ventanas(25, 100, 24, 900)),
     corrida("k1", 3000, 1000, 500, ventanas(5, 100, 5, 900), ventanas(8, 100, 6, 900),
             worktree=tarea("k1") + "--codex", segundos=120),
-    cierre_de("s1", "normal", "sonnet", 1, 2, True),
-    cierre_de("s2", "normal", "sonnet", None, 0, False),
-    cierre_de("c1", "normal", "codex", 2, 1, True),
+    revision("c1", 800, 300, 100, ventanas(12, 200, 23, 900), ventanas(14, 200, 24, 900)),
+    revision("s1", 400, 0, 100, ventanas(5, 200, 5, 900), ventanas(6, 200, 5, 900)),
+    cierre_de("s1", "normal", "sonnet", 1, 2, True, hallazgos_revisor=1),
+    cierre_de("s2", "normal", "sonnet", None, 0, False, hallazgos_revisor=3),
+    cierre_de("c1", "normal", "codex", 2, 1, True, hallazgos_revisor=0),
     cierre_de("c2", "mecanico", "codex", 0, None, None),
     cierre_de("k1", "dificil", "codex", 1, 0, True,
               {"ganador": "codex", "hallazgos_sonnet": 3, "hallazgos_codex": 0}),
@@ -350,10 +370,19 @@ comprobar "informe: verificación al primer intento de Sonnet normal (una tarea 
   "$(calidad sonnet normal '["verificacion_primer_intento"]["valor"]')|$(calidad sonnet normal '["verificacion_primer_intento"]["n"]')"
 comprobar "informe: rondas, hallazgos y CI de Sonnet normal sin contar los null" "1.0|1.0|50" \
   "$(calidad sonnet normal '["rondas"]["valor"]')|$(calidad sonnet normal '["hallazgos"]["valor"]')|$(calidad sonnet normal '["ci_primer_intento"]["valor"]')"
+comprobar "informe: hallazgos del revisor, promedio sin null y su n" "2.0|2|0.0|1|None|0" \
+  "$(calidad sonnet normal '["hallazgos_revisor"]["valor"]')|$(calidad sonnet normal '["hallazgos_revisor"]["n"]')|$(calidad codex normal '["hallazgos_revisor"]["valor"]')|$(calidad codex normal '["hallazgos_revisor"]["n"]')|$(calidad codex mecanico '["hallazgos_revisor"]["valor"]')|$(calidad codex mecanico '["hallazgos_revisor"]["n"]')"
 comprobar "informe: la tarea sin CI queda fuera del CI de Codex mecánico" "None" "$(calidad codex mecanico '["ci_primer_intento"]["valor"]')"
 comprobar "informe: en una comparación ganada por Codex cuenta la verificación de su worktree aparte" "100" \
   "$(calidad codex dificil '["verificacion_primer_intento"]["valor"]')"
 comprobar "informe: muestra chica marcada" "True" "$(calidad sonnet normal '["hallazgos"]["muestra_chica"]')"
+comprobar "informe: la revisión de Codex se cuenta aparte de la implementación" "1300|2|600|0" \
+  "$(tarea_de c1 '["codex"]["tarea"]["tokens_nuevos"]')|$(tarea_de c1 '["codex"]["tarea"]["corridas"]')|$(tarea_de c1 '["codex"]["revision"]["tokens_nuevos"]')|$(tarea_de s1 '["codex"]["tarea"]["corridas"]')"
+comprobar "informe: cuota de revisión de la tarea" "2.0|1.0" \
+  "$(tarea_de c1 '["codex"]["revision"]["cuota"]["300"]')|$(tarea_de c1 '["codex"]["revision"]["cuota"]["10080"]')"
+comprobar "informe: revisiones en Ahorro, mediana de las tareas revisadas" "2|550|1.5|0.5" \
+  "$(json_de 'str(d["ahorro"]["revision"]["n"]) + "|" + str(d["ahorro"]["revision"]["tokens_nuevos"]) + "|" + str(d["ahorro"]["revision"]["cuota"]["300"]) + "|" + str(d["ahorro"]["revision"]["cuota"]["10080"])')"
+comprobar "informe: las revisiones no cambian la mediana de implementación de Codex" "1550" "$(json_de 'd["ahorro"]["codex"]["tokens_nuevos"]')"
 comparacion() {
   json_de "d['comparaciones']['tareas'][0]$1"
 }
@@ -371,6 +400,8 @@ texto="$("$METRICAS" informe)"
 for seccion in "Muestra" "Ahorro" "Calidad por implementador y clase" "Comparaciones" "Cuota semanal de Claude"; do
   comprobar "informe de texto: sección $seccion" "si" "$(printf '%s\n' "$texto" | grep -q "^$seccion" && echo si || echo no)"
 done
+comprobar "informe de texto: columna de hallazgos del revisor" "si" "$(printf '%s\n' "$texto" | grep -q 'hallazgos del revisor' && echo si || echo no)"
+comprobar "informe de texto: línea de revisiones de Codex" "si" "$(printf '%s\n' "$texto" | grep -qF 'Revisiones de Codex por tarea, mediana de 2 tareas: 550 * tokens nuevos · cuota 5 h 1,5 % · semanal 0,5 %' && echo si || echo no)"
 comprobar "informe de texto: aviso de muestra chica" "si" "$(printf '%s' "$texto" | grep -q 'muestra chica, no concluyente' && echo si || echo no)"
 comprobar "informe de texto: miles con punto" "si" "$(printf '%s' "$texto" | grep -q '1\.750' && echo si || echo no)"
 comprobar "informe fuera de la ventana no encuentra tareas" "0" "$("$METRICAS" informe --desde 0d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["muestra"]["tareas"])')"

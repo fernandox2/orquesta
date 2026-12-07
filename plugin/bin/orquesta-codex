@@ -24,6 +24,7 @@ USO = (
     '[--preparar "<comando>"] [--tiempo-max <minutos>] --encargo <archivo|->\n'
     '     orquesta-codex [--aparte] [--tiempo-max <minutos>] --continuar "<correcciones>"\n'
     "     orquesta-codex --adoptar\n"
+    "     orquesta-codex --revisar [--aparte] [--cuenta <etiqueta>] [--tiempo-max <minutos>] [--encargo <archivo|->]\n"
     "salida: 0 ok, 1 fallo, 2 rechazo o uso, 3 Codex sin cuota (sigue con Sonnet), 124 tiempo"
 )
 SALIDA_FALLO = 1
@@ -33,7 +34,28 @@ SALIDA_TIEMPO = 124
 SALIDA_INTERRUMPIDO = 130
 SIN_ENCARGO = "orquesta-codex: no se puede seguir en otra cuenta: falta el encargo original (encargo.md)"
 MAXIMO_DE_RELEVOS = 3
+TITULO_DE_CORRIDA = "Codex"
+TITULO_DE_REVISION = "Revisión de Codex"
 MINUTOS_PREDETERMINADOS = 40
+ESFUERZO_DE_REVISION = "high"
+SIGUIENTE_PASO_SIN_CUOTA_EN_REVISION = "Sigue con: Explore model=sonnet effort=high"
+CRITERIOS_DE_REVISION = (
+    "Criterios:\n"
+    "- Objetivo: cumple cada punto del encargo y nada más.\n"
+    "- Correcto: casos borde, errores, datos existentes y concurrencia si aplica.\n"
+    "- Pruebas: prueban el comportamiento pedido y en un fix fallan sin el cambio.\n"
+    "- Simple: sin código de más ni abstracciones que sobren, y reusa lo existente.\n"
+    "- Reglas: las del proyecto (AGENTS.md o CLAUDE.md)."
+)
+CIERRE_DE_REVISION = (
+    "No cambies archivos. Reporta cada hallazgo con ruta:línea, si es bloqueante o menor, y por qué. "
+    "Si no hay hallazgos, dilo."
+)
+INTRODUCCION_DE_REVISION = (
+    "Revisa los cambios sin commitear de este worktree "
+    "(git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento)"
+)
+PATRON_DE_REVISION = re.compile(r"revision-(\d+)\.(?:md|jsonl|err)$")
 SEGUNDOS_DE_GRACIA = 10
 SEGUNDOS_DE_ESPERA_DEL_LECTOR = 5
 PREAMBULO = (
@@ -63,6 +85,7 @@ OPCIONES_DE_CORRIDA_NUEVA = {
 }
 OPCIONES_DE_CONTINUACION = {"--aparte", "--tiempo-max", "--continuar"}
 OPCIONES_DE_ADOPCION = {"--adoptar"}
+OPCIONES_DE_REVISION = {"--revisar", "--aparte", "--cuenta", "--tiempo-max", "--encargo"}
 DIFERENCIA_CON_HEAD = [
     "diff", "--cached", "--binary", "--no-color", "--no-ext-diff",
     "--src-prefix=a/", "--dst-prefix=b/", "HEAD",
@@ -81,6 +104,7 @@ def leer_argumentos(argumentos):
     opciones = {
         "aparte": False,
         "adoptar": False,
+        "revisar": False,
         "clase": "normal",
         "cuenta": None,
         "preparar": None,
@@ -92,7 +116,7 @@ def leer_argumentos(argumentos):
     pendientes = list(argumentos)
     while pendientes:
         actual = pendientes.pop(0)
-        if actual in ("--aparte", "--adoptar"):
+        if actual in ("--aparte", "--adoptar", "--revisar"):
             opciones[actual[2:]] = True
         elif actual in OPCIONES_CON_VALOR and pendientes:
             opciones[OPCIONES_CON_VALOR[actual]] = pendientes.pop(0)
@@ -105,6 +129,8 @@ def leer_argumentos(argumentos):
 def validar_opciones(opciones, dadas):
     if opciones["adoptar"]:
         permitidas = OPCIONES_DE_ADOPCION
+    elif opciones["revisar"]:
+        permitidas = OPCIONES_DE_REVISION
     elif opciones["continuar"] is not None:
         permitidas = OPCIONES_DE_CONTINUACION
     elif opciones["encargo"] is not None:
@@ -216,6 +242,14 @@ def instrucciones_de_correccion(correcciones):
     )
 
 
+def instrucciones_de_revision(encargo):
+    if encargo:
+        objetivo = f"{INTRODUCCION_DE_REVISION} contra este encargo:\n\n{encargo}"
+    else:
+        objetivo = f"{INTRODUCCION_DE_REVISION} según el objetivo que se desprende del diff."
+    return f"{objetivo}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
+
+
 def instrucciones_de_reemplazo(contexto):
     partes = [contexto["encargo"]]
     if contexto["correcciones"]:
@@ -264,7 +298,11 @@ def destino_de_continuacion(aparte, identidad):
     ruta = registro_lib.ruta_aparte(identidad["tarea"])
     if not os.path.isdir(ruta):
         raise Rechazo(f"{ruta} no existe: se crea con --aparte en una corrida nueva")
-    return os.path.realpath(ruta)
+    destino = os.path.realpath(ruta)
+    del_aparte = registro_lib.identidad(destino) if registro_lib.es_worktree_enlazado(destino) else None
+    if del_aparte is None or del_aparte["worktree"] != destino or del_aparte["repo"] != identidad["repo"]:
+        raise Rechazo(f"{ruta} no es un worktree enlazado de {identidad['repo']}: se crea con --aparte en una corrida nueva")
+    return destino
 
 
 def ruta_de_estado(destino):
@@ -400,6 +438,17 @@ def construir_comando(corrida, informe):
         return base + opciones_de_ejecucion(corrida) + ["-o", informe, corrida["sesion"], "-"]
     base = ["codex", "exec", "--ignore-user-config", "--json", "-C", corrida["destino"], "-s", "workspace-write"]
     return base + opciones_de_ejecucion(corrida) + ["-o", informe, "-"]
+
+
+def construir_comando_de_revision(corrida, informe):
+    modelo = ["-m", corrida["modelo"]] if corrida["modelo"] else []
+    return [
+        "codex", "exec", "review", "--ignore-user-config", "--json",
+        "-c", 'sandbox_mode="read-only"',
+        "-c", 'approval_policy="never"',
+        "-c", f'model_reasoning_effort="{ESFUERZO_DE_REVISION}"',
+        *modelo, "-o", informe, "-",
+    ]
 
 
 def mensaje_de_error(evento):
@@ -542,11 +591,11 @@ def estado_del_registro(corrida):
     ruta = codex_lib.registro_de_sesion(corrida["cuenta"]["home"], corrida["sesion"])
     if ruta is None:
         return {"tamano": 0, "uso": None}
-    return {"tamano": os.path.getsize(ruta), "uso": codex_lib.uso_acumulado_de(ruta)}
+    return {"tamano": os.path.getsize(ruta), "uso": codex_lib.uso_con_hijos(ruta, corrida["sesion"])}
 
 
-def tokens_del_intento(ruta, registro_antes, suma_de_eventos, acumulado_previo):
-    despues = codex_lib.uso_acumulado_de(ruta) if ruta else None
+def tokens_del_intento(ruta, sesion, registro_antes, suma_de_eventos, acumulado_previo):
+    despues = codex_lib.uso_con_hijos(ruta, sesion)
     if despues is not None:
         return codex_lib.restar_uso(despues, registro_antes["uso"] or codex_lib.uso_en_cero()), despues
     if acumulado_previo is not None:
@@ -624,33 +673,39 @@ def leer_informe(ruta):
         return "(Codex no dejó informe)"
 
 
-def linea_de_resultado(datos):
+def linea_de_resultado(datos, titulo):
     modelo = datos["modelo"] or "predeterminado"
     return (
-        f"Codex: {datos['salida']} · cuenta {datos['cuenta']} · {modelo} ({datos['esfuerzo']}) "
+        f"{titulo}: {datos['salida']} · cuenta {datos['cuenta']} · {modelo} ({datos['esfuerzo']}) "
         f"· {duracion_legible(datos['segundos'])}"
     )
 
 
 def imprimir_nota_de_intento(intento, nota):
-    lineas = [linea_de_resultado(intento["datos"])]
+    lineas = [linea_de_resultado(intento["datos"], intento["titulo"])]
     if intento["mensaje"]:
         lineas.append(f"Error: {intento['mensaje']}")
     escribir_en_stdout("\n".join(lineas + [nota]))
+
+
+def linea_de_worktree(datos, destino):
+    if "archivos" not in datos:
+        return f"Worktree: {destino}"
+    return f"Worktree: {destino} · {texto_de_archivos(len(datos['archivos']))}"
 
 
 def imprimir_resumen(intento, destino, parada=None):
     datos = intento["datos"]
     tokens = datos["tokens"]
     lineas = [
-        linea_de_resultado(datos),
+        linea_de_resultado(datos, intento["titulo"]),
         f"Tokens: {con_miles(tokens['entrada'])} de entrada ({con_miles(tokens['cache'])} en caché) "
         f"· {con_miles(tokens['salida'])} de salida",
     ]
     cuota = describir_cuota(datos["cuota_antes"], datos["cuota_despues"], intento["ahora_antes"])
     if cuota:
         lineas.append(f"Cuota: {cuota}")
-    lineas.append(f"Worktree: {destino} · {texto_de_archivos(len(datos['archivos']))}")
+    lineas.append(linea_de_worktree(datos, destino))
     lineas.append(f"Informe: {datos['informe']}")
     if intento["mensaje"] and datos["salida"] != "ok":
         lineas.append(f"Error: {intento['mensaje']}")
@@ -692,7 +747,7 @@ def ejecutar_intento(corrida, estado, identidad):
     ruta_del_registro = codex_lib.registro_de_sesion(corrida["cuenta"]["home"], sesion)
     efectivos = leer_efectivos(corrida, ruta_del_registro, registro_antes["tamano"])
     tokens, acumulado = tokens_del_intento(
-        ruta_del_registro, registro_antes, resultado["tokens"], acumulado_previo
+        ruta_del_registro, sesion, registro_antes, resultado["tokens"], acumulado_previo
     )
     datos = {
         "clase": corrida["clase"],
@@ -713,6 +768,7 @@ def ejecutar_intento(corrida, estado, identidad):
     registro_lib.registrar("codex", datos, identidad)
     guardar_estado_de_la_corrida(estado, corrida, sesion, acumulado)
     return {
+        "titulo": TITULO_DE_CORRIDA,
         "datos": datos,
         "mensaje": resultado["errores"][-1] if resultado["errores"] else None,
         "ahora_antes": ahora_antes,
@@ -729,14 +785,15 @@ def terminar(intento, corrida):
     return codigo_de_salida(intento["datos"]["salida"])
 
 
+def parar_sin_cuota(intento, destino, aviso, siguiente_paso):
+    imprimir_resumen(intento, destino, {"aviso": aviso, "siguiente_paso": siguiente_paso})
+    return SALIDA_SIN_CUOTA
+
+
 def terminar_sin_cuota(intento, corrida, aviso):
     esfuerzo = codex_lib.ESFUERZO_DE_SONNET_POR_CLASE[corrida["clase"]]
-    parada = {
-        "aviso": aviso,
-        "siguiente_paso": f"Sigue con: orquesta:implementador model=sonnet effort={esfuerzo}",
-    }
-    imprimir_resumen(intento, corrida["destino"], parada)
-    return SALIDA_SIN_CUOTA
+    siguiente_paso = f"Sigue con: orquesta:implementador model=sonnet effort={esfuerzo}"
+    return parar_sin_cuota(intento, corrida["destino"], aviso, siguiente_paso)
 
 
 def trasladar_registro(home_origen, home_destino, sesion):
@@ -789,23 +846,32 @@ def reemplazo_tras_reanudar_sin_exito(intento, corrida, contexto):
     return reemplazo
 
 
-def relevar(intento, corrida, contexto, agotadas, relevos):
+def elegir_cuenta_de_relevo(corrida, agotadas, relevos):
     agotadas.add(os.path.realpath(corrida["cuenta"]["home"]))
     cuenta = codex_lib.cuenta_de_relevo(corrida["destino"], time.time(), agotadas)
     if cuenta is None:
-        return None, terminar_sin_cuota(intento, corrida, "Codex sin cuota en todas las cuentas")
+        return None, "Codex sin cuota en todas las cuentas"
     if relevos == MAXIMO_DE_RELEVOS:
-        aviso = f"Codex sin cuota: se llegó al tope de {MAXIMO_DE_RELEVOS} cambios de cuenta"
+        return None, f"Codex sin cuota: se llegó al tope de {MAXIMO_DE_RELEVOS} cambios de cuenta"
+    return cuenta, None
+
+
+def nota_de_cambio_de_cuenta(corrida, cuenta, relevos):
+    return (
+        f"Cambio de cuenta: {corrida['cuenta']['etiqueta']} → {cuenta['etiqueta']} "
+        f"({relevos + 1} de {MAXIMO_DE_RELEVOS})"
+    )
+
+
+def relevar(intento, corrida, contexto, agotadas, relevos):
+    cuenta, aviso = elegir_cuenta_de_relevo(corrida, agotadas, relevos)
+    if cuenta is None:
         return None, terminar_sin_cuota(intento, corrida, aviso)
     siguiente = corrida_de_relevo(corrida, intento["datos"]["sesion"], cuenta, contexto)
     if siguiente is None:
         print(SIN_ENCARGO, file=sys.stderr)
         return None, terminar(intento, corrida)
-    imprimir_nota_de_intento(
-        intento,
-        f"Cambio de cuenta: {corrida['cuenta']['etiqueta']} → {cuenta['etiqueta']} "
-        f"({relevos + 1} de {MAXIMO_DE_RELEVOS})",
-    )
+    imprimir_nota_de_intento(intento, nota_de_cambio_de_cuenta(corrida, cuenta, relevos))
     return siguiente, None
 
 
@@ -830,6 +896,70 @@ def ejecutar_corrida(corrida, estado, identidad, contexto):
             return codigo
         relevos += 1
         corrida = siguiente
+
+
+def siguiente_numero_de_revision(estado):
+    existentes = [PATRON_DE_REVISION.search(nombre) for nombre in os.listdir(estado)]
+    return 1 + max((int(coincidencia.group(1)) for coincidencia in existentes if coincidencia), default=0)
+
+
+def ejecutar_intento_de_revision(corrida, estado, identidad):
+    numero = siguiente_numero_de_revision(estado)
+    rutas = {
+        "informe": os.path.join(estado, f"revision-{numero}.md"),
+        "jsonl": os.path.join(estado, f"revision-{numero}.jsonl"),
+        "err": os.path.join(estado, f"revision-{numero}.err"),
+    }
+    ahora_antes = time.time()
+    cuota_antes = corrida.get("cuota_antes")
+    if cuota_antes is None:
+        cuota_antes = codex_lib.cuota_de(corrida["cuenta"]["home"], ahora_antes)["ventanas"]
+    resultado = lanzar_codex(construir_comando_de_revision(corrida, rutas["informe"]), corrida, rutas)
+    sesion = resultado["sesion"]
+    ruta_del_registro = codex_lib.registro_de_sesion(corrida["cuenta"]["home"], sesion)
+    lectura = codex_lib.leer_registro_con_hijos(ruta_del_registro, sesion) if ruta_del_registro else None
+    tokens = codex_lib.uso_con_hijos(ruta_del_registro, sesion) or resultado["tokens"]
+    datos = {
+        "cuenta": corrida["cuenta"]["etiqueta"],
+        "modelo": (lectura and lectura["modelo"]) or corrida["modelo"],
+        "esfuerzo": (lectura and lectura["esfuerzo"]) or ESFUERZO_DE_REVISION,
+        "sesion": sesion,
+        "segundos": resultado["segundos"],
+        "salida": clasificar(resultado),
+        "codigo": resultado["codigo"],
+        "tokens": tokens,
+        "cuota_antes": cuota_antes or None,
+        "cuota_despues": (lectura and lectura["ventanas"]) or None,
+        "informe": rutas["informe"],
+    }
+    registro_lib.registrar("revision", datos, identidad)
+    return {
+        "titulo": TITULO_DE_REVISION,
+        "datos": datos,
+        "mensaje": resultado["errores"][-1] if resultado["errores"] else None,
+        "ahora_antes": ahora_antes,
+        "interrumpido": resultado["interrumpido"],
+    }
+
+
+def ejecutar_revision(corrida, estado, identidad):
+    agotadas = set()
+    relevos = 0
+    while True:
+        intento = ejecutar_intento_de_revision(corrida, estado, identidad)
+        if intento["interrumpido"] or intento["datos"]["salida"] != "sin_cuota":
+            return terminar(intento, corrida)
+        cuenta, aviso = elegir_cuenta_de_relevo(corrida, agotadas, relevos)
+        if cuenta is None:
+            return parar_sin_cuota(intento, corrida["destino"], aviso, SIGUIENTE_PASO_SIN_CUOTA_EN_REVISION)
+        imprimir_nota_de_intento(intento, nota_de_cambio_de_cuenta(corrida, cuenta, relevos))
+        corrida = {
+            **corrida,
+            "cuenta": {"home": cuenta["home"], "etiqueta": cuenta["etiqueta"]},
+            "modelo": codex_lib.modelo_de(cuenta["home"], corrida["destino"]),
+            "cuota_antes": cuenta["cuota"]["ventanas"],
+        }
+        relevos += 1
 
 
 def correr_con_candado(corrida, contexto, comando_de_preparacion=None):
@@ -886,6 +1016,26 @@ def continuar(opciones, identidad):
         "guardar_encargo": False,
     }
     return correr_con_candado(corrida, contexto)
+
+
+def revisar(opciones, identidad):
+    destino = destino_de_continuacion(opciones["aparte"], identidad)
+    cuenta = cuenta_para_la_corrida(opciones["cuenta"], destino)
+    estado = ruta_de_estado(destino)
+    os.makedirs(estado, exist_ok=True)
+    if opciones["encargo"] is not None:
+        encargo = leer_encargo(opciones["encargo"])
+    else:
+        encargo = leer_encargo_guardado(estado)
+    corrida = {
+        "destino": destino,
+        "cuenta": cuenta,
+        "modelo": codex_lib.modelo_de(cuenta["home"], destino),
+        "instrucciones": instrucciones_de_revision(encargo),
+        "tiempo_max": opciones["tiempo_max"],
+    }
+    with candado(os.path.join(estado, "codex.pid")):
+        return ejecutar_revision(corrida, estado, registro_lib.identidad(destino))
 
 
 def verificar_adopcion(tarea, aparte):
@@ -973,6 +1123,8 @@ def correr(opciones):
         return adoptar()
     identidad = identidad_de_la_tarea()
     exigir_codex_instalado()
+    if opciones["revisar"]:
+        return revisar(opciones, identidad)
     if opciones["continuar"] is not None:
         return continuar(opciones, identidad)
     return iniciar(opciones, identidad)
