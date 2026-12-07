@@ -32,6 +32,36 @@ El costo se controla así.
 - Antes de lanzar agentes en paralelo, el director mira la cuota con `orquesta quota` y deja de lanzar agentes nuevos con 5 horas al 85 % o más. Con 7 días al 80 % o más, reduce el paralelismo y usa la fila más económica que alcance.
 - En modo mixto, el director elige quién implementa según la recomendación de Orquesta. Ver «Modo mixto con Codex».
 
+## Ahorro medido
+
+Dos fuentes, las dos chicas. Tómalas como una primera señal, no como un benchmark.
+
+**Evals del director.** Cuatro tareas chicas en un repo de ejemplo: corregir un bug que detecta una prueba, agregar una función con pruebas, responder una pregunta que cruza varios archivos y renombrar una función en tres archivos. Cada una corrió 3 veces con y sin el plugin, con Opus como director. Los graders comprueban que el trabajo quede hecho.
+
+| | 1.0.0 | 2.0 |
+|---|---|---|
+| Corridas que pasan todos los graders, con el plugin | 11 de 12 | 12 de 12 |
+| Corridas que pasan todos los graders, sin el plugin | 11 de 12 | 12 de 12 |
+| Costo con el plugin, frente a sin él | +31 % | +31 % |
+| Duración con el plugin, frente a sin él | +54 % | +52 % |
+
+- En tareas tan chicas, Orquesta no ahorra. Las reglas, las skills y los agentes suman unos 1.500 tokens de contexto, y el director sigue la tabla de delegación: en la 2.0 le pasa a Sonnet incluso el renombre en tres archivos, y eso cuesta más que hacerlo directamente.
+- En trabajos más grandes, delegar ahorra Opus. En el caso del director que agrega JSDoc a 11 archivos, las corridas de la 2.0 que delegaron en Sonnet costaron en total lo mismo que las corridas en que el director escribió los comentarios él mismo, con un 28 % menos de gasto en Opus a precios de la API (10 y 6 corridas).
+- El ahorro para el que está pensado Orquesta viene de las implementaciones normales y difíciles que se le pasan a Sonnet o a Codex, y de leer con Haiku. Esas tareas son demasiado largas y variables para el presupuesto de estas evals, y Codex no corre en ellas.
+- Con 3 corridas por caso, una corrida de diferencia es ruido.
+
+**Idioma.** Los 13 casos del director corrieron 2 veces cada uno, y un modelo juzgó el idioma de la respuesta final. Las evals no pueden fijar el ajuste `language` de Claude Code, así que el runner agrega el mismo texto al prompt del sistema.
+
+| Pedido | 1.0.0 | 2.0 |
+|---|---|---|
+| En español | 25 de 26 | 26 de 26 |
+| En español, con `language` en español | — | 26 de 26 |
+| En inglés | 11 de 13 (1 corrida cada uno) | 25 de 26 |
+
+Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de que las reglas sumaran dos líneas sobre los cambios chicos y los worktrees. Con `language` en español y una guía del proyecto que pide inglés, el commit y el comentario del código salieron en inglés y la respuesta en español en todas las corridas, en las dos versiones, con y sin el plugin.
+
+**Modo mixto en uso real.** Según `orquesta metrics report` del mantenedor, del 7 de noviembre al 7 de diciembre de 2026: 12 tareas cerradas (3 las implementó Codex y 9 Sonnet) y 6 comparaciones. Codex ganó 2 y perdió 4, con 0,19 veces los tokens que usó Sonnet para el mismo encargo (tokens de modelos distintos, que no cuestan lo mismo). Una implementación de Codex usó cerca del 1 % de la cuota semanal de Codex, y una revisión de Codex unos 104.000 tokens y menos del 0,1 %. La cuenta de Claude del director llegó como máximo al 58 % de su cuota semanal. Es el trabajo de una persona: muy poco para sacar conclusiones.
+
 ## Requisitos
 
 - Claude Code 2.1.292 o más reciente.

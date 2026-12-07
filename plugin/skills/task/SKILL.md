@@ -27,7 +27,7 @@ Rename the branch according to project conventions before the first commit with 
 Edit small changes yourself. Delegate normal or complex changes.
 
 - The brief is all the implementer will know. Include the goal, approved plan, files and patterns to follow with `path:line`, project verification commands (tests, type checks, wrappers for heavy commands, and available ports), and what to leave alone.
-- Run `orquesta quota --recommend <class>` and follow its response. If it starts with `claude`, delegate to `orquesta:implementer` with `model` and `effort` from the table. For `codex` or `compare`, follow the Codex rules (`rules-codex.md`, two directories above this skill).
+- In mixed mode (the Codex rules are loaded), run `orquesta quota --recommend <class>` and follow the Codex rules (`rules-codex.md`, two directories above this skill). Otherwise, or if it answers `claude` or fails, delegate to `orquesta:implementer` with `model` and `effort` from the table.
 - If the implementer stops or something fails, adjust the plan and continue with the same implementer. Use `SendMessage` for Sonnet and follow the Codex rules for Codex.
 
 ## 6. Verify

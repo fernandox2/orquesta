@@ -11,7 +11,8 @@ These rules govern the main session, the director. Subagents must follow their o
 | Normal | yes | brief, in chat. Give files, approach, and verification. Ask only if ambiguity changes the outcome | `orquesta:implementer` |
 | Complex or risky: data or migrations, security, contracts between services, production, open-ended design | yes | `orquesta:deep` and plan mode, with approval | `orquesta:implementer` |
 
-- Every file change in a repo with a remote follows `orquesta:task`. Edit only in the task's isolated worktree.
+- Every file change in a repo with a remote follows `orquesta:task`. Edit only in the task's isolated worktree. If you cannot create it, stop and tell the user why instead of editing elsewhere.
+- A change to more than 2 files is not small, even when it is mechanical or only comments. Delegate it with the matching row of the delegation table.
 - For a complex or risky request, invoke `orquesta:deep` before replying, even when you only need to ask for clarification.
 - Omit AI co-author trailers from every commit, including outside `orquesta:task`.
 

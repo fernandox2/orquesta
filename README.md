@@ -32,6 +32,36 @@ Orquesta controls costs in the following ways.
 - Before launching agents in parallel, the director checks quota with `orquesta quota`. At 85% or more of 5-hour usage, it stops launching new agents. At 80% or more of 7-day usage, it reduces parallelism and uses the cheapest adequate row.
 - In mixed mode, the director follows Orquesta's implementation recommendation. See “Mixed mode with Codex.”
 
+## Measured savings
+
+Two sources, both small. Read them as a first indication, not a benchmark.
+
+**Director evals.** Four small tasks in a sample repo: fix a bug that a test catches, add a function with tests, answer a question that spans several files, and rename a function in three files. Each ran 3 times with and without the plugin, with Opus as the director. Graders check that the work is done.
+
+| | 1.0.0 | 2.0 |
+|---|---|---|
+| Runs that pass every grader, with the plugin | 11 of 12 | 12 of 12 |
+| Runs that pass every grader, without the plugin | 11 of 12 | 12 of 12 |
+| Cost with the plugin, compared with without | +31% | +31% |
+| Duration with the plugin, compared with without | +54% | +52% |
+
+- Orquesta does not save on tasks this small. The rules, skills, and agents add about 1,500 tokens of context, and the director follows the delegation table: in 2.0 it hands even the three-file rename to Sonnet, which costs more than doing it directly.
+- Delegation saves Opus on larger work. In the director case that adds JSDoc to 11 files, 2.0 runs that delegated to Sonnet cost the same in total as runs where the director wrote the comments itself, with 28% less spent on Opus at API prices (10 and 6 runs).
+- The savings Orquesta is built for come from normal and hard implementations handed to Sonnet or Codex, and from reading with Haiku. Those tasks are too long and variable for this eval budget, and Codex does not run in evals.
+- With 3 runs per case, a difference of one run is noise.
+
+**Language.** The 13 director cases ran 2 times each, and a model judged the language of the final reply. Evals cannot set Claude Code's `language` setting, so the runner adds the same text to the system prompt.
+
+| Prompt | 1.0.0 | 2.0 |
+|---|---|---|
+| Spanish | 25 of 26 | 26 of 26 |
+| Spanish, with `language` set to Spanish | — | 26 of 26 |
+| English | 11 of 13 (1 run each) | 25 of 26 |
+
+The last two 2.0 rows ran on the release candidate, before the rules gained two lines about small changes and worktrees. With `language` set to Spanish and a project guide that asks for English, the commit and the code comment were in English and the reply in Spanish in every run, on both versions, with and without the plugin.
+
+**Mixed mode in real use.** From the maintainer's `orquesta metrics report` for November 7 to December 7, 2026: 12 closed tasks (3 implemented by Codex and 9 by Sonnet) and 6 paired comparisons. Codex won 2 and lost 4, with 0.19 times the tokens Sonnet used on the same brief (tokens of different models, which do not cost the same). A Codex implementation used about 1% of the Codex weekly quota, and a Codex review about 104,000 tokens and less than 0.1%. The director's Claude account peaked at 58% of its weekly quota. This is one person's work, too little to draw conclusions from.
+
 ## Requirements
 
 - Claude Code 2.1.292 or later.
