@@ -1,0 +1,114 @@
+import importlib.util
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+
+LIB_DIR = os.path.dirname(os.path.abspath(__file__))
+
+EXIT_USAGE = 64
+EXIT_UNAVAILABLE = 70
+EXIT_INTERRUPTED = 130
+
+COMMANDS = {
+    "task": ("cmd_task", "start or resume a task in its own worktree"),
+    "handoff": ("cmd_handoff", "continue a task's conversation in another account"),
+    "tasks": ("cmd_tasks", "list open tasks"),
+    "quota": ("cmd_quota", "show usage per account"),
+    "formats": ("cmd_formats", "check the internal formats Orquesta reads"),
+    "clean": ("cmd_clean", "remove merged worktrees and branches"),
+    "tokens": ("cmd_tokens", "token usage by model"),
+    "memory": ("cmd_memory", "shared project memory across accounts"),
+    "metrics": ("cmd_metrics", "record and report task metrics"),
+    "wait-ci": ("cmd_wait_ci", "wait for a PR's checks"),
+    "codex": ("cmd_codex", "delegate or review with Codex"),
+    "configure": ("cmd_configure", "set up this account"),
+    "statusline": ("cmd_statusline", "Claude Code status line"),
+    "hook": ("cmd_hook", "hooks called by Claude Code"),
+}
+
+LEGACY_NAMES = {
+    "tarea": "task",
+    "traspasar": "handoff",
+    "tareas": "tasks",
+    "cuota": "quota",
+    "formatos": "formats",
+    "limpiar": "clean",
+    "gasto": "tokens",
+    "memoria": "memory",
+    "metricas": "metrics",
+    "espera-ci": "wait-ci",
+    "espera_ci": "wait-ci",
+    "configurar": "configure",
+    "barra": "statusline",
+    "inicio": "hook session-start",
+    "guardia": "hook guard",
+}
+
+
+def usage():
+    width = max(len(name) for name in COMMANDS)
+    lines = ["usage: orquesta <command> [args...]", "", "commands:"]
+    lines += ["  %-*s  %s" % (width, name, description) for name, (_, description) in COMMANDS.items()]
+    lines += ["", "options:", "  -h, --help  show this help", "  --version   show the version"]
+    return "\n".join(lines) + "\n"
+
+
+def plugin_version():
+    path = os.path.join(LIB_DIR, os.pardir, ".claude-plugin", "plugin.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            version = json.load(handle).get("version")
+    except (OSError, ValueError, AttributeError):
+        return "unknown"
+    return version if isinstance(version, str) and version else "unknown"
+
+
+def unknown_command(name):
+    hint = "; in 2.0 it is 'orquesta %s'" % LEGACY_NAMES[name] if name in LEGACY_NAMES else ""
+    sys.stderr.write("orquesta: unknown command '%s'%s\n" % (name, hint))
+    sys.stderr.write(usage())
+    return EXIT_USAGE
+
+
+def dispatch(name, args):
+    module_name = COMMANDS[name][0]
+    path = os.path.join(LIB_DIR, module_name + ".py")
+    if not os.path.isfile(path):
+        sys.stderr.write("orquesta: %s is not available in this installation\n" % name)
+        return EXIT_UNAVAILABLE
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    code = module.main(args)
+    return 0 if code is None else code
+
+
+def main(argv):
+    if sys.path[:1] != [LIB_DIR]:
+        sys.path.insert(0, LIB_DIR)
+    try:
+        if not argv or argv[0] in ("-h", "--help"):
+            sys.stdout.write(usage())
+            return 0
+        if argv[0] == "--version":
+            sys.stdout.write("orquesta %s\n" % plugin_version())
+            return 0
+        if argv[0] not in COMMANDS:
+            return unknown_command(argv[0])
+        return dispatch(argv[0], argv[1:])
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+
+
+def configure_streams():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace", newline="\n")
+
+
+if __name__ == "__main__":
+    configure_streams()
+    sys.exit(main(sys.argv[1:]))

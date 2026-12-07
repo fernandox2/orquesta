@@ -1,0 +1,82 @@
+#!/bin/sh
+# with CDPATH set, cd prints the directory it enters and corrupts the captured path below
+unset CDPATH
+orq_script=$0
+orq_windows=
+case $(uname -s 2>/dev/null) in
+  MINGW* | MSYS*)
+    orq_windows=1
+    case $orq_script in
+      *'\'*) orq_script=$(cygpath -u -- "$orq_script") || exit 127 ;;
+    esac
+    # Git Bash would rewrite arguments that start with '/', such as "/health falla";
+    # the paths that really are paths go through native_path() in Python
+    MSYS2_ARG_CONV_EXCL='*'
+    MSYS_NO_PATHCONV=1
+    export MSYS2_ARG_CONV_EXCL MSYS_NO_PATHCONV
+    ;;
+esac
+
+case $orq_script in
+  */*) ;;
+  *) [ -f "$orq_script" ] || orq_script=$(command -v "$orq_script") || exit 127 ;;
+esac
+orq_hops=0
+while [ -h "$orq_script" ] && [ "$orq_hops" -lt 32 ]; do
+  orq_hops=$((orq_hops + 1))
+  orq_link=$(readlink "$orq_script")
+  case $orq_link in
+    /*) orq_script=$orq_link ;;
+    *) orq_script=$(dirname "$orq_script")/$orq_link ;;
+  esac
+done
+# a native Python on Windows needs C:/... from Git Bash, which only 'pwd -W' gives
+orq_root=$(cd "$(dirname "$orq_script")/.." && { pwd -W 2>/dev/null || pwd; })
+orq_main=$orq_root/lib/orquesta_main.py
+
+orq_works() {
+  "$@" -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1
+}
+
+orq_find() {
+  orq_path=${PATH}:
+  while [ -n "$orq_path" ]; do
+    orq_dir=${orq_path%%:*}
+    orq_path=${orq_path#*:}
+    orq_candidate=$(PATH="${orq_dir:-.}" command -v "$1" 2>/dev/null) || continue
+    case $orq_candidate in
+      *WindowsApps*) continue ;;
+    esac
+    orq_works "$orq_candidate" || return 1
+    orq_python=$orq_candidate
+    return 0
+  done
+  return 1
+}
+
+orq_python=
+orq_flag=
+if [ -n "$ORQUESTA_PYTHON" ] && orq_works "$ORQUESTA_PYTHON"; then
+  orq_python=$ORQUESTA_PYTHON
+fi
+[ -n "$orq_python" ] || orq_find python3
+if [ -z "$orq_python" ] && [ -n "$orq_windows" ] && orq_works py -3; then
+  orq_python=py
+  orq_flag=-3
+fi
+[ -n "$orq_python" ] || orq_find python
+
+if [ -z "$orq_python" ]; then
+  echo "orquesta: Python 3.8+ not found (set ORQUESTA_PYTHON)" >&2
+  exit 127
+fi
+
+PYTHONUTF8=1
+PYTHONIOENCODING=utf-8
+PYTHONDONTWRITEBYTECODE=1
+export PYTHONUTF8 PYTHONIOENCODING PYTHONDONTWRITEBYTECODE
+
+if [ -n "$orq_flag" ]; then
+  exec "$orq_python" "$orq_flag" "$orq_main" "$@"
+fi
+exec "$orq_python" "$orq_main" "$@"
