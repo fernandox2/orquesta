@@ -43,7 +43,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 - Cuenta los hallazgos reales, los tuyos y los que trajo la segunda opinión y no habías visto: van al cierre.
 
 ## 7. Integrar
-- Commit con la convención del proyecto, nunca con un trailer de coautoría de una IA. Si la guía del proyecto pide preguntar antes de commitear, pregunta una sola vez, con el mensaje propuesto y el diff resumido.
+- Commit con la convención del proyecto. Si la guía del proyecto pide preguntar antes de commitear, pregunta una sola vez, con el mensaje propuesto y el diff resumido.
 - Push y PR, con título y cuerpo según la guía del proyecto.
 - Espera el CI en segundo plano (`run_in_background`), con una sola llamada: el script del proyecto, si existe, o `orquesta-espera-ci <número>` (sale 0 con el CI verde, 1 con fallas y 2 por tiempo).
 - Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.

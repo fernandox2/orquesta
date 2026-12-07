@@ -13,6 +13,7 @@ Método de trabajo de la sesión principal, el director. Si eres un subagente, s
 
 - Todo cambio de archivos en un repo con remoto sigue la skill `orquesta:tarea` y se edita solo en el worktree aislado de la tarea.
 - Ante un pedido complejo o riesgoso, invoca `orquesta:a-fondo` antes de responder, también si solo vas a pedir aclaraciones.
+- Los commits van sin trailer de coautoría de una IA, también fuera de `orquesta:tarea`.
 
 ## Delegar
 
