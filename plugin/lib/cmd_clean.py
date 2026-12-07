@@ -293,7 +293,7 @@ class Cleanup:
         if not rama or "detached" in entrada or (motivo is not None and not lock_de_sesion_vencida(motivo)):
             self.informar(f"Worktree {ruta} is detached or locked. Keeping it")
             return
-        sha = self.git_text("rev-parse", "--verify", "--quiet", f"refs/heads/{rama}^{{commit}}")
+        sha = self.git_text("rev-parse", "--verify", "--quiet", f"refs/heads/{rama}")
         if not sha or not self.fusionada(rama, sha):
             self.worktrees_abiertos += 1
             return

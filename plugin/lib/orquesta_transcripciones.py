@@ -22,9 +22,10 @@ def cuentas_claude():
     definidas = env_value("ORQUESTA_ACCOUNTS")
     if definidas:
         return [native_path(os.path.expanduser(ruta)) for ruta in split_path_list(definidas)]
-    principal = os.path.expanduser("~/.claude")
+    home = os.path.expanduser("~")
+    principal = os.path.join(home, ".claude")
     adicionales = sorted(
-        ruta for ruta in glob.glob(os.path.expanduser("~/.claude-*")) if os.path.isdir(ruta)
+        ruta for ruta in glob.glob(os.path.join(home, ".claude-*")) if os.path.isdir(ruta)
     )
     return [principal] + adicionales
 

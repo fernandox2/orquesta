@@ -14,6 +14,8 @@ from unittest import mock
 
 from support import IS_WINDOWS, LIB, OrquestaTestCase, wait_until, write_file
 
+from cmd_codex import git_bash
+
 import orquesta_platform as plat
 
 TREE_SCRIPT = """
@@ -25,6 +27,7 @@ os.replace(sys.argv[1] + ".tmp", sys.argv[1])
 time.sleep(60)
 """
 SLEEP = [sys.executable, "-c", "import time; time.sleep(60)"]
+READY_THEN_SLEEP = [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)"]
 
 
 class PathTests(OrquestaTestCase):
@@ -382,9 +385,12 @@ class InUseTests(OrquestaTestCase):
         write_file(os.path.join(directory, "sub", "file.txt"), "x")
         return directory
 
-    def start_child_in(self, directory):
-        child = subprocess.Popen(SLEEP, cwd=directory)
+    def start_child_in(self, directory, command=READY_THEN_SLEEP):
+        # on Windows, Popen returns before the child opens its working directory
+        child = subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE)
         self.addCleanup(plat.terminate_tree, child, 1)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline().strip(), b"ready")
         return child
 
     def test_processes_using_is_none_on_windows(self):
@@ -413,6 +419,7 @@ class InUseTests(OrquestaTestCase):
                 self.assertIsNone(plat.processes_using(self.tmp))
                 self.assertIsNone(plat.in_use(self.tmp))
 
+    @unittest.skipIf(IS_WINDOWS, "/proc reports POSIX paths")
     def test_linux_without_lsof_reads_proc_once_for_multiple_worktrees(self):
         entries = {"100": "/a/b/nested", "200": "/a/bc", "300": PermissionError()}
 
@@ -451,6 +458,15 @@ class InUseTests(OrquestaTestCase):
         self.assertTrue(os.path.isfile(os.path.join(directory, "sub", "file.txt")))
         plat.terminate_tree(child, 5)
         self.assertTrue(wait_until(lambda: plat.in_use(directory) is False, timeout=10))
+
+    @unittest.skipUnless(IS_WINDOWS, "Git Bash runs only on Windows")
+    def test_in_use_on_windows_with_git_bash_inside_the_directory(self):
+        bash = git_bash()
+        if bash is None:
+            self.skipTest("needs Git Bash")
+        directory = self.make_dir()
+        self.start_child_in(directory, [bash, "-c", "echo ready; sleep 60"])
+        self.assertTrue(plat.in_use(directory))
 
     def test_the_rename_probe_gives_the_directory_back_under_its_own_name(self):
         directory = self.make_dir()

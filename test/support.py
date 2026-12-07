@@ -27,18 +27,28 @@ import sys
 
 ARGV = sys.argv[1:]
 LOG = %(log)r
+_LINE = json.dumps(
+    {
+        "argv": ARGV,
+        "cwd": os.getcwd(),
+        "env": {k: v for k, v in os.environ.items() if k.startswith(("CLAUDE_", "ORQUESTA_", "CODEX_"))},
+    },
+    ensure_ascii=False,
+) + "\\n"
 with open(LOG, "a", encoding="utf-8") as _handle:
-    _handle.write(
-        json.dumps(
-            {
-                "argv": ARGV,
-                "cwd": os.getcwd(),
-                "env": {k: v for k, v in os.environ.items() if k.startswith(("CLAUDE_", "ORQUESTA_", "CODEX_"))},
-            },
-            ensure_ascii=False,
-        )
-        + "\\n"
-    )
+    if os.name == "nt":
+        # appends from concurrent processes are not atomic on Windows
+        import msvcrt
+        import time
+
+        _handle.seek(0)
+        for _attempt in range(1000):
+            try:
+                msvcrt.locking(_handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.01)
+    _handle.write(_LINE)
 """
 
 

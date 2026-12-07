@@ -322,7 +322,7 @@ class MetricsTests(OrquestaTestCase):
         self.metrics("verify", "--", status=64)
 
     def test_verify_outside_repo_preserves_stdout_and_does_not_record(self):
-        self.fake("project-check", 'print("hello"); sys.exit(5)')
+        self.fake("project-check", 'sys.stdout.buffer.write(b"hello\\n"); sys.stdout.flush(); sys.exit(5)')
         self.metrics("verify", "--", "project-check", status=5)
         before = self.log.read_bytes()
         result = self.metrics("verify", "--", "project-check", cwd=self.tmp, status=5)

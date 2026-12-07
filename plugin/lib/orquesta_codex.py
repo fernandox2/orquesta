@@ -53,7 +53,8 @@ def cuentas_codex(directorio=None):
     if definidas:
         rutas = [platform.native_path(os.path.expanduser(ruta)) for ruta in platform.split_path_list(definidas)]
     else:
-        rutas = [os.path.expanduser("~/.codex")] + sorted(glob.glob(os.path.expanduser("~/.codex-*")))
+        home = os.path.expanduser("~")
+        rutas = [os.path.join(home, ".codex")] + sorted(glob.glob(os.path.join(home, ".codex-*")))
     return [ruta for ruta in rutas if os.path.isfile(os.path.join(ruta, "auth.json"))]
 
 
