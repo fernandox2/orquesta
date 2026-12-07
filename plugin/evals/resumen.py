@@ -456,19 +456,22 @@ def variacion(con, sin):
 
 def resumen_idioma(datos):
     filas = []
+    totals = {}
     for caso in datos.get("cases") or []:
         nombres = [n for n in graders_de(caso) if str(n).startswith("idioma-")]
         if not nombres:
             continue
-        runs = corridas(caso, "with")
         cuenta, _ = aprobados(caso, "with")
-        scores = [c["score"] if c.get("score") is not None else (1.0 if paso(c) else 0.0) for c in runs]
-        puntaje = "-" if not scores else "%.2f" % media(scores)
         for i, nombre in enumerate(nombres):
-            filas.append([caso.get("name") if i == 0 else "", nombre, fraccion_texto(cuenta, nombre), puntaje if i == 0 else ""])
+            filas.append([caso.get("name") if i == 0 else "", nombre, fraccion_texto(cuenta, nombre)])
+            if nombre in cuenta:
+                total = totals.setdefault(nombre, {"ok": 0, "total": 0})
+                total["ok"] += cuenta[nombre]["ok"]
+                total["total"] += cuenta[nombre]["total"]
     if not filas:
         return None
-    return tabla(["Caso", "Grader", "Pasan (con plugin)", "Puntaje medio (con plugin)"], filas)
+    filas += [["**Total**", nombre, fraccion_texto(totals, nombre)] for nombre in totals]
+    return tabla(["Caso", "Grader", "Pasan (con plugin)"], filas)
 
 
 def secciones_nuevas(ruta, datos, con_nombre):

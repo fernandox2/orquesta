@@ -2,6 +2,47 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 2.0.0 · 2026-12-07
+
+One `orquesta` command with English names, Windows support, English prose with a Spanish README, and measured savings. The first session with 2.0 migrates each account on its own.
+
+**Breaking: every command is now `orquesta <command>`.**
+
+| 1.x | 2.0 |
+|---|---|
+| `tarea <name> ["request"] [-c account]` | `orquesta task <name> ["request"] [-a account]` |
+| `tarea --traspasar`, `orquesta-traspasar` | `orquesta handoff <name> [--to account]` |
+| `tareas`, `cuota`, `formatos`, `limpiar` | `orquesta tasks`, `quota`, `formats`, `clean` |
+| `gasto`, `memoria`, `metricas`, `espera_ci` | `orquesta tokens`, `memory`, `metrics`, `wait-ci` |
+| `orquesta-codex`, `orquesta-configurar` | `orquesta codex`, `orquesta configure` |
+| `orquesta-barra`, `orquesta-inicio`, `orquesta-guardia` | `orquesta statusline`, `orquesta hook session-start`, `orquesta hook guard` |
+| skills `orquesta:tarea`, `a-fondo`, `configurar`, `preparar` | `orquesta:task`, `orquesta:deep`, `orquesta:configure`, `orquesta:prepare` |
+| agent `orquesta:implementador` | `orquesta:implementer` |
+
+- Options are in English too, such as `--brief`, `--class mechanical|normal|hard`, `--review`, `--continue`, `--separate`, `--adopt`, `--recommend` and `metrics close --implementer`.
+- Git keys and environment variables are in English, such as `orquesta.mode mixed`, `orquesta.cleanup`, `ORQUESTA_ACCOUNTS` and `ORQUESTA_DATA`. The 1.x names still work as aliases, `orquesta.modo mixto` included. The default account label `cuenta1` is now `default`, with `cuenta1` as an alias.
+- Data on disk does not change.
+
+**Migration.** The first session with 2.0, or `orquesta configure`, updates each account:
+
+- The stable copy becomes a mirror of the launchers, libraries, shell scripts, rules and `Explore`, and drops the 1.x files.
+- A 1.x status line becomes `orquesta statusline`.
+- `Explore` is updated if you did not modify it.
+- Your `.zshrc` is not edited. Its 1.x line keeps working, and each old name tells you the new one: `cuota` prints `'cuota' is now 'orquesta quota'`.
+
+**Windows.** Native support, with Git for Windows (it brings `git` and the Git Bash that runs the hooks and the status line) and Python 3.8 or later. `orquesta` runs from cmd, PowerShell and Git Bash. Shared memory uses directory junctions, and `orquesta clean` is now in Python.
+
+**Language.** The rules, skills, agents and docs are in English, with `README.es.md` in Spanish. Replies follow Claude Code's `language` setting, and what goes into a repo follows that project's guidance.
+
+**Rules.**
+
+- At 95% of a window, the director tells you the usage, when it resets and your options before continuing.
+- In mixed mode, near the limit, implementation follows `orquesta quota --recommend`. At 95%, the director first delegates the rest of the plan to Codex.
+- A change to more than 2 files is never small, even when it is mechanical or only comments, so the director delegates it.
+- If the director cannot create the task's worktree, it stops and tells you why instead of editing elsewhere.
+
+**Measured savings.** A README section reports the director evals on 1.0.0 and 2.0, and the mixed-mode metrics.
+
 ## 1.0.0 · 2026-12-07
 
 First stable release.

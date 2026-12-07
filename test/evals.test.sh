@@ -149,6 +149,9 @@ cat >"$R/a.json" <<'JSON'
       {"costUsd":1,"score":1,"graders":[{"name":"idioma-de-la-respuesta","passed":true}]},
       {"costUsd":1,"score":0,"graders":[{"name":"idioma-de-la-respuesta","passed":false}]}],
     "without":[
+      {"costUsd":1,"score":1,"graders":[{"name":"idioma-de-la-respuesta","passed":true}]}]}},
+  {"name":"commit-y","graders":[{"name":"idioma-de-la-respuesta","type":"llm","config":{"arm":"both"}}],"arms":{
+    "with":[
       {"costUsd":1,"score":1,"graders":[{"name":"idioma-de-la-respuesta","passed":true}]}]}}
 ]}
 JSON
@@ -168,7 +171,9 @@ contiene "resumen: diferencia entre brazos" "$uno" "Con plugin frente a sin plug
 contiene "resumen: un caso en un solo brazo se lista" "$uno" "| ahorro-c | con plugin | 1/1 | 9.00 | 900 | 90 | 0 | 0 |"
 contiene "resumen: avisa del caso que queda fuera del total" "$uno" "por tener corridas en un solo brazo: ahorro-c."
 contiene "resumen: sección de idioma" "$uno" "## Idioma"
-contiene "resumen: el grader de idioma y su puntaje" "$uno" "| commit-x | idioma-de-la-respuesta | 1/2 | 0.50 |"
+contiene "resumen: el grader de idioma por caso" "$uno" "| commit-x | idioma-de-la-respuesta | 1/2 |"
+contiene "resumen: total del grader de idioma" "$uno" "| **Total** | idioma-de-la-respuesta | 2/3 |"
+comprobar "resumen: sin el puntaje de todo el caso" "0" "$(printf '%s\n' "$uno" | grep -c 'Puntaje medio')"
 comprobar "resumen: el caso que no es de ahorro no sale en la tabla de ahorro" "0" "$(printf '%s\n' "$uno" | grep -c '^| commit-x | con plugin | [0-9]*/[0-9]* | [0-9]')"
 
 dos="$(python3 "$EVALS/resumen.py" "$R/a.json" "$R/b.json")"

@@ -107,11 +107,11 @@ plugin/evals/correr.sh --tag director --ablation none --idioma en --ajuste --run
 python3 plugin/evals/resumen.py /path/es.json
 ```
 
-The `Idioma` section of the summary lists the passing runs for each `idioma-*` grader and mean score by case in the plugin arm.
+The `Idioma` section of the summary lists the passing runs in the plugin arm for each case and `idioma-*` grader, with a total per grader.
 
 ## Cost
 
-A full pass of the thirteen director cases with `--runs 2` costs roughly USD 12 in quota with both arms or USD 6 with the plugin alone (`--ablation none`). Implementation cases take up to 15 minutes per run. Savings cases cost more than director cases. Three require implementation and tests, and `--runs 3` with two arms means six runs per case. That batch has yet to be measured. Use `--max-cost-usd 0` to check that the suite loads without spending quota (exit 2 for partial results).
+A full pass of the thirteen director cases with `--runs 2` costs roughly USD 12 in quota with both arms or USD 6 with the plugin alone (`--ablation none`). Implementation cases take up to 15 minutes per run. The savings batch (`--tag ahorro --runs 3`, both arms, 24 runs) cost about USD 4 on 1.0.0 and 2.0. Use `--max-cost-usd 0` to check that the suite loads without spending quota (exit 2 for partial results).
 
 ## Eval environment limits
 
