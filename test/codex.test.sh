@@ -1008,6 +1008,9 @@ reiniciar_cuentas
 export ORQUESTA_CODEX_CUENTAS="$CODEX1:$CODEX2"
 WT_V="$(nuevo_worktree revision)"
 ESTADO_V="$(estado_de "$WT_V")"
+printf 'linea inicial\nlinea cambiada en la revision\n' >"$WT_V/existente.txt"
+printf 'contenido del archivo nuevo\n' >"$WT_V/nuevo-en-revision.txt"
+ESTADO_GIT_V="$(estado_git "$WT_V")"
 n0="$(llamadas)"
 EVENTOS_CODEX_ANTES="$(cantidad_de_eventos codex)"
 salida="$(correr "$WT_V" --revisar 2>"$TMP/error")"
@@ -1022,8 +1025,24 @@ comprobar "--revisar no pasa -s, -C ni --uncommitted" "no" "$(argv_de $((n0 + 1)
 comprobar "--revisar usa la cuenta con más cuota libre" "$CODEX2" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).home")"
 comprobar "--revisar corre con cwd en el worktree de la tarea" "$WT_V" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).cwd")"
 instrucciones="$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).stdin")"
-contiene "sin encargo guardado se revisa según el objetivo del diff" "$instrucciones" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) según el objetivo que se desprende del diff."
-no_contiene "sin encargo guardado no se habla de encargo" "$instrucciones" "contra este encargo"
+contiene "sin encargo guardado se revisa según el objetivo del diff" "$instrucciones" "Revisa este cambio sin commitear según el objetivo que se desprende del diff.
+
+Archivos tocados:"
+no_contiene "sin encargo guardado no se habla de encargo" "$instrucciones" "contra el encargo"
+contiene "el pedido lista los archivos tocados, el modificado y el nuevo" "$instrucciones" "Archivos tocados:
+- existente.txt
+- nuevo-en-revision.txt
+"
+contiene "el pedido lleva el diff del archivo modificado" "$instrucciones" "+linea cambiada en la revision"
+contiene "el pedido lleva el diff del archivo nuevo sin seguimiento" "$instrucciones" "+contenido del archivo nuevo"
+contiene "el diff va en un bloque diff después del rótulo" "$instrucciones" "Diff completo (git diff HEAD y los archivos nuevos):
+\`\`\`diff
+diff --git a/existente.txt b/existente.txt"
+contiene "el pedido pide leer solo el diff y juntar las lecturas" "$instrucciones" "Lee solo el diff, esos archivos y la guía del proyecto (AGENTS.md o CLAUDE.md). Abre otro archivo únicamente para confirmar un hallazgo concreto; no recorras el repo. Cada comando cuenta: junta en uno solo varias lecturas (rangos con sed -n, no archivos enteros), recorta las salidas largas y corre las verificaciones que necesites juntas, una sola vez.
+
+Criterios:"
+no_contiene "con el diff en el pedido no se manda a buscar los cambios" "$instrucciones" "git status"
+no_contiene "el pedido no lleva lo ignorado por git" "$instrucciones" "SECRETO"
 contiene "las instrucciones llevan los cinco criterios" "$instrucciones" "- Objetivo: cumple cada punto del encargo y nada más.
 - Correcto: casos borde, errores, datos existentes y concurrencia si aplica.
 - Pruebas: prueban el comportamiento pedido y en un fix fallan sin el cambio.
@@ -1054,17 +1073,17 @@ comprobar "quedan revision-1.md, .jsonl y .err" "si si si" "$(existe "$ESTADO_V/
 comprobar "--revisar no toca codex.json" "no" "$(existe "$ESTADO_V/codex.json")"
 comprobar "--revisar no toca encargo.md" "no" "$(existe "$ESTADO_V/encargo.md")"
 comprobar "--revisar no deja pid" "no" "$(existe "$ESTADO_V/codex.pid")"
-comprobar "--revisar no deja cambios en el worktree" "" "$(estado_git "$WT_V")"
+comprobar "--revisar no deja cambios en el worktree" "$ESTADO_GIT_V" "$(estado_git "$WT_V")"
 
 correr "$WT_V" --encargo - <<<"encargo para revisar" >/dev/null 2>&1
 CODEX_JSON_ANTES="$(cat "$ESTADO_V/codex.json")"
 n1="$(llamadas)"
 correr "$WT_V" --revisar >/dev/null 2>&1
-contiene "con encargo guardado se revisa contra él" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) contra este encargo:
+contiene "con encargo guardado se revisa contra él" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "Revisa este cambio sin commitear contra el encargo:
 
 encargo para revisar
 
-Criterios:"
+Archivos tocados:"
 no_contiene "con encargo guardado no se habla del diff como objetivo" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "según el objetivo que se desprende del diff"
 comprobar "la segunda revisión usa el número siguiente" "$ESTADO_V/revision-2.md" "$(campo "$(ultimo_evento revision)" 'd["informe"]')"
 comprobar "--revisar no cambia codex.json" "$CODEX_JSON_ANTES" "$(cat "$ESTADO_V/codex.json")"
@@ -1078,16 +1097,16 @@ comprobar "una cuenta sin modelo no pasa -m en la revisión" "exec review --igno
 
 n1="$(llamadas)"
 correr "$WT_V" --revisar --encargo - <<<"encargo directo" >/dev/null 2>&1
-contiene "--revisar --encargo manda sobre encargo.md" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra este encargo:
+contiene "--revisar --encargo manda sobre encargo.md" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra el encargo:
 
 encargo directo
 
-Criterios:"
+Archivos tocados:"
 no_contiene "--revisar --encargo no usa el encargo guardado" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "encargo para revisar"
 comprobar "--revisar --encargo no toca encargo.md" "encargo para revisar" "$(cat "$ESTADO_V/encargo.md")"
 printf 'encargo desde archivo de revisión\n' >"$TMP/encargo-revision.md"
 correr "$WT_V" --revisar --encargo "$TMP/encargo-revision.md" >/dev/null 2>&1
-contiene "--revisar --encargo acepta un archivo" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 2)).stdin")" "contra este encargo:
+contiene "--revisar --encargo acepta un archivo" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 2)).stdin")" "contra el encargo:
 
 encargo desde archivo de revisión"
 n1="$(llamadas)"
@@ -1103,8 +1122,62 @@ comprobar "la cuota sale del último registro hijo" "32.0" "$(campo "$EVENTO" 'd
 
 WT_SM="$(nuevo_worktree revision-sin-encargo-guardado)"
 correr "$WT_SM" --revisar --encargo - <<<"encargo de sonnet" >/dev/null 2>&1
-comprobar "--revisar --encargo funciona sin encargo.md" "contra este encargo:" "$(grep -o 'contra este encargo:' "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
+comprobar "--revisar --encargo funciona sin encargo.md" "contra el encargo:" "$(grep -o 'contra el encargo:' "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
 comprobar "--revisar --encargo no crea encargo.md" "no" "$(existe "$(estado_de "$WT_SM")/encargo.md")"
+
+WT_GD="$(nuevo_worktree revision-diff-grande)"
+printf 'archivo chico\n' >"$WT_GD/chico.txt"
+correr "$WT_GD" --revisar --encargo - <<<"encargo con diff grande" >/dev/null 2>&1
+contiene "con un archivo nuevo chico el pedido lleva los archivos tocados" "$(cat "$FALSO_REGISTRO/llamada-$(llamadas).stdin")" "Archivos tocados:
+- chico.txt"
+python3 -c 'print("\n".join("é" * 50 for _ in range(1600)))' >"$WT_GD/enorme.txt"
+correr "$WT_GD" --revisar --encargo - <<<"encargo con diff grande" >/dev/null 2>&1
+instrucciones="$(cat "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
+contiene "con un diff de más de 150.000 caracteres el pedido es el de siempre" "$instrucciones" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) contra este encargo:
+
+encargo con diff grande
+
+Criterios:"
+no_contiene "con un diff grande el pedido no lista archivos" "$instrucciones" "Archivos tocados:"
+no_contiene "con un diff grande el pedido no lleva el diff" "$instrucciones" "éééééééééé"
+no_contiene "con un diff grande el pedido no trae la consigna de leer solo el diff" "$instrucciones" "Lee solo el diff"
+contiene "con un diff grande el pedido sigue cerrando con los criterios y el cierre" "$instrucciones" "No cambies archivos. Reporta cada hallazgo"
+
+WT_BO="$(nuevo_worktree revision-bordes)"
+head -c 200000 /dev/zero >"$WT_BO/volcado.bin"
+printf 'contenido del archivo guion\n' >"$WT_BO/-"
+printf 'texto\n```\notro texto\n' >"$WT_BO/cercos.md"
+printf '*.conv diff=conv\n' >"$WT_BO/.gitattributes"
+printf 'texto del archivo conv\n' >"$WT_BO/nuevo.conv"
+git -C "$REPO" config diff.conv.textconv "printf CONVERTIDO; cat"
+printf '#!/bin/sh\necho EXTERNO\n' >"$TMP/diff-externo.sh"
+chmod +x "$TMP/diff-externo.sh"
+GIT_EXTERNAL_DIFF="$TMP/diff-externo.sh" correr "$WT_BO" --revisar >/dev/null 2>&1
+instrucciones="$(cat "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
+contiene "con archivos nuevos de borde el pedido es el nuevo" "$instrucciones" "Archivos tocados:"
+contiene "un binario grande no fuerza el pedido de siempre y se resume en una línea" "$instrucciones" "Binary files /dev/null and b/volcado.bin differ"
+contiene "un archivo nuevo llamado - muestra su contenido" "$instrucciones" "+contenido del archivo guion"
+contiene "el cerco es más largo que las comillas del diff al abrir" "$instrucciones" "
+\`\`\`\`diff
+"
+contiene "el cerco es más largo que las comillas del diff al cerrar" "$instrucciones" "
+\`\`\`\`
+
+Lee solo el diff"
+no_contiene "el diff externo no entra en el pedido" "$instrucciones" "EXTERNO"
+no_contiene "el textconv no entra en el pedido" "$instrucciones" "CONVERTIDO"
+contiene "el archivo con textconv entra con su contenido real" "$instrucciones" "+texto del archivo conv"
+git -C "$REPO" config --unset diff.conv.textconv
+
+WT_AN="$(nuevo_worktree revision-repo-anidado)"
+mkdir "$WT_AN/sub"
+git -C "$WT_AN/sub" init -q
+printf 'dentro\n' >"$WT_AN/sub/a.txt"
+printf 'null\n' >"$WT_AN/sub/null"
+correr "$WT_AN" --revisar >/dev/null 2>&1
+instrucciones="$(cat "$FALSO_REGISTRO/llamada-$(llamadas).stdin")"
+contiene "con un repo anidado sin seguimiento el pedido es el de siempre" "$instrucciones" "Revisa los cambios sin commitear de este worktree (git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento) según el objetivo que se desprende del diff."
+no_contiene "con un repo anidado el pedido no lista archivos" "$instrucciones" "Archivos tocados:"
 
 for caso in "2026-01-03:al día siguiente" "2026-01-05:tres días después"; do
   FALSO_DIA_DEL_HIJO="${caso%%:*}" correr "$WT_V" --revisar >/dev/null 2>&1
@@ -1180,7 +1253,7 @@ salida="$(correr "$WT_V5" --revisar --aparte 2>"$TMP/error")"
 codigo=$?
 comprobar "--revisar --aparte sale con 0" "0" "$codigo"
 comprobar "--revisar --aparte corre en el aparte" "$APARTE_V" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).cwd")"
-contiene "--revisar --aparte usa el encargo del aparte" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra este encargo:
+contiene "--revisar --aparte usa el encargo del aparte" "$(cat "$FALSO_REGISTRO/llamada-$((n1 + 1)).stdin")" "contra el encargo:
 
 encargo del aparte"
 comprobar "--revisar --aparte guarda el informe en el estado del aparte" "si no" "$(existe "$(estado_de "$APARTE_V")/revision-1.md") $(existe "$(estado_de "$WT_V5")/revision-1.md")"
