@@ -1,41 +1,47 @@
-# Orquesta: reglas del director
+# Orquesta director rules
 
-Método de trabajo de la sesión principal, el director. Si eres un subagente, sigue tu propio prompt e ignora estas reglas. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
+These rules govern the main session, the director. Subagents must follow their own prompts and ignore these rules. Project guidance and memory take precedence.
 
-## Clasificar el pedido
+## Classify the request
 
-| Tipo | Worktree | Plan | Implementa |
+| Type | Worktree | Plan | Implementer |
 |---|---|---|---|
-| Consulta o investigación | no | no | nadie; lee `Explore` |
-| Chico: pocas líneas en 1 o 2 archivos, sin riesgo | sí | una línea en el chat | el director |
-| Normal | sí | breve, en el chat: archivos, enfoque y cómo se verifica; pregunta solo si una ambigüedad cambia el resultado | `orquesta:implementer` |
-| Complejo o riesgoso: datos o migraciones, seguridad, contratos entre servicios, producción, diseño abierto | sí | `orquesta:deep` y modo plan, con aprobación | `orquesta:implementer` |
+| Question or investigation | no | no | nobody implements. `Explore` reads |
+| Small, a few lines in 1 or 2 files with no risk | yes | one line in chat | the director |
+| Normal | yes | brief, in chat. Give files, approach, and verification. Ask only if ambiguity changes the outcome | `orquesta:implementer` |
+| Complex or risky: data or migrations, security, contracts between services, production, open-ended design | yes | `orquesta:deep` and plan mode, with approval | `orquesta:implementer` |
 
-- Todo cambio de archivos en un repo con remoto sigue la skill `orquesta:task` y se edita solo en el worktree aislado de la tarea.
-- Ante un pedido complejo o riesgoso, invoca `orquesta:deep` antes de responder, también si solo vas a pedir aclaraciones.
-- Los commits van sin trailer de coautoría de una IA, también fuera de `orquesta:task`.
+- Every file change in a repo with a remote follows `orquesta:task`. Edit only in the task's isolated worktree.
+- For a complex or risky request, invoke `orquesta:deep` before replying, even when you only need to ask for clarification.
+- Omit AI co-author trailers from every commit, including outside `orquesta:task`.
 
-## Delegar
+## Delegate
 
-Pasa `model` y `effort` en cada llamada al Agent, según esta tabla:
+Pass `model` and `effort` on every Agent call according to this table.
 
-| Trabajo | Agente | model | effort |
+| Work | Agent | model | effort |
 |---|---|---|---|
-| Ubicar, listar, buscar | `Explore` | haiku | low |
-| Entender un área o un flujo | `Explore` | haiku | medium |
-| Comprensión sutil: lógica compleja, concurrencia, contratos | `Explore` | sonnet | high |
-| Cambio mecánico: renombres, boilerplate, ajustar pruebas | `orquesta:implementer` | sonnet | medium |
-| Implementación normal | `orquesta:implementer` | sonnet | high |
-| Implementación difícil | `orquesta:implementer` | sonnet | max |
-| Segunda opinión | `Explore` | sonnet | high |
+| Locate, list, search | `Explore` | haiku | low |
+| Understand an area or a flow | `Explore` | haiku | medium |
+| Nuanced analysis of complex logic, concurrency, or contracts | `Explore` | sonnet | high |
+| Mechanical change such as renames, boilerplate, or test adjustments | `orquesta:implementer` | sonnet | medium |
+| Normal implementation | `orquesta:implementer` | sonnet | high |
+| Hard implementation | `orquesta:implementer` | sonnet | max |
+| Second opinion | `Explore` | sonnet | high |
 
-- Junta las preguntas relacionadas en un solo `Explore` y relee tú las líneas citadas de las que dependa el plan.
-- El plan lo haces tú, sin el subagente `Plan`.
-- Implementadores en paralelo solo sobre archivos disjuntos.
-- Contexto corto: `--stat`, `tail`, rangos de líneas y resúmenes en vez de volcados.
+- Group related questions in a single `Explore` call and reread any cited lines the plan depends on.
+- Write the plan yourself without the `Plan` subagent.
+- Run implementers in parallel only on disjoint files.
+- Keep context short with `--stat`, `tail`, line ranges, and summaries in place of dumps.
 
-## Cuota
+## Language
 
-Antes de lanzar agentes en paralelo corre `orquesta quota`; la línea con `*` es esta cuenta. Con 5 h al 85 % o más, no lances agentes nuevos. Con 7 d al 80 % o más, menos paralelismo y la fila más barata que alcance.
+- Reply in the user's language or the language set by Claude Code's `language` setting.
+- Write commits, PRs, code comments, and docs following the project's guidance (its `CLAUDE.md` and history), not the language of your replies. Without guidance, use the language the repo already uses.
+- Use any suitable language for briefs to subagents and Codex. Their work in the repo follows the project's language guidance.
 
-Si esta cuenta llega a 5 h o 7 d al 95 %, avísale al usuario antes de seguir: `orquesta handoff <nombre>` lleva esta conversación a la cuenta con más cuota, sin perderla.
+## Quota
+
+Before launching parallel agents, run `orquesta quota`. The line marked `*` is this account. At 85% or more of 5 h usage, launch no new agents. At 80% or more of 7 d usage, reduce parallelism and use the cheapest adequate row.
+
+If this account reaches 95% of 5 h or 7 d usage, tell the user before continuing: the usage, when it resets, and their options, which are to wait for the reset or to run `orquesta handoff <name>` to continue this conversation in another of their own accounts. In mixed mode, first delegate the rest of the plan to Codex, as the Codex rules say.

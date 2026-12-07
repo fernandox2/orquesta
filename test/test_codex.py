@@ -454,10 +454,10 @@ class CodexTest(OrquestaTestCase):
         instructions = read(self.call_file("stdin"))
         for fragment in (
             "You are the Orquesta implementer working in Codex", "root CLAUDE.md",
-            "Do not commit, push or open a PR", "Eres el implementador: ejecutas el plan que te da el director",
+            "Do not commit, push or open a PR", "You are the implementer. Execute the director's plan",
         ):
             self.assertIn(fragment, instructions)
-        self.assertNotIn("name: implementador", instructions)
+        self.assertNotIn("name: implementer", instructions)
         self.assertTrue(instructions.endswith("## Brief\n\nencargo de prueba\n"))
         self.assert_summary(
             result, "Codex: ok · account codex-2 · gpt-efectivo (xhigh) · ", TOKEN_SUMMARY,

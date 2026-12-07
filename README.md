@@ -1,261 +1,277 @@
+[Español](README.es.md)
+
 # Orquesta
 
-Método de trabajo para Claude Code, empaquetado como plugin.
+A workflow for Claude Code, packaged as a plugin.
 
-- **Opus dirige.** La sesión principal clasifica el pedido, planifica y revisa.
-- **Haiku lee.** El agente `Explore` ubica y explica código sin cambiar nada.
-- **Sonnet implementa.** El agente `orquesta:implementer` ejecuta el plan aprobado y reporta.
-- **Codex, si quieres.** En modo mixto, Codex implementa en lugar de Sonnet cuando le sobra cuota, y el método mide el ahorro y la calidad de cada uno.
-- **Un worktree por cambio.** Nada se edita en el checkout principal; cada cambio nace en su propio worktree y termina en un PR.
-- **Limpieza.** Lo que ya se fusionó se borra (opcional, a mano o automática).
+- **Opus directs.** The main session classifies requests, plans, and reviews.
+- **Haiku reads.** The `Explore` agent locates and explains code without changing it.
+- **Sonnet implements.** The `orquesta:implementer` agent executes the approved plan and reports back.
+- **Codex is optional.** In mixed mode, Codex can implement in place of Sonnet based on available quota. Orquesta measures savings and quality for both implementers.
+- **One worktree per change.** Each change starts in its own worktree and ends in a PR, with no edits in the main checkout.
+- **Optional cleanup.** Remove merged work manually or automatically.
 
-## Por qué
+## Why
 
-El costo de una sesión depende de quién hace cada trabajo y con cuánto razonamiento. Orquesta reparte los roles y deja escrito el reparto:
+The cost of a session depends on who does each job and how much reasoning they use. Orquesta assigns roles and records the assignments.
 
-| Trabajo | Agente | Modelo | Esfuerzo |
+| Work | Agent | Model | Effort |
 |---|---|---|---|
-| Dirigir, planificar, revisar | sesión principal | Opus | high |
-| Ubicar, listar, buscar | `Explore` | Haiku | low |
-| Entender un área o un flujo | `Explore` | Haiku | medium |
-| Comprensión sutil: lógica compleja, concurrencia, contratos | `Explore` | Sonnet | high |
-| Cambio mecánico: renombres, boilerplate, ajustar pruebas | `orquesta:implementer` | Sonnet | medium |
-| Implementación normal | `orquesta:implementer` | Sonnet | high |
-| Implementación difícil | `orquesta:implementer` | Sonnet | max |
+| Direct, plan, review | main session | Opus | high |
+| Locate, list, search | `Explore` | Haiku | low |
+| Understand an area or a flow | `Explore` | Haiku | medium |
+| Nuanced analysis of complex logic, concurrency, or contracts | `Explore` | Sonnet | high |
+| Mechanical change such as renames, boilerplate, or test adjustments | `orquesta:implementer` | Sonnet | medium |
+| Normal implementation | `orquesta:implementer` | Sonnet | high |
+| Hard implementation | `orquesta:implementer` | Sonnet | max |
 
-El costo se controla de tres maneras:
+Orquesta controls costs in the following ways.
 
-- Opus solo dirige; leer y escribir lo hacen modelos más baratos.
-- El esfuerzo sube solo donde hace falta. La skill `orquesta:deep` lleva el razonamiento al máximo únicamente en lo complejo o riesgoso.
-- Antes de lanzar agentes en paralelo, el director mira la cuota con `orquesta quota` y frena con 5 horas al 85 % o más, o con 7 días al 80 % o más.
-- En modo mixto, la implementación usa la cuota de Codex mientras le sobre (más abajo, en «Modo mixto con Codex»).
+- Opus directs while less expensive models read and write.
+- Effort rises only where needed. The `orquesta:deep` skill raises reasoning effort to maximum only for complex or risky work.
+- Before launching agents in parallel, the director checks quota with `orquesta quota`. At 85% or more of 5-hour usage, it stops launching new agents. At 80% or more of 7-day usage, it reduces parallelism and uses the cheapest adequate row.
+- In mixed mode, the director follows Orquesta's implementation recommendation. See “Mixed mode with Codex.”
 
-## Requisitos
+## Requirements
 
-- Claude Code 2.1.292 o más reciente.
-- `git` y Python 3.8 o posterior. Usa `orquesta` desde un shell POSIX o desde cmd, PowerShell o Git Bash en Windows.
-- Opcionales: `gh` (para detectar PR fusionados con squash, mostrar PR y CI en `orquesta tasks`, esperar con `orquesta wait-ci` y registrar el primer CI con `orquesta metrics close`), `lsof` en macOS y Linux (para saber qué worktrees están en uso antes de limpiarlos o listarlos), `docker` (para limpiar contenedores y volúmenes etiquetados) y `codex` (Codex CLI 0.174 o más reciente, con sesión iniciada, para el modo mixto).
+- Claude Code 2.1.292 or later.
+- **macOS and Linux.** `git`, Python 3.8 or later, and a POSIX shell.
+- **Windows.** Git for Windows is required. It provides `git` and Git Bash, which runs the hooks and status line. Install Python 3.8 or later, available as `py -3`, `python`, or `python3`. Run `orquesta` from cmd, PowerShell, or Git Bash.
+- Optional tools include `gh` (detect squash-merged PRs, show PRs and CI in `orquesta tasks`, wait with `orquesta wait-ci`, and record the first CI result with `orquesta metrics close`), `lsof` on macOS and Linux (detect worktrees in use before cleaning or listing them), `docker` (clean up labeled containers and volumes), and `codex` (signed-in Codex CLI 0.174 or later for mixed mode).
 
-## Instalación
+## Installation
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable
 ```
 
-O, dentro de una sesión:
+Or run these commands in a session.
 
 ```
 /plugin marketplace add fernandox2/orquesta#estable
 /plugin install orquesta@orquesta
 ```
 
-Después corre `/orquesta:configure`. Muestra lo que haría, pregunta y aplica. Un plugin no puede definir la barra de estado ni el modelo, ni reemplazar al `Explore` integrado, ni agregar comandos a la terminal: de eso se encarga `orquesta configure`, sin pisar lo que ya tengas. Abre una terminal nueva al terminar.
+Then run `/orquesta:configure`. It previews the changes, asks for confirmation, and applies them. A plugin cannot set the status line or model, replace the built-in `Explore`, or add terminal commands. `orquesta configure` handles those steps while preserving your existing setup. Open a new terminal when it finishes.
 
-**Varias cuentas.** Cada cuenta (cada `CLAUDE_CONFIG_DIR`) instala el plugin y corre `/orquesta:configure` por separado. Las cuentas son `~/.claude` (`default`) y los directorios `~/.claude-<etiqueta>`, o las rutas de `ORQUESTA_ACCOUNTS` separadas por `:` en macOS y Linux o por `;` en Windows.
+**Releases.** The plugin declares a `version`, and the `estable` branch advances only to published releases. Updates arrive only when a version is released. To receive them automatically, turn on auto-update: `/plugin`, Marketplaces tab, `orquesta`. See [the changelog](CHANGELOG.md).
 
-**Versiones.** El plugin declara `version`, y la rama `estable` avanza solo a versiones publicadas: una actualización llega cuando sale una versión, no con cada commit. Para recibirlas solas, activa la actualización automática: `/plugin`, pestaña Marketplaces, `orquesta`. Lo que trae cada versión está en `CHANGELOG.md`.
+**Installations before 1.0.0.** Your marketplace follows main until you switch it to `estable`. In each account, run `claude plugin marketplace remove orquesta` and then the installation command above. Removing the marketplace uninstalls the plugin and preserves the setup from `orquesta configure` and your memory.
 
-**Si lo instalaste antes de la 1.0.0**, tu marketplace sigue main y no pasa solo a `estable`. En cada cuenta, `claude plugin marketplace remove orquesta` y después el comando de instalación de arriba. Quitar el marketplace desinstala el plugin, pero no toca lo que dejó `orquesta configure` ni la memoria.
+## Several accounts
 
-## Uso
+Orquesta works with multiple Claude Code and Codex accounts of your own. Sign in to each account through its service's official flow.
 
-En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el modo y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos.
+Orquesta does not read, copy, or store credentials or session tokens. It only checks whether a Codex sign-in exists. When transferring a session, it copies conversations or session logs between your accounts.
 
-| Comando | Qué hace |
+Each account is subject to its own terms and limits. [Anthropic Usage Policy](https://www.anthropic.com/legal/aup), [Anthropic Consumer Terms](https://www.anthropic.com/legal/consumer-terms), [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance), [OpenAI Terms of Use](https://openai.com/policies/terms-of-use/).
+
+Install the plugin and run `/orquesta:configure` separately for each Claude Code account (each `CLAUDE_CONFIG_DIR`). Orquesta finds `~/.claude` (`default`) and `~/.claude-<label>` directories, or uses the paths in `ORQUESTA_ACCOUNTS`, separated by `:` on macOS and Linux or `;` on Windows. For Codex, see “Mixed mode with Codex.”
+
+## Language
+
+Set `language` from `/config` in Claude Code or add `"language": "spanish"` to `settings.json`. The setting controls the language of replies. Commits, PRs, code comments, and docs follow project guidance.
+
+## Usage
+
+Make a request in any session. The director classifies it, chooses a mode and effort, delegates, and creates the worktree when the request requires file changes.
+
+| Command | What it does |
 |---|---|
-| `orquesta task <nombre> ["<pedido>"] [-a\|--account <cuenta>]` | Terminal. Abre una sesión en el worktree `<nombre>`. Sin `--account` usa la cuenta con más cuota libre. Si el worktree ya existe, retoma la conversación. |
-| `orquesta handoff <nombre> [--to <cuenta>] [--dry-run]` | Terminal. Pasa la conversación de un worktree a otra cuenta y la retoma con `claude --resume`. Sin `--to` elige la cuenta con más cuota libre, sin contar la de origen. Más abajo, en «Traspaso entre cuentas». |
-| `orquesta tasks [--json]` | Terminal. Tablero de los worktrees enlazados del repo: rama, cambios sin commitear, commits por delante de `origin/<rama por defecto>`, PR (abierto, borrador, fusionado o cerrado), CI del PR (verde, rojo o en curso) y si hay un proceso adentro (`in use`). Una sola llamada a `gh` para todos los PR. Con `--json` imprime los mismos datos como JSON. |
-| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas y 2 si se acabó el tiempo. Es lo que usa `orquesta:task` para esperar el CI. |
-| `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <texto>] [--all] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. |
-| `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
-| `orquesta quota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado) y la cuota de cada cuenta de Codex. |
-| `orquesta formats` | Terminal. Revisa que los formatos internos de Claude Code y de Codex sigan siendo los que Orquesta espera. Sale con 1 si algo no calza. Más abajo, en «Modo mixto con Codex». |
-| `orquesta metrics report [--since 30d] [--json]` | Terminal. Ahorro y calidad medidos por implementador, Sonnet o Codex. Más abajo, en «Modo mixto con Codex». |
-| `orquesta clean [--dry-run] [--remote]` | Terminal. Corre la limpieza a mano. Con `--remote` también borra en origin las ramas con PR fusionado. |
-| `/orquesta:task <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
-| `/orquesta:deep` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
-| `/orquesta:prepare` | Prepara el proyecto actual para el método. |
-| `/orquesta:configure` | Configura la cuenta actual. |
+| `orquesta task <name> ["<request>"] [-a\|--account <account>]` | Terminal. Starts a session in worktree `<name>`. With no `--account`, it uses your account with the most remaining quota. If the worktree already exists, it resumes the conversation. |
+| `orquesta handoff <name> [--to <account>] [--dry-run]` | Terminal. Transfers a worktree's conversation to another of your accounts and resumes it with `claude --resume`. With no `--to`, it chooses the account with the most remaining quota, excluding the source. See “Handoff between accounts.” |
+| `orquesta tasks [--json]` | Terminal. Lists the repo's linked worktrees with branch, uncommitted changes, commits ahead of `origin/<default branch>`, PR status (open, draft, merged, or closed), PR CI (green, red, or pending), and whether a process is inside (`in use`). Uses one `gh` call for all PRs. With `--json`, it prints the same data as JSON. |
+| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Waits for PR CI and exits with 0 for green, 1 for failures, or 2 for timeout. Used by `orquesta:task` to wait for CI. |
+| `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <text>] [--all] [--json]` | Terminal. Shows token usage by model from saved conversations, with separate counts for the director and subagents. |
+| `orquesta memory status`, `orquesta memory merge <source-account> <central-account> [--dry-run]`, `orquesta memory link` | Terminal. Shares a single memory per project across accounts. See “Shared memory across accounts.” |
+| `orquesta quota` | Terminal. Shows 5-hour and 7-day usage for each Claude account (`*` marks the current account and the data comes from the status line) and quota for each Codex account. |
+| `orquesta formats` | Terminal. Checks whether Claude Code and Codex internal formats still match what Orquesta expects. Exits with 1 on a mismatch. See “Mixed mode with Codex.” |
+| `orquesta metrics report [--since 30d] [--json]` | Terminal. Reports measured savings and quality by implementer (Sonnet or Codex). See “Mixed mode with Codex.” |
+| `orquesta clean [--dry-run] [--remote]` | Terminal. Runs cleanup manually. With `--remote`, also deletes branches on origin with merged PRs. |
+| `/orquesta:task <request>` | In a session, runs the full procedure for a change. The director invokes it automatically. |
+| `/orquesta:deep` | Raises reasoning effort to maximum for the rest of the turn. The director invokes it for difficult work. |
+| `/orquesta:prepare` | Prepares the current project for the workflow. |
+| `/orquesta:configure` | Sets up the current account. |
 
-## Qué pasa solo
+## Automatic behavior
 
-- **Reglas.** Al abrir una sesión (y en `/clear` y al compactar), un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
-- **Guardia.** Bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. En un repo donde se trabaja directo: `git config orquesta.direct true`.
-- **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
-- **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR; en modo mixto, también la cuota de Codex. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
-- **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `orquesta memory merge`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
-- **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.cleanup true` (o con `/orquesta:configure --auto-cleanup`), y en un repo se apaga con `git config orquesta.cleanup false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`orquesta clean`) corre siempre.
+- **Rules.** A hook delivers the director's rules on session start, `/clear`, and compaction. They cover classification, delegation, effort, and quota. Project guidance and memory take precedence.
+- **Guard.** Blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. For a repo where you work directly, use `git config orquesta.direct true`.
+- **Stable copy.** On session start, the hook refreshes the stable copy in `<account>/orquesta/` if installed by `orquesta configure`. It includes the launchers, commands, rules, and implementer. The account's `Explore` also refreshes as long as you have left it unmodified.
+- **Status line.** Shows the model, effort, worktree, branch, context usage, 5-hour and 7-day usage with reset times, and PR. In mixed mode it also shows Codex quota. It saves usage to `<account>/orquesta-cuota.json` for `orquesta quota` and `orquesta task`, and appends to the metrics history every 10 minutes if usage changed.
+- **Shared memory.** If the account has `<account>/orquesta/memoria-central` (created by `orquesta memory merge`), new projects are linked to central memory in the background on session start.
+- **Optional cleanup.** Off by default. Enable it with `git config --global orquesta.cleanup true` (or `/orquesta:configure --auto-cleanup`) and disable it for a repo with `git config orquesta.cleanup false`. Repo configuration takes precedence. When enabled, cleanup runs in the background on session start, at most once every 10 minutes per repo. `orquesta clean` runs on demand every time.
 
-### Qué borra la limpieza
+### What cleanup removes
 
-- Worktrees cuya rama tiene el PR fusionado, junto con su rama y los contenedores y volúmenes de Docker con la etiqueta `orquesta.worktree=<nombre>`.
-- Ramas locales sin worktree con PR fusionado o ya contenidas en la rama por defecto.
-- Worktrees de comparación (`<tarea>--codex`) cuya tarea ya no existe, incluso si tienen cambios pendientes, cuando su `codex.pid` no corresponde a un proceso vivo.
-- Con `--remote`, a mano, las ramas de origin con PR fusionado y sin PR abierto.
-- Adelanta (solo `--ff-only`) el checkout principal si está en la rama por defecto. Si ahí corre un servidor de desarrollo, va a recargar con el código nuevo.
+- Worktrees with merged branch PRs, their branches, and Docker containers and volumes labeled `orquesta.worktree=<name>`.
+- Local branches with no worktree that have a merged PR or are already contained in the default branch.
+- Comparison worktrees (`<task>--codex`) whose task is gone and whose `codex.pid` does not belong to a running process, even if the worktree has pending changes.
+- With manual `--remote`, origin branches with a merged PR and no open PR.
+- Cleanup also fast-forwards (`--ff-only`) the main checkout if it is on the default branch. Any development server running there will reload with the new code.
 
-### Qué conserva en worktrees ordinarios
+### What cleanup preserves in ordinary worktrees
 
-- Un worktree con cambios sin commitear, con algún proceso adentro, desligado o bloqueado (salvo el bloqueo de una sesión de Claude que ya terminó).
-- Trabajo que no esté fusionado, ni worktrees con PR abierto.
-- Las ramas `main`, `master`, `develop`, `staging` ni la rama por defecto del repo.
-- Para ramas ordinarias exige confirmar el merge. Sin `gh` considera ramas ya contenidas cuyo remoto desapareció. En Linux, si falta `lsof`, consulta `/proc`.
-- Nada en origin sin `--remote`.
+- A worktree with uncommitted changes or a running process, a detached worktree, or a locked worktree (except a lock from a Claude session that has ended).
+- Unmerged work and worktrees with open PRs.
+- The `main`, `master`, `develop`, and `staging` branches, and the repo's default branch.
+- Ordinary branches without a confirmed merge. Without `gh`, cleanup considers contained branches whose remote branch is gone. On Linux, it uses `/proc` if `lsof` is missing.
+- Everything on origin unless you pass `--remote`.
 
-Para ver qué haría sin borrar, corre `orquesta clean --dry-run`.
+To preview cleanup, run `orquesta clean --dry-run`.
 
-## Traspaso entre cuentas
+## Handoff between accounts
 
-`orquesta handoff <nombre> [--to <cuenta>]` pasa la conversación a otra cuenta:
+`orquesta handoff <name> [--to <account>]` transfers the conversation to another of your accounts.
 
-1. Busca el worktree `<nombre>` en `.claude/worktrees/` del repo.
-2. Toma como origen la cuenta con la conversación más reciente de ese worktree. El destino es la cuenta de `--to` o, si no hay, la que `orquesta quota --pick` ve con más cuota libre, sin contar la de origen y saltando las que no tienen sesión iniciada.
-3. Copia al destino esa conversación, con su carpeta de subagentes y resultados de herramientas. No pisa archivos más nuevos que los del origen, y el origen queda intacto.
-4. Abre `claude --resume <id>` en el worktree con la cuenta destino, con el mismo modelo y modo de permisos que `orquesta task` (`ORQUESTA_MODEL` y `ORQUESTA_PERMISSION_MODE`).
+1. It finds worktree `<name>` in the repo's `.claude/worktrees/`.
+2. It uses the account with the most recent conversation for that worktree as the source. The destination is the account specified by `--to`. With no `--to`, `orquesta quota --pick` chooses the account with the most remaining quota, skipping the source and any signed-out accounts.
+3. It copies the conversation, its subagent directory, and tool results to the destination. It preserves destination files newer than the source and leaves the source intact.
+4. It opens `claude --resume <id>` in the worktree with the destination account and the same model and permission mode as `orquesta task` (`ORQUESTA_MODEL` and `ORQUESTA_PERMISSION_MODE`).
 
-Si algún proceso sigue dentro del worktree avisa que la sesión anterior está abierta y conviene cerrarla, pero no se detiene. Con `--dry-run` indica qué archivos copiaría y qué sesión retomaría.
+If a process is still in the worktree, the command advises closing the previous session and proceeds. With `--dry-run`, it shows the files it would copy and the session it would resume.
 
-## Memoria compartida entre cuentas
+## Shared memory across accounts
 
-Cada cuenta guarda la memoria de un proyecto por separado, así que lo que una sesión aprende no lo ve la otra. `orquesta memory` deja una sola memoria por proyecto, compartida entre las cuentas mediante enlaces:
+Each account saves its own project memory, so sessions in different accounts cannot see what others learn. `orquesta memory` shares one memory per project across accounts using links.
 
-- `orquesta memory status` muestra cómo está la memoria de cada cuenta respecto de la central.
-- `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run] [--project <texto>]` une la memoria de la cuenta de origen con la de la central y deja enlaces. Antes respalda lo que reemplaza en `<cuenta>/orquesta/respaldo-memoria/`, y `<cuenta>/orquesta/memoria-central` guarda cuál es la central. Con `--dry-run` solo dice qué haría.
-- `orquesta memory link` enlaza a la central los proyectos que todavía no lo están.
+- `orquesta memory status` shows how each account's memory relates to the central memory.
+- `orquesta memory merge <source-account> <central-account> [--dry-run] [--project <text>]` merges the source account's memory into the central memory and creates links. It first backs up what it replaces to `<account>/orquesta/respaldo-memoria/`. `<account>/orquesta/memoria-central` records which memory is central. With `--dry-run`, it previews the changes.
+- `orquesta memory link` links projects that are not yet connected to the central memory.
 
-Una vez que se unió, cada sesión nueva (solo al abrir, no en `/clear` ni al compactar) corre `orquesta memory link --quiet` en segundo plano si existe `<cuenta>/orquesta/memoria-central`; así los proyectos nuevos quedan enlazados solos.
+After merging, each new session runs `orquesta memory link --quiet` in the background if `<account>/orquesta/memoria-central` exists. This links new projects at session start only, excluding `/clear` and compaction.
 
-## Modo mixto con Codex
+## Mixed mode with Codex
 
-Con `git config --global orquesta.mode mixed`, Codex puede implementar en lugar de Sonnet. Opus sigue dirigiendo, revisando e integrando, y las lecturas siguen en Haiku: una consulta trivial a Codex ya cuesta unos 26.000 tokens y varios segundos de arranque. Por defecto el modo es `claude` y nada cambia.
+With `git config --global orquesta.mode mixed`, Codex can implement in place of Sonnet. Opus still directs, reviews, and integrates, and Haiku still reads. A trivial Codex query already costs about 26,000 tokens and several seconds of startup. The default mode is `claude`, and nothing changes.
 
-**Reparto.** Antes de delegar una implementación, el director corre `orquesta quota --recommend <clase>` con `mechanical`, `normal` o `hard`:
+**Recommendation.** Before delegating implementation, the director runs `orquesta quota --recommend <class>` with `mechanical`, `normal`, or `hard`.
 
-- `codex` si alguna cuenta de Codex tiene más cuota libre que la reserva (`orquesta.codexReserve`, 20 % por defecto), que queda para tu uso directo de Codex. Elige la cuenta con más cuota libre y, si empatan, la que se reinicia antes. Una ventana ya vencida cuenta como libre.
-- `compare` en lugar de `codex` mientras `orquesta.compare` sea mayor que 0 (más abajo).
-- `claude` si no hay Codex, no hay sesión o todas las cuentas están bajo la reserva.
+- `codex` if a Codex account has more quota available than the reserve (`orquesta.codexReserve`, 20% by default) set aside for your direct use of Codex. Orquesta selects the account with the most remaining quota, breaking ties by earliest reset. An expired window counts as available.
+- `compare` in place of `codex` while `orquesta.compare` is greater than 0. See “Paired comparison” below.
+- `claude` if Codex is unavailable, no account is signed in, or all accounts are below the reserve.
 
-| Fila de la tabla | Sonnet | Codex |
+| Delegation row | Sonnet | Codex |
 |---|---|---|
-| Cambio mecánico | medium | medium |
-| Implementación normal | high | high |
-| Implementación difícil | max | xhigh |
+| Mechanical change | medium | medium |
+| Normal implementation | high | high |
+| Hard implementation | max | xhigh |
 
-El modelo es el de `orquesta.codexModel` o, si no está, el del `config.toml` de la cuenta.
+The model comes from `orquesta.codexModel` or, if unset, the account's `config.toml`.
 
-**Cuentas de Codex.** `~/.codex` y cada `~/.codex-<etiqueta>` con sesión iniciada, o las rutas de `ORQUESTA_CODEX_ACCOUNTS` (o de `orquesta.codexAccounts`) separadas por `:` en macOS y Linux o por `;` en Windows. Para sumar una: `CODEX_HOME=~/.codex-2 codex login`.
+**Codex accounts.** Orquesta finds `~/.codex` and each signed-in `~/.codex-<label>`, or uses the paths in `ORQUESTA_CODEX_ACCOUNTS` (or `orquesta.codexAccounts`), separated by `:` on macOS and Linux or by `;` on Windows. To add one, run `CODEX_HOME=~/.codex-2 codex login`.
 
-**`orquesta codex`.** Corre `codex exec` en el worktree de la tarea, en segundo plano:
+**`orquesta codex`.** Runs `codex exec` in the task worktree in the background.
 
-- con las reglas del implementador más el encargo, que recibe por stdin (`--brief -`) o de un archivo;
-- con `--ignore-user-config`: sin tus servidores MCP ni tus ajustes de Codex, con el modelo y el esfuerzo que fija Orquesta;
-- en un entorno aislado que solo escribe en el worktree, con red y sin pedir aprobaciones;
-- con un tope de 40 minutos (`--max-minutes`).
+- It receives the implementer rules and the brief from stdin (`--brief -`) or a file.
+- It uses `--ignore-user-config` to omit user MCP servers and Codex settings. Orquesta sets the model and effort.
+- It runs in an isolated environment that can write only inside the worktree, has network access, and requires no approvals.
+- It has a 40-minute limit (`--max-minutes`).
 
-No commitea ni hace push: el entorno no le deja escribir en `.git`, y el director integra. Como tampoco escribe fuera del worktree, el director deja instaladas las dependencias antes de lanzarlo, o usa `--setup "<comando>"`. Las correcciones retoman la misma sesión con `--continue "<qué corregir>"`.
+The director handles commits and pushes. The isolated environment prevents writes to `.git` and paths outside the worktree, so the director installs dependencies before launch or uses `--setup "<command>"`. For corrections, resume the same session with `--continue "<what to fix>"`.
 
-**Cuando se acaba la cuota.**
+**Implementation routing.** If Claude usage reaches 85% in 5 hours or 80% in 7 days, the recommendation may choose Codex below the reserve if enough quota is available. The director follows the recommendation. A Codex run that exits with 3 ends with `Continue with: orquesta:implementer model=sonnet effort=<effort>` (medium, high, or max).
 
-- **Una cuenta de Codex:** `orquesta codex` copia el registro de la sesión a otra cuenta de Codex con cuota y la retoma ahí, con el mismo modelo y esfuerzo. Si no puede retomarla, empieza de nuevo en esa cuenta sobre lo que ya quedó en el worktree.
-- **Todas las cuentas de Codex:** sale con 3 y termina con `Continue with: orquesta:implementer model=sonnet effort=<effort>` (medium, high o max).
-- **Claude, en modo mixto:** con 5 horas al 85 % o 7 días al 80 %, la recomendación pasa a Codex aunque esté bajo la reserva. Si Sonnet se corta por un límite, el director sigue con Codex.
-- **La cuenta del director:** a eso no lo puede resolver solo, porque la sesión que dirige es la que se detiene. Avisa al 95 % y `orquesta handoff <nombre>` lleva la conversación entera a otra cuenta de Claude.
+If Sonnet stops at a usage limit, the director continues with Codex: the same brief plus the work already in the worktree.
 
-**Formatos internos.** Orquesta lee formatos de Claude Code y de Codex que no son una API estable. Cada fuente (lo que recibe la barra de estado, las conversaciones guardadas y los registros de sesión de Codex) se lee en uno de tres estados: *datos*, *sin datos* (no hay archivos, o la fuente dice que no hay: se muestra como siempre) y *formato desconocido* (hay archivos, pero sin las claves esperadas). Un formato desconocido nunca se convierte en 0 ni en «libre»: la barra muestra `?`; `orquesta quota`, `orquesta codex`, `orquesta tokens` y `orquesta metrics` dicen qué clave falta, y una cuenta de Codex en ese estado queda fuera del reparto. `orquesta formats` lo revisa contra las versiones instaladas, sin escribir nada, y sale con 1 si algo no calza. Córrelo después de actualizar Claude Code o Codex, o al ver un `?`.
+At 95% of 5 h or 7 d on the director's account, the director tells you the usage, when it resets, and your options: wait for the reset, or `orquesta handoff <name>` to continue the conversation in another of your own Claude accounts. In mixed mode, it first delegates the rest of the plan to Codex.
 
-**Métricas.** Se guardan en `~/.local/share/orquesta/` en macOS y Linux, en `%LOCALAPPDATA%\orquesta` en Windows, o en la ruta de `ORQUESTA_DATA`. Nunca salen de la máquina.
+**Codex session logs.** When a session transfers between your Codex accounts, `orquesta codex` copies the log and attempts to resume with the same model and effort. If resume fails, it starts a new session on the work already in the worktree.
 
-- `orquesta metrics verify -- <comando>`: el director verifica así con cualquier implementador. Devuelve el código del comando y anota si pasó al primer intento.
-- `orquesta metrics close …`: al cerrar una tarea delegada anota la clase, quién implementó, las rondas de corrección y los hallazgos de la revisión. El resultado del primer CI lo saca de `gh`.
-- `orquesta metrics report [--since 30d] [--json]` reúne:
-  - **ahorro:** tokens de Claude por tarea (director e implementador, de las conversaciones de todas las cuentas), tokens y cuota de Codex por tarea, tokens de Sonnet evitados y el pico semanal de cuota de cada cuenta de Claude;
-  - **calidad**, por implementador y clase: verificación al primer intento, rondas, hallazgos y CI al primer intento;
-  - el tamaño de la muestra de cada cifra, con un aviso cuando es chica para concluir.
+**Internal formats.** Orquesta reads Claude Code and Codex formats outside a stable API. Each source (status line input, saved conversations, and Codex session logs) is read as *data*, *no data* (files are absent or the source reports no data, shown as usual), or *unknown format* (files exist but expected keys are missing). Unknown formats never count as zero usage or available quota. The status line shows `?`, `orquesta quota`, `orquesta codex`, `orquesta tokens`, and `orquesta metrics` report the missing key, and the recommendation excludes affected Codex accounts. Run `orquesta formats` after updating Claude Code or Codex or when you see a `?`. It checks the installed versions without writing anything and exits with 1 on a mismatch.
 
-**Comparación pareada.** Para decidir con datos, `git config --global orquesta.compare 6`: las próximas 6 implementaciones las hacen Sonnet y Codex a la vez, con el mismo encargo. Codex trabaja en `<worktree>--codex`. El director verifica los dos con los mismos comandos, revisa los dos diffs y se queda con el mejor: `orquesta codex --adopt` trae el de Codex y guarda el de Sonnet en un respaldo. El cierre anota el ganador, borra el worktree de Codex y descuenta una comparación. El informe compara cada par: verificación, hallazgos, tokens y minutos.
+**Metrics.** Metrics stay on the machine at `~/.local/share/orquesta/` on macOS and Linux, `%LOCALAPPDATA%\orquesta` on Windows, or the path in `ORQUESTA_DATA`.
 
-## Revisión del trabajo del implementador
+- `orquesta metrics verify -- <command>` runs verification for any implementer. It returns the command's exit code and records whether it passed on the first attempt.
+- `orquesta metrics close …` records a delegated task's class, implementer, correction rounds, and review findings. It gets the first CI result from `gh`.
+- `orquesta metrics report [--since 30d] [--json]` reports the following.
+  - **Savings.** Claude tokens per task (director and implementer, from conversations across accounts), Codex tokens and quota per task, Sonnet tokens avoided, and peak weekly quota usage for each Claude account.
+  - **Quality by implementer and class.** First-attempt verification, correction rounds, findings, and first-attempt CI.
+  - The sample size for each figure, with a warning when it is too small to draw conclusions.
 
-El director no da por bueno lo que entrega el implementador. En el paso «Verificar» de `orquesta:task`:
+**Paired comparison.** With `git config --global orquesta.compare 6`, Sonnet and Codex run the next 6 implementations in parallel with the same brief. Codex works in `<worktree>--codex`. The director verifies both with the same commands, reviews both diffs, and keeps the better implementation. `orquesta codex --adopt` brings in the Codex changes and backs up Sonnet's. Closing records the winner, removes the Codex worktree, and decrements the comparison count. The report compares verification, findings, tokens, and minutes for each pair.
 
-1. **Revisa el diff con criterios fijos:**
-   - cumple el encargo, y nada más;
-   - es correcto en casos borde y errores;
-   - sus pruebas prueban el comportamiento pedido;
-   - es simple;
-   - respeta las reglas del proyecto.
+## Reviewing the implementer's work
 
-   Cada hallazgo queda como bloqueante o menor.
-2. **Pide una segunda opinión** a un modelo distinto del que implementó, sin pasarle sus conclusiones. Va en toda tarea que no sea chica y es obligatoria en las complejas o riesgosas.
-   - Si implementó Sonnet, revisa Codex: `orquesta codex --review --brief -` corre `codex exec review` en solo lectura, contra el mismo encargo que recibió Sonnet y los mismos criterios. El pedido lleva el diff completo y la lista de archivos tocados, con la consigna de leer solo eso y juntar las lecturas en pocos comandos. Con un diff de más de 150 KB, o si `git` falla, Codex busca los cambios por su cuenta, como antes.
-   - Si implementó Codex, o Codex no puede revisar (sin cuota, sin cuenta o por tiempo), revisa `Explore` con Sonnet en `high`.
-3. **Verifica cada hallazgo** contra el código. Los bloqueantes vuelven al mismo implementador, y después se verifica de nuevo, hasta 3 rondas.
+In the Verify step of `orquesta:task`, the director reviews the implementation before accepting it.
 
-Las métricas cuentan las rondas, los hallazgos del director y los que trajo la segunda opinión que el director no había visto (`--reviewer-findings`). En una prueba con un bug sembrado (`restar` que sumaba, con una prueba que no lo detectaba), `--review` lo marcó como bloqueante y señaló la prueba floja. Con el diff en el pedido, la revisión del bug sembrado bajó de 115 k a 31 k tokens de entrada sobre una copia de este repo, y de 2,2 M a 1,5 M en promedio sobre un diff de 690 líneas, con los mismos hallazgos. Sobre su propio PR, la segunda opinión encontró tres hallazgos bloqueantes en las instrucciones del director que la revisión del director había dejado pasar.
+1. **Review the diff against fixed criteria.**
+   - Meets the brief and stays within scope.
+   - Handles edge cases and errors correctly.
+   - Tests the requested behavior.
+   - Keeps the implementation simple.
+   - Follows project rules.
 
-## Preparar un proyecto
+   Classify each finding as blocking or minor.
+2. **Ask for a second opinion** from a different model without sharing the director's conclusions. Do this for tasks beyond small. A second opinion is mandatory for complex or risky work.
+   - If Sonnet implemented, `orquesta codex --review --brief -` runs read-only `codex exec review` against Sonnet's original brief and the same criteria. The review request includes the full diff and list of changed files, with instructions to read only those files and group reads in a few commands. If the diff exceeds 150 KB or `git` fails, Codex finds the changes itself as before.
+   - If Codex implemented or cannot review (no quota, no account, or timeout), `Explore` reviews with Sonnet at `high`.
+3. **Verify each finding** against the code. Return blockers to the same implementer and verify again, up to 3 rounds.
 
-`/orquesta:prepare` hace, con tus respuestas y por el procedimiento de `orquesta:task` (worktree y PR):
+Metrics count correction rounds, the director's findings, and new findings from the second opinion (`--reviewer-findings`). In a test with a seeded bug (`restar` added instead of subtracting and the existing test passed), `--review` flagged the bug as blocking and pointed out the weak test. Including the diff in the brief cut input tokens from 115k to 31k for the seeded bug on a copy of this repo and from 2.2M to 1.5M on average for a 690-line diff, with the same findings. On the feature's own PR, the second opinion identified three blockers in the director's instructions that the director had missed.
 
-1. Crea o completa `.worktreeinclude` con los archivos ignorados que cada worktree necesita, por ejemplo `**/.env` de desarrollo. Nunca credenciales de producción ni respaldos.
-2. Agrega `.claude/worktrees/` al `.gitignore` y a las exclusiones de despliegue que existan (`.gcloudignore`, `.dockerignore`, etc.), avisando si tocarlas dispara un despliegue.
-3. Agrega una sección «Orquesta» al `CLAUDE.md` del proyecto: cómo se prueba, los envoltorios de comandos pesados, si hay que preguntar antes de commitear y el script de espera del CI, si existe.
+## Prepare a project
 
-## En equipo
+`/orquesta:prepare` uses your answers and follows `orquesta:task`, including a worktree and PR.
 
-Para que todos los del repo reciban el plugin, corre una vez en el repo:
+1. Creates or completes `.worktreeinclude` with the ignored files each worktree needs, such as development `**/.env` files. It excludes production credentials and backups.
+2. Adds `.claude/worktrees/` to `.gitignore` and any existing deployment exclusions (`.gcloudignore`, `.dockerignore`, etc.), with a warning if the edit triggers a deployment.
+3. Adds an “Orquesta” section to the project's `CLAUDE.md` covering tests, wrappers for heavy commands, whether to ask before committing, and the CI wait script if one exists.
+
+## Team setup
+
+To declare the plugin for everyone in the repo, run these commands once in the repo.
 
 ```sh
 claude plugin marketplace add fernandox2/orquesta#estable --scope project
 claude plugin install orquesta@orquesta --scope project
 ```
 
-Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. Ese archivo no instala el plugin: cada persona corre en el repo los mismos dos comandos, que no lo cambian, y, como hoy, `/orquesta:configure` en su cuenta.
+Commit the `.claude/settings.json` written by the two commands. That file does not install the plugin: each person runs the same two commands in the repo, which leave it unchanged, and then `/orquesta:configure` in their account.
 
-**Si el repo ya lo declaraba sin `#estable`**, agrega `"ref": "estable"` al `source` de `orquesta` en `.claude/settings.json` y commitea. Cada persona corre `claude plugin marketplace remove orquesta` y después los dos comandos de arriba.
+**If the repo already declared the marketplace without `#estable`**, add `"ref": "estable"` to the `orquesta` source in `.claude/settings.json` and commit it. Each person runs `claude plugin marketplace remove orquesta` and then the two commands above.
 
-## Ajustes
+## Settings
 
-| Qué | Dónde |
+| Setting | Where |
 |---|---|
-| Limpieza automática | `git config orquesta.cleanup true` o `false` (global o por repo) |
-| Trabajo directo en el checkout principal, sin guardia | `git config orquesta.direct true` en el repo |
-| Cuentas que ven `orquesta quota`, `orquesta task` y `orquesta memory` | `ORQUESTA_ACCOUNTS`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
-| Modo de permisos de `orquesta task` | `ORQUESTA_PERMISSION_MODE`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |
-| Modelo de `orquesta task` | `ORQUESTA_MODEL`, `opus` por defecto |
-| Cuántos PR consultan `orquesta clean` y `orquesta tasks` | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
-| Modo mixto con Codex | `git config --global orquesta.mode mixed`; `claude` por defecto |
-| Cuota de Codex que queda para tu uso directo | `orquesta.codexReserve`, 20 por defecto |
-| Modelo de Codex | `orquesta.codexModel`; si no, el del `config.toml` de la cuenta |
-| Cuentas de Codex | `ORQUESTA_CODEX_ACCOUNTS` u `orquesta.codexAccounts`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
-| Comparaciones pareadas pendientes | `orquesta.compare`, 0 por defecto |
-| Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |
-| Archivo de arranque del shell en macOS y Linux | `ORQUESTA_SHELL_RC` |
+| Automatic cleanup | `git config orquesta.cleanup true` or `false` (global or per repo) |
+| Work directly in the main checkout with the guard disabled | `git config orquesta.direct true` in the repo |
+| Accounts visible to `orquesta quota`, `orquesta task`, and `orquesta memory` | `ORQUESTA_ACCOUNTS`, paths separated by `:` on macOS and Linux or `;` on Windows |
+| `orquesta task` permission mode | `ORQUESTA_PERMISSION_MODE`, such as `plan` or `acceptEdits`. When unset, no mode is passed. |
+| `orquesta task` model | `ORQUESTA_MODEL`, `opus` by default |
+| Number of PRs queried by `orquesta clean` and `orquesta tasks` | `ORQUESTA_PR_LIMIT`, 300 by default and 2000 for cleanup with `--remote` |
+| Mixed mode with Codex | `git config --global orquesta.mode mixed`, `claude` by default |
+| Codex quota reserved for your direct use | `orquesta.codexReserve`, 20 by default |
+| Codex model | `orquesta.codexModel` or the account's `config.toml` |
+| Codex accounts | `ORQUESTA_CODEX_ACCOUNTS` or `orquesta.codexAccounts`, paths separated by `:` on macOS and Linux or `;` on Windows |
+| Pending paired comparisons | `orquesta.compare`, 0 by default |
+| Metrics storage | `ORQUESTA_DATA`, with `~/.local/share/orquesta` or `%LOCALAPPDATA%\orquesta` depending on the system |
+| Shell startup file on macOS and Linux | `ORQUESTA_SHELL_RC` |
 
-## Actualizar y desinstalar
+## Update and uninstall
 
-Sin la actualización automática: `claude plugin update orquesta@orquesta` en la terminal, o `/plugin` y actualizar. Al abrir la siguiente sesión se refresca la copia estable.
+Without automatic updates, run `claude plugin update orquesta@orquesta` in the terminal, or update from `/plugin`. The stable copy refreshes at the next session start.
 
-Para desinstalar, primero deshaz lo que hizo `orquesta configure` y después quita el plugin:
+To uninstall, first undo the setup from `orquesta configure`, then remove the plugin.
 
 ```
 /orquesta:configure --remove
 claude plugin uninstall orquesta
 ```
 
-`--remove` saca la barra de estado y el `Explore` si son nuestros, la línea del archivo de arranque del shell (la entrada del PATH de usuario en Windows) y la carpeta `<cuenta>/orquesta/`. No toca `model` ni el esfuerzo de `settings.json` ni la config de git (para la limpieza: `git config --global --unset orquesta.cleanup`).
+`--remove` removes the status line and `Explore` if Orquesta owns them, the shell startup line (the user PATH entry on Windows), and the `<account>/orquesta/` directory. It preserves `model` and effort in `settings.json` and the Git configuration. To unset automatic cleanup, run `git config --global --unset orquesta.cleanup`.
 
-## Límites conocidos
+## Known limitations
 
-- Un plugin no puede definir la barra de estado, el modelo ni el esfuerzo por defecto, y sus agentes no pueden reemplazar al `Explore` integrado. `orquesta configure` lo cubre editando `settings.json` de la cuenta y copiando `Explore` a `<cuenta>/agents/`.
-- Un `CLAUDE.md` dentro de un plugin no se carga. Las reglas llegan por un hook de SessionStart, con tope de 10.000 caracteres.
-- Los lanzadores de `bin/` entran al PATH del Bash de Claude, no al de tu terminal. Por eso `orquesta configure` deja una copia estable en `<cuenta>/orquesta/` y la agrega al PATH de tu shell o al PATH de usuario en Windows.
-- Los agentes de un plugin ignoran `permissionMode`, `hooks`, `mcpServers` e `initialPrompt`.
-- Codex trabaja en un entorno aislado que no escribe fuera del worktree: ni en `.git` ni en las cachés de paquetes. Las dependencias se instalan antes de lanzarlo.
-- Probado en macOS con Claude Code 2.1.337 y Codex CLI 0.174.
+- Plugins cannot set the status line, default model, or default effort, and their agents cannot replace the built-in `Explore`. `orquesta configure` covers this by editing the account's `settings.json` and copying `Explore` to `<account>/agents/`.
+- Claude Code skips `CLAUDE.md` inside a plugin. A SessionStart hook delivers the rules with a 10,000-character limit.
+- Claude Code adds the `bin/` launchers to its Bash PATH. For terminal use, `orquesta configure` installs a stable copy in `<account>/orquesta/` and adds it to your shell PATH or user PATH on Windows.
+- Plugin agents ignore `permissionMode`, `hooks`, `mcpServers`, and `initialPrompt`.
+- Codex's isolated environment can write only inside the worktree, so it cannot write to `.git` or package caches. Install dependencies before launching it.
+- Tested on macOS with Claude Code 2.1.337 and Codex CLI 0.174.
 
-## Desarrollo
+## Development
 
 ```sh
 python3 -m unittest discover -s test -p "test_*.py"
@@ -264,19 +280,19 @@ claude plugin validate plugin
 claude --plugin-dir ./plugin
 ```
 
-Las pruebas corren en directorios temporales, con un `gh` falso y cuentas de prueba, y nunca tocan tus cuentas ni tus repos. Más detalle en [`CLAUDE.md`](CLAUDE.md).
+Tests run in temporary directories with a fake `gh` and test accounts and never touch your accounts or repos. See [the development guide](CLAUDE.md).
 
-### Evals del director
+### Director evals
 
-`plugin/evals/` mide las decisiones del director en trece casos sobre repos de juguete: clasificar el pedido, delegar con el modelo y el esfuerzo correctos, no tocar el checkout principal, pedir aprobación en lo riesgoso, revisar con segunda opinión, mirar la cuota y no firmar commits como coautor.
+`plugin/evals/` measures the director's decisions in thirteen cases using sample repos. It checks request classification, delegation with the correct model and effort, leaving the main checkout untouched, asking for approval for risky changes, requesting a second opinion, checking quota, and omitting AI co-author trailers.
 
 ```sh
-plugin/evals/correr.sh --runs 2 -j 4 --json /ruta/base.json
-python3 plugin/evals/resumen.py /ruta/base.json
+plugin/evals/correr.sh --runs 2 -j 4 --json /path/base.json
+python3 plugin/evals/resumen.py /path/base.json
 ```
 
-Cada caso corre con y sin el plugin, y el resumen muestra la diferencia (`Δ`). Una pasada con 2 corridas cuesta alrededor de 12 USD de cuota. Lo que el entorno de evals no permite, como `EnterWorktree` y el modo plan, se prueba a mano. Más detalle en [`plugin/evals/LEEME.md`](plugin/evals/LEEME.md).
+Each case runs with and without the plugin, and the summary shows the difference (`Δ`). A pass with 2 runs costs around USD 12 in quota. Test unsupported behaviors such as `EnterWorktree` and plan mode manually. See [the eval guide](plugin/evals/README.md).
 
-## Licencia
+## License
 
-MIT. Ver [`LICENSE`](LICENSE).
+MIT. See [LICENSE](LICENSE).

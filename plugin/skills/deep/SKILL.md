@@ -1,17 +1,17 @@
 ---
 name: deep
-description: Sube el razonamiento al máximo por el resto del turno. Invócala antes de planear un cambio complejo o riesgoso, al buscar la causa raíz de una falla difícil, al revisar un diff complejo o riesgoso o al decidir arquitectura. No la uses para trabajo mecánico.
+description: Raises reasoning effort to maximum for the rest of the turn. Invoke before planning a complex or risky change, investigating the root cause of a difficult failure, reviewing a complex or risky diff, or making an architecture decision. Do not use for mechanical work.
 effort: max
 ---
 
 ultrathink
 
-Antes de decidir, recorre esta lista. En el plan o en la respuesta deja solo lo que cambie la decisión.
+Go through this list before deciding. Include only what changes the decision in the plan or reply.
 
-1. **Problema real.** Reformúlalo en una frase y di qué cuenta como resuelto. Separa el síntoma de la causa.
-2. **Evidencia.** Qué sabes por haberlo leído o ejecutado (`ruta:línea`, la salida de un comando) y qué es suposición. Verifica las suposiciones que sostienen la decisión antes de seguir.
-3. **Alternativas.** Al menos dos enfoques reales, con su costo, su riesgo y lo que cada uno complica después. Elige uno y di por qué.
-4. **Modos de falla.** Datos existentes, concurrencia y orden, reintentos e idempotencia, permisos y aislamiento entre clientes, migraciones a medio aplicar, despliegues parciales, compatibilidad hacia atrás, vuelta atrás.
-5. **Invariantes.** Qué debe seguir siendo cierto antes, durante y después, y dónde se garantiza cada cosa.
-6. **Alcance.** Lo mínimo que resuelve el problema; lo que queda fuera, dicho.
-7. **Verificación.** Cómo vas a saber que funciona (qué prueba, qué comando, qué observación en el sistema real) y cómo te enterarías si se rompe.
+1. **Actual problem.** Restate it in one sentence and say what counts as solved. Distinguish the symptom from the cause.
+2. **Evidence.** Identify what you know from reading or running something (`path:line` or command output) and what you assume. Verify the assumptions behind the decision before proceeding.
+3. **Alternatives.** Consider at least two viable approaches, with the cost, risk, and future complications of each. Choose one and explain why.
+4. **Failure modes.** Consider existing data, concurrency and ordering, retries and idempotency, permissions and tenant isolation, half-applied migrations, partial deployments, backward compatibility, and rollback.
+5. **Invariants.** Identify what must stay true before, during, and after, and where each invariant is enforced.
+6. **Scope.** Do the minimum that solves the problem and state what is out of scope.
+7. **Verification.** Specify how you will know it works (which test, command, or observation in the live system) and how you would find out if it breaks.

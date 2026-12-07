@@ -1,58 +1,59 @@
 ---
 name: task
-description: Procedimiento para cualquier cambio de archivos en un repo con remoto (fix, feature, refactor, docs, configuración), trabajado en un worktree aislado. Clasificar, entrar al worktree, entender, planear, implementar, verificar, integrar y cerrar. Úsala antes de la primera edición.
-argument-hint: <pedido>
+description: Procedure for any file change in a repo with a remote (fix, feature, refactor, docs, configuration), using an isolated worktree. Classify, enter the worktree, understand, plan, implement, verify, integrate, and close. Use before the first edit.
+argument-hint: <request>
 ---
 
-Pedido: $ARGUMENTS
+Request: $ARGUMENTS
 
-Sigue los pasos en orden. La clasificación, la tabla de delegación y la cuota están en las reglas de Orquesta.
+Follow the steps in order. See the Orquesta rules for classification, the delegation table, and quota.
 
-## 1. Clasificar
-Consulta, chico, normal o complejo, dicho en una línea: «Normal: …». Una consulta se responde (con `Explore` si hace falta) y termina aquí.
+## 1. Classify
+State the classification on one line, for example, “Normal: …”. The categories are question, small, normal, and complex. Answer a question here (using `Explore` if needed) and stop.
 
 ## 2. Worktree
-- Si ya estás en el worktree enlazado de esta tarea (`git rev-parse --git-dir` distinto de `--git-common-dir`), sigue ahí.
-- Si no, `EnterWorktree` con un nombre corto en kebab-case.
-- Si estás en el worktree de otra tarea: si lo creaste en esta sesión, `ExitWorktree` con `keep` (o ciérralo como en «Cerrar», si terminó) y crea el nuevo. Si la sesión nació en ese worktree, pide abrir la tarea nueva en otra terminal con `orquesta task <nombre> "<pedido>"`.
-- Prepara dentro del worktree lo que haga falta para probar (dependencias, entorno), o encárgaselo al implementador.
+- If you are already in this task's linked worktree (`git rev-parse --git-dir` differs from `--git-common-dir`), stay there.
+- Otherwise, call `EnterWorktree` with a short kebab-case name.
+- If you are in another task's worktree and created it in this session, call `ExitWorktree` with `keep` (or close it as in Close if it is finished), then create the new worktree. If the session started in that worktree, ask the user to open the new task in another terminal with `orquesta task <name> "<request>"`.
+- Set up what you need to test inside the worktree (dependencies, environment), or assign it to the implementer.
 
-## 3. Entender y planear
-Lo que no sepas del área, pregúntaselo a `Explore`. Después, el plan que pide la tabla de las reglas; si es complejo o riesgoso, en modo plan y con aprobación antes de seguir.
+## 3. Understand and plan
+Ask `Explore` what you need to know about the area. Then write the plan required by the rules table. For complex or risky requests, use plan mode and wait for approval before proceeding.
 
-## 4. Rama
-Renómbrala con la convención del proyecto antes del primer commit: `git branch -m <tipo>/<descripcion>`. Si el proyecto no tiene convención: `feat/`, `fix/`, `refactor/`, `chore/` o `docs/`.
+## 4. Branch
+Rename the branch according to project conventions before the first commit with `git branch -m <type>/<description>`. If the project has no convention, use `feat/`, `fix/`, `refactor/`, `chore/`, or `docs/`.
 
-## 5. Implementar
-Lo chico lo editas tú. Lo normal o complejo se delega:
-- El encargo es todo lo que sabrá el implementador: objetivo, plan aprobado, archivos y patrones a seguir con `ruta:línea`, comandos de verificación del proyecto (pruebas, typecheck, envoltorios de comandos pesados, puertos libres) y qué no tocar.
-- Corre `orquesta quota --recommend <clase>` y sigue su respuesta. Si empieza con `claude`, delega en `orquesta:implementer`, con `model` y `effort` según la tabla. Para `codex` o `compare`, sigue las reglas de Codex (`rules-codex.md`, dos carpetas arriba de esta skill).
-- Si se detiene o algo falla, ajusta el plan y sigue con el mismo implementador: a Sonnet, por `SendMessage`; a Codex, como dicen las reglas de Codex.
+## 5. Implement
+Edit small changes yourself. Delegate normal or complex changes.
 
-## 6. Verificar
-- Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta metrics verify -- <comando>`: devuelve el código del comando y mide si pasó al primer intento.
-- Revisa el diff con estos criterios, siempre, y marca cada hallazgo como bloqueante o menor:
-  - **Objetivo:** cumple cada punto del encargo y nada más.
-  - **Correcto:** casos borde, errores, datos existentes y concurrencia, si aplica.
-  - **Pruebas:** prueban el comportamiento pedido; en un fix, fallan sin el cambio.
-  - **Simple:** sin código de más ni abstracciones que sobren; reusa lo que ya existe.
-  - **Reglas:** comentarios, secretos y convenciones del proyecto.
-- Segunda opinión, si la tarea no es chica: la da el modelo que no implementó, sin tu opinión.
-  - Si implementó Sonnet: `orquesta codex --review --brief -`, con el mismo encargo que recibió Sonnet por stdin. En las normales, solo si hay Codex con cuota; en las complejas o riesgosas, siempre.
-  - Si implementó Codex, o si `--review` sale distinto de 0 (sin cuota, sin Codex o por tiempo): `Explore` con `model: sonnet` y `effort: high`, con el encargo y la consigna de revisar el diff con los mismos criterios. En las complejas o riesgosas no se integra sin ella.
-  - Verifica cada hallazgo contra el código antes de aceptarlo.
-- Los bloqueantes vuelven al mismo implementador, con `ruta:línea` y qué se espera; después, otra verificación. Repite hasta que no quede ninguno, con un máximo de 3 rondas; si no alcanza, corrige tú o replantea el plan. Los menores se corrigen o se anotan en el PR.
-- Cuenta los hallazgos reales, los tuyos y los que trajo la segunda opinión y no habías visto: van al cierre.
+- The brief is all the implementer will know. Include the goal, approved plan, files and patterns to follow with `path:line`, project verification commands (tests, type checks, wrappers for heavy commands, and available ports), and what to leave alone.
+- Run `orquesta quota --recommend <class>` and follow its response. If it starts with `claude`, delegate to `orquesta:implementer` with `model` and `effort` from the table. For `codex` or `compare`, follow the Codex rules (`rules-codex.md`, two directories above this skill).
+- If the implementer stops or something fails, adjust the plan and continue with the same implementer. Use `SendMessage` for Sonnet and follow the Codex rules for Codex.
 
-## 7. Integrar
-- Commit con la convención del proyecto. Si la guía del proyecto pide preguntar antes de commitear, pregunta una sola vez, con el mensaje propuesto y el diff resumido.
-- Push y PR, con título y cuerpo según la guía del proyecto.
-- Espera el CI en segundo plano (`run_in_background`), con una sola llamada: el script del proyecto, si existe, o `orquesta wait-ci <número>` (sale 0 con el CI verde, 1 con fallas y 2 por tiempo).
-- Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.
+## 6. Verify
+- Run the area's tests and the project's required pre-PR checks with `orquesta metrics verify -- <command>`. It returns the command's exit code and records whether it passed on the first attempt.
+- Always review the diff against these criteria and mark each finding as blocking or minor.
+  - **Goal.** Satisfies every point of the brief and stays within scope.
+  - **Correctness.** Handles edge cases, errors, existing data, and concurrency where applicable.
+  - **Tests.** Cover the requested behavior. For a fix, they fail without the change.
+  - **Simplicity.** Avoids unnecessary code or abstractions and reuses existing logic.
+  - **Rules.** Follows the project's rules for comments, secrets, and conventions.
+- For every task beyond small, ask the model that did not implement for a second opinion. Withhold your own opinion.
+  - If Sonnet implemented, run `orquesta codex --review --brief -` with the original brief on stdin. For normal tasks, run it only if Codex has quota. For complex or risky tasks, always run it.
+  - If Codex implemented or `--review` exits nonzero (no quota, no Codex, or timeout), give `Explore` the brief with `model: sonnet` and `effort: high`. Ask it to review the diff against the same criteria. Require a second opinion before integrating complex or risky work.
+  - Verify each finding against the code before accepting it.
+- Return blockers to the same implementer with `path:line` and the expected result, then verify again. Repeat until no blockers remain, up to 3 rounds. If that is insufficient, fix them yourself or revise the plan. Fix minor findings or record them in the PR.
+- Count your confirmed findings and the new confirmed findings from the second opinion for the closing record.
 
-## 8. Cerrar
-- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta metrics close --class <clase> --implementer codex|sonnet --rounds <correcciones pedidas> --findings <n> --reviewer-findings <n>`, este último si hubo segunda opinión.
-- PR fusionado y worktree creado con `EnterWorktree` en esta sesión: `ExitWorktree` con `remove`. Si se niega por commits que no ve en la rama original (pasa con squash o con el principal atrasado), no uses `discard_changes`: sal con `keep` y corre `orquesta clean`, que borra el worktree y la rama solo después de confirmar el merge en GitHub.
-- Sesión nacida en el worktree (`claude -w`): se borra al salir, si eliges quitarlo, o cuando corra la limpieza (`orquesta clean` a mano, o la automática si está activada).
-- PR todavía abierto (review o merge humano): deja el worktree; la limpieza lo borra cuando se fusione y corra.
-- Reporte final breve: qué cambió, el PR, cómo quedó la verificación y lo pendiente.
+## 7. Integrate
+- Commit according to project conventions. If the project guidance requires asking before committing, ask once with the proposed message and a diff summary.
+- Push and open a PR with the title and body required by project guidance.
+- Wait for CI in the background (`run_in_background`) with a single call. Use the project's script if it exists, or `orquesta wait-ci <number>` (exit 0 for green, 1 for failures, and 2 for timeout).
+- Fix real failures, using the same implementer if they wrote the code, then push and wait again. For known intermittent failures, rerun only the failed checks.
+
+## 8. Close
+- If you delegated implementation, record the task before removing the worktree, even if the PR is still open. Run `orquesta metrics close --class <class> --implementer codex|sonnet --rounds <requested corrections> --findings <n> --reviewer-findings <n>`. Include the last option if there was a second opinion.
+- If the PR is merged and you created the worktree with `EnterWorktree` in this session, use `ExitWorktree` with `remove`. If it refuses because it cannot see commits on the original branch (for example, after a squash merge or when the main checkout is behind), use `keep` and run `orquesta clean`. Never use `discard_changes`. Cleanup removes the worktree and branch only after confirming the merge on GitHub.
+- If the session started in the worktree (`claude -w`), the worktree is removed on exit if you choose to remove it, or when cleanup runs (`orquesta clean` manually, or automatic cleanup if enabled).
+- If the PR is still open for review or a human merge, keep the worktree. Cleanup removes it once the PR is merged and cleanup runs.
+- Give a brief final report covering the changes, the PR, the verification result, and any remaining work.

@@ -1,6 +1,6 @@
 {
   "name": "orquesta",
-  "description": "Marketplace de Orquesta, un método de trabajo para Claude Code.",
+  "description": "The marketplace for Orquesta, a workflow for Claude Code.",
   "owner": {
     "name": "fernandox2"
   },
@@ -8,7 +8,7 @@
     {
       "name": "orquesta",
       "source": "./plugin",
-      "description": "Método de trabajo para Claude Code: Opus dirige, Sonnet implementa y Haiku lee, con un worktree por cambio y limpieza de lo ya fusionado."
+      "description": "A workflow for Claude Code with Opus as director, Sonnet as implementer, and Haiku as reader. Each change gets a worktree, with cleanup for merged work."
     }
   ]
 }
