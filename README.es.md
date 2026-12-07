@@ -60,7 +60,7 @@ Dos fuentes, las dos chicas. Tómalas como una primera señal, no como un benchm
 
 Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de que las reglas sumaran dos líneas sobre los cambios chicos y los worktrees. Con `language` en español y una guía del proyecto que pide inglés, el commit y el comentario del código salieron en inglés y la respuesta en español en todas las corridas, en las dos versiones, con y sin el plugin.
 
-**Modo mixto en uso real.** Según `orquesta metrics report` del mantenedor, del 7 de noviembre al 7 de diciembre de 2026: 11 tareas cerradas (3 las implementó Codex y 8 Sonnet) y 5 comparaciones. Codex ganó 2 y perdió 3, con 0,18 veces los tokens que usó Sonnet para el mismo encargo (tokens de modelos distintos, que no cuestan lo mismo). Una implementación de Codex usó cerca del 1 % de la cuota semanal de Codex, y una revisión de Codex unos 104.000 tokens y menos del 0,1 %. La cuenta de Claude del director llegó como máximo al 56 % de su cuota semanal. Es el trabajo de una persona: muy poco para sacar conclusiones.
+**Modo mixto en uso real.** Según `orquesta metrics report` del mantenedor, del 7 de noviembre al 7 de diciembre de 2026: 12 tareas cerradas (3 las implementó Codex y 9 Sonnet) y 6 comparaciones. Codex ganó 2 y perdió 4, con 0,19 veces los tokens que usó Sonnet para el mismo encargo (tokens de modelos distintos, que no cuestan lo mismo). Una implementación de Codex usó cerca del 1 % de la cuota semanal de Codex, y una revisión de Codex unos 104.000 tokens y menos del 0,1 %. La cuenta de Claude del director llegó como máximo al 58 % de su cuota semanal. Es el trabajo de una persona: muy poco para sacar conclusiones.
 
 ## Requisitos
 

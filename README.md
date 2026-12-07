@@ -60,7 +60,7 @@ Two sources, both small. Read them as a first indication, not a benchmark.
 
 The last two 2.0 rows ran on the release candidate, before the rules gained two lines about small changes and worktrees. With `language` set to Spanish and a project guide that asks for English, the commit and the code comment were in English and the reply in Spanish in every run, on both versions, with and without the plugin.
 
-**Mixed mode in real use.** From the maintainer's `orquesta metrics report` for November 7 to December 7, 2026: 11 closed tasks (3 implemented by Codex and 8 by Sonnet) and 5 paired comparisons. Codex won 2 and lost 3, with 0.18 times the tokens Sonnet used on the same brief (tokens of different models, which do not cost the same). A Codex implementation used about 1% of the Codex weekly quota, and a Codex review about 104,000 tokens and less than 0.1%. The director's Claude account peaked at 56% of its weekly quota. This is one person's work, too little to draw conclusions from.
+**Mixed mode in real use.** From the maintainer's `orquesta metrics report` for November 7 to December 7, 2026: 12 closed tasks (3 implemented by Codex and 9 by Sonnet) and 6 paired comparisons. Codex won 2 and lost 4, with 0.19 times the tokens Sonnet used on the same brief (tokens of different models, which do not cost the same). A Codex implementation used about 1% of the Codex weekly quota, and a Codex review about 104,000 tokens and less than 0.1%. The director's Claude account peaked at 58% of its weekly quota. This is one person's work, too little to draw conclusions from.
 
 ## Requirements
 
