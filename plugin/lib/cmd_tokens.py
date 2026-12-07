@@ -1,34 +1,24 @@
-#!/usr/bin/env python3
-import importlib.machinery
-import importlib.util
 import json
-import os
 import re
 import sys
 import time
 from datetime import datetime
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from cmd_quota import unknown_format_text
+from orquesta_cuenta import cuenta_actual, etiqueta_de
+from orquesta_transcripciones import (
+    TIPO_SIN_NOMBRE,
+    cuentas_claude,
+    desconocidas_de,
+    leer_respuestas,
+    listar_conversaciones,
+)
 
-import orquesta_registro as registro_lib  # noqa: E402
-from orquesta_transcripciones import desconocidas_de, leer_respuestas, listar_conversaciones  # noqa: E402
-
-USO = "uso: orquesta-gasto [--desde 7d|AAAA-MM-DD] [--proyecto <texto>] [--todas] [--json]"
+USO = "usage: orquesta tokens [--since 7d|YYYY-MM-DD] [--project <text>] [--all] [--json]"
 SALIDA_USO = 64
 DESDE_PREDETERMINADO = "7d"
 CAMPOS = ("pedidos", "entrada", "cache_escrita", "cache_leida", "salida")
-ENCABEZADOS = ("modelo", "pedidos", "entrada", "caché escrita", "caché leída", "salida")
-
-
-def cargar_cuota():
-    sys.dont_write_bytecode = True
-    ruta = os.path.join(os.path.dirname(os.path.realpath(__file__)), "orquesta-cuota")
-    cargador = importlib.machinery.SourceFileLoader("orquesta_cuota", ruta)
-    especificacion = importlib.util.spec_from_loader("orquesta_cuota", cargador)
-    modulo = importlib.util.module_from_spec(especificacion)
-    cargador.exec_module(modulo)
-    return modulo
+ENCABEZADOS = ("model", "requests", "input", "cache written", "cache read", "output")
 
 
 def leer_argumentos(argumentos):
@@ -36,12 +26,12 @@ def leer_argumentos(argumentos):
     pendientes = list(argumentos)
     while pendientes:
         actual = pendientes.pop(0)
-        if actual == "--todas":
+        if actual == "--all":
             opciones["todas"] = True
         elif actual == "--json":
             opciones["json"] = True
-        elif actual in ("--desde", "--proyecto") and pendientes:
-            opciones[actual[2:]] = pendientes.pop(0)
+        elif actual in ("--since", "--project") and pendientes and not pendientes[0].startswith("--"):
+            opciones["desde" if actual == "--since" else "proyecto"] = pendientes.pop(0)
         else:
             return None
     return opciones
@@ -84,7 +74,7 @@ def agrupar(registros):
 
 
 def miles(valor):
-    return f"{valor:,}".replace(",", ".")
+    return f"{valor:,}"
 
 
 def tabla(grupo):
@@ -105,8 +95,8 @@ def seccion(titulo, grupo, desconocidas=None):
     if grupo["modelos"]:
         return [titulo, *tabla(grupo), ""]
     if desconocidas:
-        return [titulo, f"  {registro_lib.texto_de_formato_desconocido(desconocidas['falta'])}", ""]
-    return [titulo, "  sin uso", ""]
+        return [titulo, f"  {unknown_format_text(desconocidas['falta'])}", ""]
+    return [titulo, "  no usage", ""]
 
 
 def desconocidas_del_grupo(resultado, rol=None):
@@ -121,35 +111,36 @@ def aviso_de_formato(resultado):
     if not formato:
         return []
     respuestas = formato["total"]["respuestas"]
-    texto = registro_lib.texto_de_formato_desconocido(formato["total"]["falta"])
-    return [f"Aviso: {respuestas} {'respuesta' if respuestas == 1 else 'respuestas'} con {texto}"]
+    texto = unknown_format_text(formato["total"]["falta"])
+    return [f"Warning: {respuestas} {'response' if respuestas == 1 else 'responses'} with {texto}"]
 
 
 def describir(resultado):
-    cabecera = f"Gasto de tokens desde {resultado['desde']} · {', '.join(resultado['cuentas'])}"
+    cabecera = f"Token usage since {resultado['desde']} · {', '.join(resultado['cuentas'])}"
     if resultado["proyecto"]:
-        cabecera += f" · proyecto «{resultado['proyecto']}»"
+        cabecera += f" · project «{resultado['proyecto']}»"
     lineas = [cabecera, ""]
     lineas += seccion("director", resultado["director"], desconocidas_del_grupo(resultado, "director"))
     for tipo, grupo in resultado["subagentes"].items():
-        lineas += seccion(f"subagentes · {tipo}", grupo, desconocidas_del_grupo(resultado, tipo))
+        label = "subagent" if tipo == TIPO_SIN_NOMBRE else tipo
+        lineas += seccion(f"subagents · {label}", grupo, desconocidas_del_grupo(resultado, tipo))
     lineas += seccion("total", resultado["total"], desconocidas_del_grupo(resultado))
     lineas += aviso_de_formato(resultado)
     return "\n".join(lineas).rstrip("\n") + "\n"
 
 
-def main(argumentos):
+def main(argv) -> int:
+    argumentos = list(argv)
+    if argumentos in (["-h"], ["--help"]):
+        print(USO)
+        return 0
     opciones = leer_argumentos(argumentos)
     ahora = time.time()
     desde = calcular_desde(opciones["desde"], ahora) if opciones else None
     if opciones is None or desde is None:
-        print(USO, file=sys.stderr)
+        print(f"orquesta tokens: {USO}", file=sys.stderr)
         return SALIDA_USO
-    cuota = cargar_cuota()
-    if opciones["todas"]:
-        cuentas = cuota.listar_cuentas()
-    else:
-        cuentas = [os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")]
+    cuentas = cuentas_claude() if opciones["todas"] else [cuenta_actual()]
     registros = {}
     diagnostico = {}
     for cuenta in cuentas:
@@ -160,7 +151,7 @@ def main(argumentos):
         subagentes.setdefault(rol, {"modelos": {}, "total": vacio()})
     resultado = {
         "desde": datetime.fromtimestamp(desde).strftime("%Y-%m-%d"),
-        "cuentas": [cuota.etiqueta_de(cuenta) for cuenta in cuentas],
+        "cuentas": [etiqueta_de(cuenta) for cuenta in cuentas],
         "proyecto": opciones["proyecto"],
         "director": director,
         "subagentes": dict(sorted(subagentes.items())),
@@ -175,9 +166,5 @@ def main(argumentos):
     if opciones["json"]:
         print(json.dumps(resultado, ensure_ascii=False, indent=2))
     else:
-        sys.stdout.buffer.write(describir(resultado).encode("utf-8"))
+        sys.stdout.write(describir(resultado))
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

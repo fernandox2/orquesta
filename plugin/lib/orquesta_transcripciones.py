@@ -1,7 +1,11 @@
 import glob
 import json
 import os
+import re
 from datetime import datetime
+
+from orquesta_platform import native_path, split_path_list
+from orquesta_registro import env_value
 
 USO_DE_CAMPOS = (
     "input_tokens",
@@ -15,14 +19,18 @@ CLAVES_DE_TIPO = ("agentType", "subagent_type")
 
 
 def cuentas_claude():
-    definidas = os.environ.get("ORQUESTA_CUENTAS")
+    definidas = env_value("ORQUESTA_ACCOUNTS")
     if definidas:
-        return [ruta for ruta in definidas.split(":") if ruta]
+        return [native_path(os.path.expanduser(ruta)) for ruta in split_path_list(definidas)]
     principal = os.path.expanduser("~/.claude")
     adicionales = sorted(
         ruta for ruta in glob.glob(os.path.expanduser("~/.claude-*")) if os.path.isdir(ruta)
     )
     return [principal] + adicionales
+
+
+def project_slug(directory):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(native_path(directory)))
 
 
 def marca_de_tiempo(texto):
@@ -49,7 +57,7 @@ def faltas_de_meta(contenido):
 def tipo_de_subagente(ruta):
     meta = ruta[: -len(".jsonl")] + ".meta.json"
     try:
-        with open(meta) as archivo:
+        with open(meta, encoding="utf-8") as archivo:
             contenido = json.load(archivo)
     except Exception:
         return TIPO_SIN_NOMBRE

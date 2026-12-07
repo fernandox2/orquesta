@@ -1,44 +1,55 @@
-#!/usr/bin/env python3
 import json
 import os
 import subprocess
 import sys
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from orquesta_platform import in_use, native_path, which
+from orquesta_registro import SUFIJO_APARTE, env_value
 
-from orquesta_registro import SUFIJO_APARTE  # noqa: E402
-
-USO = "uso: orquesta-tareas [--json]"
+USO = "usage: orquesta tasks [--json]"
 SIN_DATO = "—"
 FALLAS = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PENDIENTES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
-ENCABEZADOS = ("TAREA", "RAMA", "CAMBIOS", "ADELANTE", "PR", "CI", "USO")
+ENCABEZADOS = ("TASK", "BRANCH", "CHANGES", "AHEAD", "PR", "CI", "IN USE")
 
 
 def git(argumentos, cwd=None):
-    resultado = subprocess.run(
-        ["git"] + argumentos, cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL
-    )
+    ejecutable = which("git")
+    if not ejecutable:
+        return None
+    try:
+        resultado = subprocess.run(
+            [ejecutable, *argumentos], cwd=cwd, capture_output=True,
+            encoding="utf-8", errors="surrogateescape", stdin=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
     return resultado.stdout.strip() if resultado.returncode == 0 else None
 
 
+def worktree_entries(salida):
+    worktrees = []
+    for bloque in salida.split("\0\0"):
+        campos = {}
+        for campo in bloque.split("\0"):
+            clave, _, valor = campo.partition(" ")
+            if clave:
+                campos[clave] = valor
+        if "worktree" in campos:
+            campos["worktree"] = native_path(campos["worktree"])
+            worktrees.append(campos)
+    return worktrees
+
+
 def listar_worktrees():
-    salida = git(["worktree", "list", "--porcelain"])
+    salida = git(["worktree", "list", "--porcelain", "-z"])
     if salida is None:
         return None
-    worktrees = []
-    for bloque in salida.split("\n\n"):
-        actual = {"ruta": None, "rama": None}
-        for linea in bloque.splitlines():
-            clave, _, valor = linea.partition(" ")
-            if clave == "worktree":
-                actual["ruta"] = valor
-            elif clave == "branch":
-                actual["rama"] = valor[len("refs/heads/"):]
-        if actual["ruta"]:
-            worktrees.append(actual)
-    return [w for w in worktrees[1:] if not w["ruta"].endswith(SUFIJO_APARTE)]
+    return [
+        {"ruta": entrada["worktree"], "rama": entrada.get("branch", "")[len("refs/heads/"):] or None}
+        for entrada in worktree_entries(salida)[1:]
+        if not entrada["worktree"].endswith(SUFIJO_APARTE)
+    ]
 
 
 def base_de_comparacion():
@@ -61,21 +72,25 @@ def tiene_cambios(ruta):
 
 
 def consultar_prs():
-    limite = os.environ.get("ORQUESTA_LIMITE_PR", "300")
+    gh = which("gh")
+    if not gh:
+        return None
+    limite = env_value("ORQUESTA_PR_LIMIT", "300")
     try:
         resultado = subprocess.run(
             [
-                "gh", "pr", "list", "--state", "all", "--limit", limite, "--json",
+                gh, "pr", "list", "--state", "all", "--limit", limite, "--json",
                 "number,state,isDraft,headRefName,statusCheckRollup",
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             stdin=subprocess.DEVNULL,
         )
         prs = json.loads(resultado.stdout)
     except (OSError, ValueError):
         return None
-    if resultado.returncode != 0 or not isinstance(prs, list):
+    if resultado.returncode != 0 or not isinstance(prs, list) or not all(isinstance(pr, dict) for pr in prs):
         return None
     return prs
 
@@ -91,8 +106,8 @@ def pr_de_la_rama(prs, rama):
 def estado_del_pr(pr):
     estado = pr.get("state")
     if estado == "OPEN":
-        return "borrador" if pr.get("isDraft") else "abierto"
-    return {"MERGED": "fusionado", "CLOSED": "cerrado"}.get(estado, SIN_DATO)
+        return "draft" if pr.get("isDraft") else "open"
+    return {"MERGED": "merged", "CLOSED": "closed"}.get(estado, SIN_DATO)
 
 
 def estado_del_ci(pr):
@@ -104,34 +119,20 @@ def estado_del_ci(pr):
         else:
             valores.add(revision.get("conclusion") or revision.get("state") or "")
     if valores & FALLAS:
-        return "rojo"
+        return "red"
     if valores & PENDIENTES:
-        return "en curso"
-    return "verde" if valores else None
+        return "running"
+    return "green" if valores else None
 
 
-def procesos_en_uso():
+def en_uso(ruta):
     try:
-        resultado = subprocess.run(
-            ["lsof", "-a", "-d", "cwd", "-Fn"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
+        return in_use(ruta)
     except OSError:
         return None
-    cwds = [linea[1:] for linea in resultado.stdout.splitlines() if linea.startswith("n")]
-    return cwds or None
 
 
-def en_uso(ruta, cwds):
-    if cwds is None:
-        return None
-    fisica = os.path.realpath(ruta)
-    return any(cwd == fisica or cwd.startswith(fisica + os.sep) for cwd in cwds)
-
-
-def construir_fila(worktree, base, prs, cwds):
+def construir_fila(worktree, base, prs):
     ruta = worktree["ruta"]
     existe = os.path.isdir(ruta)
     fila = {
@@ -142,7 +143,7 @@ def construir_fila(worktree, base, prs, cwds):
         "adelante": commits_por_delante(ruta, base) if existe else None,
         "pr": None,
         "ci": None,
-        "en_uso": en_uso(ruta, cwds) if existe else None,
+        "en_uso": en_uso(ruta) if existe else None,
     }
     pr = pr_de_la_rama(prs, worktree["rama"]) if prs is not None and worktree["rama"] else None
     if pr:
@@ -154,16 +155,16 @@ def construir_fila(worktree, base, prs, cwds):
 def texto_de_pr(fila, hay_gh):
     if not hay_gh:
         return SIN_DATO
-    return f"#{fila['pr']['numero']} {fila['pr']['estado']}" if fila["pr"] else "sin PR"
+    return f"#{fila['pr']['numero']} {fila['pr']['estado']}" if fila["pr"] else "no PR"
 
 
 def textos_de(fila, hay_gh):
-    cambios = SIN_DATO if fila["cambios"] is None else ("sí" if fila["cambios"] else "no")
+    cambios = SIN_DATO if fila["cambios"] is None else ("yes" if fila["cambios"] else "no")
     adelante = SIN_DATO if fila["adelante"] is None else str(fila["adelante"])
-    uso = SIN_DATO if fila["en_uso"] is None else ("en uso" if fila["en_uso"] else "")
+    uso = SIN_DATO if fila["en_uso"] is None else ("in use" if fila["en_uso"] else "")
     return (
         fila["nombre"],
-        fila["rama"] or "(desligado)",
+        fila["rama"] or "(detached)",
         cambios,
         adelante,
         texto_de_pr(fila, hay_gh),
@@ -177,29 +178,27 @@ def imprimir_tabla(filas, hay_gh):
     anchos = [max(len(renglon[i]) for renglon in renglones) for i in range(len(ENCABEZADOS))]
     for renglon in renglones:
         linea = "  ".join(texto.ljust(ancho) for texto, ancho in zip(renglon, anchos)).rstrip()
-        sys.stdout.buffer.write((linea + "\n").encode("utf-8"))
+        print(linea)
 
 
 def main(argumentos):
+    if argumentos in (["--help"], ["-h"]):
+        print(USO)
+        return 0
     if argumentos not in ([], ["--json"]):
-        print(USO, file=sys.stderr)
+        print(f"orquesta tasks: unknown option\n{USO}", file=sys.stderr)
         return 2
     worktrees = listar_worktrees()
     if worktrees is None:
-        print("tareas: hay que estar dentro de un repo git", file=sys.stderr)
+        print("orquesta tasks: run this command inside a Git repository", file=sys.stderr)
         return 1
     base = base_de_comparacion()
     prs = consultar_prs()
-    cwds = procesos_en_uso()
-    filas = [construir_fila(worktree, base, prs, cwds) for worktree in worktrees]
+    filas = [construir_fila(worktree, base, prs) for worktree in worktrees]
     if argumentos == ["--json"]:
         print(json.dumps(filas, ensure_ascii=False, indent=2))
     elif not filas:
-        print("no hay worktrees enlazados")
+        print("No linked worktrees")
     else:
         imprimir_tabla(filas, prs is not None)
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
