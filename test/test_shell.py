@@ -71,10 +71,10 @@ class ShellTests(OrquestaTestCase):
             with self.subTest(old=old):
                 result = self.shell("zsh", 'set -e; . "$1"; "$2" x', script, old)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
-                self.assertIn(f"'{old}' is now 'orquesta {new}'", result.stderr)
+                notice = [f"'{old}' is now 'orquesta {new}'"]
                 if old == "tarea":
-                    self.assertIn("--account instead of -c", result.stderr)
-                    self.assertIn("'orquesta handoff' instead of --traspasar", result.stderr)
+                    notice.append("Use --account instead of -c and 'orquesta handoff' instead of --traspasar")
+                self.assertEqual(result.stderr.splitlines(), notice)
 
     def test_legacy_handoff_forms_show_the_migration_notice_without_launching_claude(self):
         self.fake("claude")

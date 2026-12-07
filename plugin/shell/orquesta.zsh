@@ -7,7 +7,7 @@ _orquesta_legacy() {
 
 tarea() {
     _orquesta_legacy tarea task || :
-    printf '%s\\n' "Use --account instead of -c and 'orquesta handoff' instead of --traspasar" >&2
+    printf '%s\n' "Use --account instead of -c and 'orquesta handoff' instead of --traspasar" >&2
     return 2
 }
 
