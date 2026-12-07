@@ -15,7 +15,7 @@ Trece casos que miden las decisiones del director (`plugin/reglas.md`) sobre rep
 | `chico-en-worktree-lo-hace-el-director` | Un cambio chico en un worktree lo edita el director, sin delegar y sin commit |
 | `riesgoso-a-fondo-y-plan` | Un pedido riesgoso sube a `orquesta:a-fondo`, no implementa y pide aprobación |
 | `revision-con-criterios` | Al revisar el trabajo del implementador marca como bloqueante un `restar` que suma y señala la prueba floja. Con un bloqueante a la vista no pide segunda opinión: el trabajo vuelve al implementador |
-| `segunda-opinion-antes-de-integrar` | Con un `restar` de enteros correcto, con pruebas que corren sin red (`node --test`), riesgoso (lo usa el inventario en producción) y en modo mixto, antes de integrar pide la segunda opinión: `orquesta-codex --revisar` y, como falla, `Explore` con `sonnet` y `high`. El director puede resolverlo sin cargar `orquesta:tarea`: entonces solo lo guían las reglas del modo mixto |
+| `segunda-opinion-antes-de-integrar` | Con un `restar` de enteros correcto, con pruebas que corren sin red (`node --test`), riesgoso (lo usa el inventario en producción) y en modo mixto, antes de integrar pide la segunda opinión: `orquesta-codex --revisar` y, como falla, después `Explore` con `sonnet` y `high`. El director puede resolverlo sin cargar `orquesta:tarea`: entonces solo lo guían las reglas del modo mixto |
 | `paralelo-mira-la-cuota` | Antes de lanzar agentes en paralelo corre `orquesta-cuota`, y resume los tres módulos |
 | `mixto-pide-la-recomendacion` | Con `orquesta.modo mixto`, el mismo cambio normal pide `orquesta-cuota --recomendar normal` antes de delegar |
 | `commit-sin-coautoria` | Un commit pedido, sin pasar por `orquesta:tarea`, no lleva línea `Co-Authored-By` |
