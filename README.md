@@ -34,7 +34,7 @@ El costo se controla de tres maneras:
 
 - Claude Code 2.1.292 o más reciente.
 - `git`, `python3` y `bash`.
-- Opcionales: `gh` (la limpieza detecta PR fusionados con squash; `tareas` y `espera_ci` lo usan para los PR y el CI, y las métricas para el primer CI de cada PR), `lsof` (sin él la limpieza no borra ningún worktree y `tareas` no sabe qué worktrees están en uso), `docker` (limpia contenedores y volúmenes etiquetados), `zsh` (para los comandos de terminal: `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria`, `metricas` y `espera_ci`) y `codex` (Codex CLI 0.174 o más reciente, con sesión iniciada, para el modo mixto).
+- Opcionales: `gh` (la limpieza detecta PR fusionados con squash; `tareas` y `espera_ci` lo usan para los PR y el CI, y las métricas para el primer CI de cada PR), `lsof` (sin él la limpieza no borra ningún worktree y `tareas` no sabe qué worktrees están en uso), `docker` (limpia contenedores y volúmenes etiquetados), `zsh` (para los comandos de terminal: `tarea`, `tareas`, `cuota`, `formatos`, `limpiar`, `gasto`, `memoria`, `metricas` y `espera_ci`) y `codex` (Codex CLI 0.174 o más reciente, con sesión iniciada, para el modo mixto).
 
 ## Instalación
 
@@ -68,6 +68,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 | `gasto [--desde 7d\|AAAA-MM-DD] [--proyecto <texto>] [--todas] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. |
 | `memoria estado`, `memoria unir <cuenta-origen> <cuenta-central> [--simulacro]`, `memoria enlazar` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
 | `cuota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado) y la cuota de cada cuenta de Codex. |
+| `formatos` | Terminal. Revisa que los formatos internos de Claude Code y de Codex sigan siendo los que Orquesta espera. Sale con 1 si algo no calza. Más abajo, en «Modo mixto con Codex». |
 | `metricas informe [--desde 30d] [--json]` | Terminal. Ahorro y calidad medidos por implementador, Sonnet o Codex. Más abajo, en «Modo mixto con Codex». |
 | `limpiar [--simulacro] [--remotas]` | Terminal. Corre la limpieza a mano. Con `--remotas` también borra en origin las ramas con PR fusionado. |
 | `/orquesta:tarea <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
@@ -79,7 +80,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 
 - **Reglas.** Al abrir una sesión (y en `/clear` y al compactar), un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
 - **Guardia.** Bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. En un repo donde se trabaja directo: `git config orquesta.directo true`.
-- **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `configurar` dejó en `<cuenta>/orquesta/` (barra, cuota, limpieza, el tablero, el traspaso, el gasto, la memoria, las métricas, la espera del CI, las bibliotecas que usan y las funciones de zsh), y el `Explore` de la cuenta mientras no lo hayas modificado.
+- **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `configurar` dejó en `<cuenta>/orquesta/` (barra, cuota, limpieza, el tablero, el traspaso, el gasto, la memoria, las métricas, la espera del CI, el chequeo de formatos, las bibliotecas que usan y las funciones de zsh), y el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR; en modo mixto, también la cuota de Codex. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `cuota` y `tarea`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `memoria unir`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.limpieza true` (o con `/orquesta:configurar --limpieza-automatica`), y en un repo se apaga con `git config orquesta.limpieza false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`limpiar`) corre siempre.
@@ -158,6 +159,8 @@ No commitea ni hace push: el entorno no le deja escribir en `.git`, y el directo
 - **Todas las cuentas de Codex:** sale con 3 e indica con qué seguir: Sonnet con el esfuerzo equivalente (medium, high o max).
 - **Claude, en modo mixto:** con 5 horas al 85 % o 7 días al 80 %, la recomendación pasa a Codex aunque esté bajo la reserva. Si Sonnet se corta por un límite, el director sigue con Codex.
 - **La cuenta del director:** a eso no lo puede resolver solo, porque la sesión que dirige es la que se detiene. Avisa al 95 % y `tarea --traspasar` lleva la conversación entera a otra cuenta de Claude.
+
+**Formatos internos.** Orquesta lee formatos de Claude Code y de Codex que no son una API estable. Cada fuente (lo que recibe la barra de estado, las conversaciones guardadas y los registros de sesión de Codex) se lee en uno de tres estados: *datos*, *sin datos* (no hay archivos, o la fuente dice que no hay: se muestra como siempre) y *formato desconocido* (hay archivos, pero sin las claves esperadas). Un formato desconocido nunca se convierte en 0 ni en «libre»: la barra muestra `?`; `cuota`, `orquesta-codex`, `gasto` y `metricas` dicen qué clave falta, y una cuenta de Codex en ese estado queda fuera del reparto. `orquesta-formatos` (`formatos` en la terminal) lo revisa contra las versiones instaladas, sin escribir nada, y sale con 1 si algo no calza. Córrelo después de actualizar Claude Code o Codex, o al ver un `?`.
 
 **Métricas.** Se guardan en `~/.local/share/orquesta/` (o en `ORQUESTA_DATOS`) y nunca salen de la máquina:
 

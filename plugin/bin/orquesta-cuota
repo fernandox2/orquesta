@@ -13,7 +13,15 @@ RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__f
 sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
 
 import orquesta_codex as codex_lib  # noqa: E402
-from orquesta_cuenta import etiqueta_de, leer_cuota, uso_efectivo  # noqa: E402
+import orquesta_registro as registro_lib  # noqa: E402
+from orquesta_cuenta import (  # noqa: E402
+    CINCO_HORAS,
+    SIETE_DIAS,
+    etiqueta_de,
+    formato_de_cuota,
+    leer_cuota,
+    uso_efectivo,
+)
 
 UMBRAL_SEMANAL = 90
 DIAS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
@@ -68,12 +76,13 @@ def sesion_iniciada(ruta):
 
 def construir_cuenta(ruta, ahora):
     cuota = leer_cuota(ruta)
-    cinco_horas = cuota.get("five_hour") if cuota else None
-    siete_dias = cuota.get("seven_day") if cuota else None
+    cinco_horas = cuota.get(CINCO_HORAS) if cuota else None
+    siete_dias = cuota.get(SIETE_DIAS) if cuota else None
     return {
         "ruta": ruta,
         "etiqueta": etiqueta_de(ruta),
         "cuota": cuota,
+        "formato": formato_de_cuota(cuota),
         "cinco_horas": uso_efectivo(cinco_horas, ahora),
         "siete_dias": uso_efectivo(siete_dias, ahora),
         "ventana_cinco_horas": cinco_horas,
@@ -81,27 +90,32 @@ def construir_cuenta(ruta, ahora):
     }
 
 
+def formato_desconocido(cuenta):
+    return cuenta["formato"]["estado"] == registro_lib.DESCONOCIDO
+
+
 def clave_de_eleccion(posicion, cuenta):
     sin_datos = cuenta["cuota"] is None
-    return (cuenta["cinco_horas"], cuenta["siete_dias"], sin_datos, posicion)
+    return (cuenta["cinco_horas"] or 0, cuenta["siete_dias"] or 0, sin_datos, posicion)
 
 
 def clave_con_semana_agotada(posicion, cuenta):
     sin_datos = cuenta["cuota"] is None
-    return (cuenta["siete_dias"], cuenta["cinco_horas"], sin_datos, posicion)
+    return (cuenta["siete_dias"] or 0, cuenta["cinco_horas"] or 0, sin_datos, posicion)
 
 
 def elegir(cuentas):
     if not cuentas:
         return None
+    candidatas = [cuenta for cuenta in cuentas if not formato_desconocido(cuenta)] or cuentas
     disponibles = [
         (posicion, cuenta)
-        for posicion, cuenta in enumerate(cuentas)
-        if cuenta["siete_dias"] < UMBRAL_SEMANAL
+        for posicion, cuenta in enumerate(candidatas)
+        if cuenta["siete_dias"] is None or cuenta["siete_dias"] < UMBRAL_SEMANAL
     ]
     if disponibles:
         return min(disponibles, key=lambda par: clave_de_eleccion(*par))[1]
-    return min(enumerate(cuentas), key=lambda par: clave_con_semana_agotada(*par))[1]
+    return min(enumerate(candidatas), key=lambda par: clave_con_semana_agotada(*par))[1]
 
 
 def formatear_reinicio(ventana, con_dia, ahora):
@@ -131,6 +145,8 @@ def describir_cuenta(cuenta, ahora, actual):
         return f"{etiqueta}sin sesión"
     if cuenta["cuota"] is None:
         return f"{etiqueta}sin datos"
+    if formato_desconocido(cuenta):
+        return etiqueta + registro_lib.texto_de_formato_desconocido(cuenta["formato"]["falta"])
     cinco_horas = describir_ventana(
         "5h", cuenta["ventana_cinco_horas"], cuenta["cinco_horas"], False, ahora
     )
@@ -153,7 +169,10 @@ def describir_ventana_de_codex(ventana, ahora):
 
 def describir_cuenta_de_codex(cuenta, ahora):
     etiqueta = "  " + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
-    ventanas = cuenta["cuota"]["ventanas"]
+    cuota = cuenta["cuota"]
+    if cuota["estado"] == registro_lib.DESCONOCIDO:
+        return etiqueta + registro_lib.texto_de_formato_desconocido(cuota["falta"])
+    ventanas = cuota["ventanas"]
     if not ventanas:
         return f"{etiqueta}sin datos"
     return etiqueta + " · ".join(describir_ventana_de_codex(ventana, ahora) for ventana in ventanas)

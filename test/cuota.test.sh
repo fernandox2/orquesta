@@ -171,6 +171,37 @@ comprobar "--excluir salta la cuenta sin sesión de las restantes" "$CUENTA3" \
 comprobar "--excluir sin ruta es un error de uso" "2" "$("$CUOTA" --elegir --excluir >/dev/null 2>&1; echo $?)"
 comprobar "--excluir sin --elegir es un error de uso" "2" "$("$CUOTA" --excluir "$CUENTA1" >/dev/null 2>&1; echo $?)"
 
+limpiar_cuentas
+printf '{"five_hour":{"resets_at":%s},"seven_day":{"used_percentage":10,"resets_at":%s},"actualizado":%s}\n' \
+  "$EN_UNA_HORA" "$EN_DOS_DIAS" "$AHORA" >"$CUENTA1/orquesta-cuota.json"
+escribir_cuota "$CUENTA2" 41 "$EN_UNA_HORA" 62 "$EN_DOS_DIAS"
+escribir_cuota "$CUENTA3" 50 "$EN_UNA_HORA" 60 "$EN_DOS_DIAS"
+comprobar "una ventana sin used_percentage se muestra como formato desconocido, no como 0%" \
+  "  cuenta1   formato desconocido (falta five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+comprobar "el 5h desconocido no se ordena como 0% al elegir cuenta" "$CUENTA2" "$("$CUOTA" --elegir)"
+comprobar "una cuenta con formato desconocido queda detrás de las demás también con --excluir" "$CUENTA3" "$("$CUOTA" --elegir --excluir "$CUENTA2")"
+comprobar "una única cuenta con formato desconocido se elige igual" "$CUENTA1" "$(ORQUESTA_CUENTAS="$CUENTA1" "$CUOTA" --elegir)"
+
+escribir_cuota "$CUENTA1" 70 "$EN_UNA_HORA" 70 "$EN_DOS_DIAS"
+printf '{"five_hour":{"used_percentage":5,"resets_at":%s},"seven_day":{"resets_at":%s},"actualizado":%s}\n' \
+  "$EN_UNA_HORA" "$EN_DOS_DIAS" "$AHORA" >"$CUENTA2/orquesta-cuota.json"
+comprobar "el 7d desconocido no se ordena como 0% al elegir cuenta" "$CUENTA3" "$("$CUOTA" --elegir)"
+
+escribir_cuota "$CUENTA1" 10 "$EN_UNA_HORA" 91 "$EN_DOS_DIAS"
+comprobar "una cuenta conocida al 91% semanal se prefiere a otra con la semana desconocida" "$CUENTA1" \
+  "$(ORQUESTA_CUENTAS="$CUENTA1:$CUENTA2" "$CUOTA" --elegir)"
+escribir_cuota "$CUENTA1" 10 "$EN_UNA_HORA" 95 "$EN_DOS_DIAS"
+escribir_cuota "$CUENTA3" 20 "$EN_UNA_HORA" 91 "$EN_DOS_DIAS"
+comprobar "con todas las conocidas sobre el umbral semanal gana la de menos semana, no la desconocida" "$CUENTA3" "$("$CUOTA" --elegir)"
+
+printf '{"five_hour":{"used_percentage":10,"resets_at":%s},"seven_day":{"used_percentage":20,"resets_at":%s},"actualizado":%s,"formato":"desconocido","falta":["rate_limits.seven_day.used_percentage"]}\n' \
+  "$EN_UNA_HORA" "$EN_DOS_DIAS" "$AHORA" >"$CUENTA1/orquesta-cuota.json"
+comprobar "la marca de formato desconocido que dejó la barra gana sobre los porcentajes" \
+  "  cuenta1   formato desconocido (falta rate_limits.seven_day.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+echo '{"actualizado":1}' >"$CUENTA1/orquesta-cuota.json"
+comprobar "un archivo de cuota sin ninguna ventana es formato desconocido" \
+  "  cuenta1   formato desconocido (falta five_hour, seven_day) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+
 barra() {
   printf '%s' "$1" | "$BARRA"
 }
@@ -213,6 +244,49 @@ comprobar "campos null se omiten" "Opus" "$(barra '{"model":{"display_name":"Opu
 comprobar "70 amarillo y 85 rojo" "5h ${AMARILLO}70%${REINICIO} · 7d ${ROJO}85%${REINICIO}" \
   "$(barra '{"rate_limits":{"five_hour":{"used_percentage":70},"seven_day":{"used_percentage":85}}}')"
 comprobar "69 sin color" "5h 69%" "$(barra '{"rate_limits":{"five_hour":{"used_percentage":69}}}')"
+
+rm -f "$cache"
+entrada_5h_sin_uso="{\"rate_limits\":{\"five_hour\":{\"resets_at\":$EN_UNA_HORA},\"seven_day\":{\"used_percentage\":30}}}"
+comprobar "una ventana sin used_percentage muestra ? y deja la otra" "5h ? · 7d 30%" "$(barra "$entrada_5h_sin_uso")"
+comprobar "el caché guarda la ventana válida y marca el formato desconocido con lo que falta" \
+  "['actualizado', 'falta', 'formato', 'historial', 'seven_day'] desconocido ['rate_limits.five_hour.used_percentage']" \
+  "$(python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+print(sorted(c), c["formato"], c["falta"])' "$cache")"
+comprobar "cuota muestra la cuenta de la barra con formato desconocido y lo que falta" \
+  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 2p)"
+barra '{"rate_limits":{"five_hour":{"used_percentage":10},"seven_day":{"used_percentage":30}}}' >/dev/null
+comprobar "una lectura con el formato de siempre quita la marca del caché" "['actualizado', 'five_hour', 'historial', 'seven_day']" \
+  "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$cache")"
+comprobar "la ventana de 7d sin used_percentage muestra 7d ?" "5h 10% · 7d ?" "$(barra '{"rate_limits":{"five_hour":{"used_percentage":10},"seven_day":{}}}')"
+comprobar "used_percentage que no es un número muestra ?" "5h ?" "$(barra '{"rate_limits":{"five_hour":{"used_percentage":"mucho"}}}')"
+rm -f "$cache"
+comprobar "rate_limits sin ninguna ventana muestra cuota ?" "cuota ?" "$(barra '{"rate_limits":{}}')"
+comprobar "rate_limits sin ninguna ventana deja solo la marca en el caché" \
+  "['actualizado', 'falta', 'formato'] ['rate_limits.five_hour', 'rate_limits.seven_day']" \
+  "$(python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+print(sorted(c), c["falta"])' "$cache")"
+rm -f "$cache"
+comprobar "rate_limits que no es un objeto muestra cuota ?" "cuota ?" "$(barra '{"rate_limits":"mucho"}')"
+comprobar "rate_limits que no es un objeto deja la marca con rate_limits" "['rate_limits']" \
+  "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["falta"])' "$cache")"
+rm -f "$cache"
+comprobar "una ventana null sin la otra es sin datos: la barra no muestra cuota" "" "$(barra '{"rate_limits":{"five_hour":null}}')"
+comprobar "una ventana null sin la otra es sin datos: no escribe el archivo" "no" "$([ -e "$cache" ] && echo si || echo no)"
+comprobar "las dos ventanas null tampoco muestran cuota ni escriben el archivo" "|no" \
+  "$(barra '{"rate_limits":{"five_hour":null,"seven_day":null}}')|$([ -e "$cache" ] && echo si || echo no)"
+comprobar "una ventana null con la otra válida muestra solo la válida" "7d 30%" \
+  "$(barra '{"rate_limits":{"five_hour":null,"seven_day":{"used_percentage":30}}}')"
+comprobar "una ventana null con la otra válida no deja marca en el archivo" "['actualizado', 'historial', 'seven_day']" \
+  "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$cache")"
+rm -f "$cache"
+barra "{\"rate_limits\":{\"five_hour\":{\"resets_at\":$EN_UNA_HORA}}}" >/dev/null
+comprobar "el archivo marcado informa solo su falta: cuota no suma las ventanas que la barra no guardó" \
+  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 2p)"
+rm -f "$cache"
 
 git init -q -b rama-prueba "$TMP/repo-de-prueba"
 entrada_directorio="$(printf '{"workspace":{"current_dir":"%s"}}' "$TMP/repo-de-prueba")"
@@ -414,6 +488,112 @@ comprobar "sin cuentas de Codex con sesión recomienda claude" 'claude motivo="n
 git_global --unset orquesta.modo
 comprobar "volver a modo claude desactiva la recomendación" 'claude motivo="orquesta.modo no es mixto"' "$(recomendar normal)"
 
+escribir_registro_de_codex() {
+  local home="$1" dia="$2" id="$3"
+  shift 3
+  mkdir -p "$home/sessions/$dia"
+  echo '{}' >"$home/auth.json"
+  printf '%s\n' "$@" >"$home/sessions/$dia/rollout-${dia//\//-}T00-00-00-$id.jsonl"
+}
+
+solo_codex1() {
+  ORQUESTA_CODEX_CUENTAS="$CODEX1" "$@"
+}
+
+git_global orquesta.modo mixto
+FORMATO_DE_CODEX1='  codex     formato desconocido (falta rate_limits.primary.used_percent) · revisa con orquesta-formatos'
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_codex "$CODEX1" '{"usado":5,"window_minutes":10080}'
+comprobar "rate_limits sin ninguna ventana válida se muestra como formato desconocido, no como sin datos" "$FORMATO_DE_CODEX1" \
+  "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+comprobar "--recomendar no elige la única cuenta de Codex con formato desconocido" 'claude motivo="formato desconocido en la cuota de Codex"' \
+  "$(solo_codex1 "$CUOTA" --recomendar normal)"
+comprobar "--recomendar con formato desconocido sale con 0" "0" "$(solo_codex1 "$CUOTA" --recomendar normal >/dev/null; echo $?)"
+escribir_cuota "$CUENTA2" 90 "$EN_UNA_HORA" 10 "$EN_DOS_DIAS"
+comprobar "con Claude al límite y Codex desconocido tampoco se cuenta como libre" 'claude motivo="formato desconocido en la cuota de Codex"' \
+  "$(solo_codex1 env CLAUDE_CONFIG_DIR="$CUENTA2" "$CUOTA" --recomendar normal)"
+rm -f "$CUENTA2/orquesta-cuota.json"
+escribir_codex "$CODEX2" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
+comprobar "con otra cuenta legible recomienda esa y deja fuera a la desconocida" "codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=60%" "$(recomendar normal)"
+comprobar "el listado marca la desconocida y deja a la otra con su porcentaje" "$FORMATO_DE_CODEX1
+  codex-2   7d 40% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" "$("$CUOTA" | grep '^  codex')"
+
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+registro_con_limites "$CODEX1" 2026/01/01 nulo null
+comprobar "rate_limits null sigue siendo sin datos" "  codex     sin datos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+comprobar "una cuenta sin datos sigue contando como libre" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=100%" \
+  "$(solo_codex1 "$CUOTA" --recomendar normal)"
+
+rm -rf "$CODEX1/sessions"
+escribir_registro_de_codex "$CODEX1" 2026/01/01 contexto \
+  '{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","payload":{"model":"gpt-x"}}'
+comprobar "turn_context sin ningún token_count es formato desconocido" \
+  "  codex     formato desconocido (falta event_msg.token_count) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+escribir_registro_de_codex "$CODEX1" 2026/01/02 contexto-y-conteo-nulo \
+  '{"timestamp":"2026-01-02T00:00:00.000Z","type":"turn_context","payload":{"model":"gpt-x"}}' \
+  '{"timestamp":"2026-01-02T00:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}'
+comprobar "con un token_count sin datos en los registros recientes ya es sin datos" "  codex     sin datos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+
+rm -rf "$CODEX1/sessions"
+escribir_registro_de_codex "$CODEX1" 2026/01/01 sin-contexto \
+  '{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"x"}}'
+comprobar "un registro sin turn_context ni token_count es sin datos" "  codex     sin datos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+
+rm -rf "$CODEX1/sessions"
+escribir_codex "$CODEX1" "{\"used_percent\":5,\"resets_at\":$EN_DOS_DIAS}"
+comprobar "una ventana sin window_minutes no es una ventana válida" \
+  "  codex     formato desconocido (falta rate_limits.primary.window_minutes) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+rm -rf "$CODEX1/sessions"
+registro_con_limites "$CODEX1" 2026/01/01 extrano '"mucho"'
+comprobar "rate_limits que no es un objeto es formato desconocido" \
+  "  codex     formato desconocido (falta rate_limits) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+rm -rf "$CODEX1/sessions"
+registro_con_limites "$CODEX1" 2026/01/01 vacio '{"primary":null,"secondary":null}'
+comprobar "rate_limits sin primary ni secondary es formato desconocido" \
+  "  codex     formato desconocido (falta rate_limits.primary, rate_limits.secondary) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+rm -rf "$CODEX1/sessions"
+registro_con_limites "$CODEX1" 2026/01/15 antiguo "$LIMITES_44"
+registro_con_limites "$CODEX1" 2026/02/01 nuevo '{"primary":{"usado":1,"window_minutes":10080},"secondary":null}'
+comprobar "un registro reciente con datos manda sobre uno nuevo sin ventanas válidas" "  codex     7d 44% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" \
+  "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_registro_de_codex "$CODEX1" 2026/01/01 sin-limites \
+  '{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null}}'
+comprobar "un token_count sin la clave rate_limits es formato desconocido, no sin datos" \
+  "  codex     formato desconocido (falta rate_limits) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+comprobar "--recomendar no elige la cuenta cuyo token_count perdió rate_limits" 'claude motivo="formato desconocido en la cuota de Codex"' \
+  "$(solo_codex1 "$CUOTA" --recomendar normal)"
+escribir_codex "$CODEX2" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
+comprobar "con otra cuenta legible recomienda esa y no la que perdió rate_limits" "codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=60%" \
+  "$(recomendar normal)"
+
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_registro_de_codex "$CODEX1" 2026/01/01 sin-payload \
+  '{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","data":{"model":"gpt-x"}}' \
+  '{"timestamp":"2026-01-01T00:00:01.000Z","type":"event_msg","data":{"type":"token_count","info":null,"rate_limits":null}}'
+comprobar "eventos sin payload son formato desconocido, no sin datos" \
+  "  codex     formato desconocido (falta payload) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_registro_de_codex "$CODEX1" 2026/01/01 valido-y-luego-sin-payload \
+  "{\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null,\"rate_limits\":{\"primary\":$(ventana_codex 44 10080 "$EN_DOS_DIAS"),\"secondary\":null,\"plan_type\":\"pro\"}}}" \
+  '{"timestamp":"2026-01-01T00:00:01.000Z","type":"turn_context","data":{"model":"gpt-x"}}' \
+  '{"timestamp":"2026-01-01T00:00:02.000Z","type":"event_msg","data":{"type":"token_count","info":null,"rate_limits":null}}'
+comprobar "un conteo sin payload después de uno válido no reusa el anterior: la cuota es formato desconocido" \
+  "  codex     formato desconocido (falta payload) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+rm -rf "$CODEX1/sessions"
+registro_con_limites "$CODEX1" 2026/01/01 antiguo "$LIMITES_44"
+escribir_registro_de_codex "$CODEX1" 2026/01/02 reciente-sin-payload \
+  '{"timestamp":"2026-01-02T00:00:00.000Z","type":"turn_context","data":{"model":"gpt-x"}}' \
+  '{"timestamp":"2026-01-02T00:00:01.000Z","type":"event_msg","data":{"type":"token_count","info":null,"rate_limits":null}}'
+comprobar "entre archivos sigue igual: un registro más viejo con datos manda sobre uno nuevo ilegible" \
+  "  codex     7d 44% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 70 10080 "$EN_DOS_DIAS")"
+git_global --unset orquesta.modo
+
 recomendar_con_claude() {
   CLAUDE_CONFIG_DIR="$CUENTA2" "$CUOTA" --recomendar "$1"
 }
@@ -543,6 +723,16 @@ barra "$(entrada_de_cuota 1 2)" >/dev/null
 comprobar "sin CLAUDE_CONFIG_DIR la cuenta es cuenta1" "cuenta1" "$(campo_de_historial 3 'd["cuenta"]')"
 
 limpiar_cuentas
+rm -rf "$ORQUESTA_DATOS"
+export CLAUDE_CONFIG_DIR="$CUENTA2"
+barra "{\"rate_limits\":{\"five_hour\":{\"resets_at\":1},\"seven_day\":{\"used_percentage\":50,\"resets_at\":$EN_DOS_DIAS}}}" >/dev/null
+comprobar "con una ventana desconocida el historial guarda solo la válida" "{'seven_day': {'used_percentage': 50, 'resets_at': $EN_DOS_DIAS}}" \
+  "$(campo_de_historial 0 'd["ventanas"]')"
+barra '{"rate_limits":{}}' >/dev/null
+comprobar "sin ninguna ventana válida no se agregan líneas al historial" "1" "$(lineas_de_historial)"
+unset CLAUDE_CONFIG_DIR
+
+limpiar_cuentas
 export CLAUDE_CONFIG_DIR="$CUENTA2"
 escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
 escribir_codex "$CODEX2" "$(ventana_codex 70 10080 "$EN_DOS_DIAS")"
@@ -579,6 +769,21 @@ comprobar "el segmento va entre la cuota de Claude y el PR" "5h 10% │ codex ${
 rm -f "$CUENTA2/orquesta-codex-cuota.json"
 comprobar "sin cuentas de Codex no hay segmento" "5h 10%" "$(ORQUESTA_CODEX_CUENTAS="$TMP/sin-cuentas" barra "$entrada_con_5h")"
 comprobar "sin cuentas de Codex no se escribe caché" "no" "$([ -e "$CUENTA2/orquesta-codex-cuota.json" ] && echo si || echo no)"
+
+escribir_codex "$CODEX1" '{"usado":5,"window_minutes":10080}'
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+comprobar "con la única cuenta de Codex en formato desconocido la barra muestra codex ?" "5h 10% │ codex ?" \
+  "$(ORQUESTA_CODEX_CUENTAS="$CODEX1" barra "$entrada_con_5h")"
+comprobar "un formato desconocido no se guarda en el caché de la barra" "no" "$([ -e "$CUENTA2/orquesta-codex-cuota.json" ] && echo si || echo no)"
+comprobar "el segmento codex ? ocupa su lugar entre la cuota de Claude y el PR" "5h 10% │ codex ? │ PR #7" \
+  "$(ORQUESTA_CODEX_CUENTAS="$CODEX1" barra '{"rate_limits":{"five_hour":{"used_percentage":10}},"pr":{"number":7}}')"
+escribir_codex "$CODEX2" "$(ventana_codex 70 10080 "$EN_DOS_DIAS")"
+comprobar "con una cuenta legible y otra desconocida la barra muestra la legible" "5h 10% │ codex ${AMARILLO}70%${REINICIO}" \
+  "$(ORQUESTA_CODEX_CUENTAS="$CODEX1:$CODEX2" barra "$entrada_con_5h")"
+comprobar "la lectura legible sí se guarda en el caché" "70" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usado"])' "$CUENTA2/orquesta-codex-cuota.json")"
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+escribir_codex "$CODEX1" "$(ventana_codex 88 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 90 10080 "$EN_DOS_DIAS")"
 
 git_global --unset orquesta.modo
 git init -q "$TMP/repo-mixto"
@@ -628,6 +833,10 @@ CLAUDE_CONFIG_DIR="$CUENTA_ESTABLE" "$ESTABLE/bin/orquesta-barra" <<<"$entrada_c
 comprobar "sin lib/ la barra imprime la línea de siempre" "5h 10%" "$(cat "$TMP/linea-sin-lib")"
 comprobar "sin lib/ la barra no avisa por stderr" "" "$(cat "$TMP/error-sin-lib")"
 comprobar "sin lib/ la barra sigue guardando la cuota" "['actualizado', 'five_hour']" "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$CUENTA_ESTABLE/orquesta-cuota.json")"
+rm -f "$CUENTA_ESTABLE/orquesta-cuota.json"
+CLAUDE_CONFIG_DIR="$CUENTA_ESTABLE" "$ESTABLE/bin/orquesta-barra" <<<'{"rate_limits":{"five_hour":{"resets_at":1893456000}}}' >"$TMP/linea-sin-lib-desconocida" 2>"$TMP/error-sin-lib-desconocida"
+comprobar "sin lib/ una ventana sin used_percentage no rompe la barra ni escribe nada" "||no" \
+  "$(cat "$TMP/linea-sin-lib-desconocida")|$(cat "$TMP/error-sin-lib-desconocida")|$([ -e "$CUENTA_ESTABLE/orquesta-cuota.json" ] && echo si || echo no)"
 git_global --unset orquesta.modo
 unset CLAUDE_CONFIG_DIR
 

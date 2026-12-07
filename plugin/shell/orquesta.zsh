@@ -118,6 +118,7 @@ tarea() {
 
 limpiar() { "$ORQUESTA_DIR/bin/orquesta-limpiar" "$@"; }
 cuota() { "$ORQUESTA_DIR/bin/orquesta-cuota" "$@"; }
+formatos() { "$ORQUESTA_DIR/bin/orquesta-formatos" "$@"; }
 tareas() { "$ORQUESTA_DIR/bin/orquesta-tareas" "$@"; }
 gasto() { "$ORQUESTA_DIR/bin/orquesta-gasto" "$@"; }
 memoria() { "$ORQUESTA_DIR/bin/orquesta-memoria" "$@"; }

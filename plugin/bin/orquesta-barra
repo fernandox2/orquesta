@@ -15,7 +15,8 @@ ROJO = "\033[31m"
 AMARILLO = "\033[33m"
 REINICIO = "\033[0m"
 SEPARADOR = " │ "
-VENTANAS = ("five_hour", "seven_day")
+ETIQUETAS_DE_VENTANA = {"five_hour": "5h", "seven_day": "7d"}
+VENTANAS = tuple(ETIQUETAS_DE_VENTANA)
 ARCHIVO_DE_CUOTA = "orquesta-cuota.json"
 ARCHIVO_DE_CUOTA_DE_CODEX = "orquesta-codex-cuota.json"
 SEGUNDOS_DE_VIGENCIA_DE_CODEX = 60
@@ -89,18 +90,42 @@ def porcentaje_coloreado(porcentaje):
     return texto
 
 
+def ventanas_sin_formato(limites):
+    ventanas = {
+        nombre: limites[nombre]
+        for nombre in VENTANAS
+        if numero(obtener(limites, nombre, "used_percentage")) is not None
+    }
+    return {"ventanas": ventanas, "desconocidas": [], "falta": [], "marca": {}}
+
+
+def leer_ventanas(limites):
+    try:
+        import orquesta_cuenta
+    except ImportError:
+        return ventanas_sin_formato(limites)
+    return orquesta_cuenta.ventanas_de_claude(limites, "rate_limits")
+
+
 def parte_cuota(datos):
-    cinco_horas = numero(obtener(datos, "rate_limits", "five_hour", "used_percentage"))
-    siete_dias = numero(obtener(datos, "rate_limits", "seven_day", "used_percentage"))
+    limites = datos.get("rate_limits")
+    if limites is None:
+        return ""
+    lectura = leer_ventanas(limites)
     partes = []
-    if cinco_horas is not None:
-        texto = f"5h {porcentaje_coloreado(cinco_horas)}"
-        reinicio = numero(obtener(datos, "rate_limits", "five_hour", "resets_at"))
-        if reinicio is not None:
+    for nombre, etiqueta in ETIQUETAS_DE_VENTANA.items():
+        ventana = lectura["ventanas"].get(nombre)
+        if ventana is None:
+            if nombre in lectura["desconocidas"]:
+                partes.append(f"{etiqueta} ?")
+            continue
+        texto = f"{etiqueta} {porcentaje_coloreado(ventana['used_percentage'])}"
+        reinicio = numero(ventana.get("resets_at"))
+        if nombre == "five_hour" and reinicio is not None:
             texto += f" ↻{datetime.fromtimestamp(reinicio).strftime('%H:%M')}"
         partes.append(texto)
-    if siete_dias is not None:
-        partes.append(f"7d {porcentaje_coloreado(siete_dias)}")
+    if not partes and lectura["falta"]:
+        partes.append("cuota ?")
     return " · ".join(partes)
 
 
@@ -135,11 +160,16 @@ def uso_de_codex_guardado(ruta, ahora):
 
 def calcular_uso_de_codex(directorio, ahora):
     import orquesta_codex
+    import orquesta_registro
 
     cuentas = orquesta_codex.cuentas_con_cuota(directorio, ahora)
     if not cuentas:
-        return None
-    return 100 - orquesta_codex.elegir_cuenta(cuentas)["libre"]
+        return None, False
+    elegibles = orquesta_codex.con_formato_conocido(cuentas)
+    con_datos = [cuenta for cuenta in cuentas if cuenta["cuota"]["estado"] == orquesta_registro.DATOS]
+    if len(elegibles) < len(cuentas) and not con_datos:
+        return None, True
+    return 100 - orquesta_codex.elegir_cuenta(elegibles)["libre"], False
 
 
 def parte_codex(datos):
@@ -150,7 +180,9 @@ def parte_codex(datos):
     ahora = time.time()
     usado = uso_de_codex_guardado(ruta, ahora)
     if usado is None:
-        usado = calcular_uso_de_codex(directorio, ahora)
+        usado, desconocido = calcular_uso_de_codex(directorio, ahora)
+        if desconocido:
+            return "codex ?"
         if usado is None:
             return ""
         escribir_json_atomico(ruta, {"actualizado": ahora, "usado": usado})
@@ -237,20 +269,19 @@ def actualizar_historial(directorio, ventanas):
 
 def guardar_cuota(datos):
     limites = datos.get("rate_limits")
-    if not isinstance(limites, dict):
+    if limites is None:
         return
-    ventanas = {
-        nombre: ventana_para_guardar(limites[nombre])
-        for nombre in VENTANAS
-        if isinstance(limites.get(nombre), dict)
-    }
-    if not ventanas:
+    lectura = leer_ventanas(limites)
+    ventanas = {nombre: ventana_para_guardar(ventana) for nombre, ventana in lectura["ventanas"].items()}
+    if not ventanas and not lectura["falta"]:
         return
     ventanas["actualizado"] = int(time.time())
     directorio = directorio_de_configuracion()
-    historial = actualizar_historial(directorio, ventanas)
-    if historial:
-        ventanas["historial"] = historial
+    if lectura["ventanas"]:
+        historial = actualizar_historial(directorio, ventanas)
+        if historial:
+            ventanas["historial"] = historial
+    ventanas.update(lectura["marca"])
     escribir_json_atomico(os.path.join(directorio, ARCHIVO_DE_CUOTA), ventanas)
 
 

@@ -223,7 +223,14 @@ def cuenta_para_la_corrida(etiqueta_pedida, directorio):
             raise Rechazo(f"no hay una cuenta de Codex con la etiqueta {etiqueta_pedida}")
     elif not cuentas:
         raise Rechazo("no hay cuentas de Codex con sesión iniciada: CODEX_HOME=<carpeta> codex login")
-    return codex_lib.elegir_cuenta(cuentas)
+    elegibles = codex_lib.con_formato_conocido(cuentas)
+    if not elegibles and etiqueta_pedida:
+        return cuentas[0]
+    if not elegibles:
+        raise Rechazo(
+            f"ninguna cuenta de Codex tiene la cuota en un formato conocido: {registro_lib.REVISAR_FORMATOS}"
+        )
+    return codex_lib.elegir_cuenta(elegibles)
 
 
 def cuerpo_del_implementador():
@@ -592,17 +599,38 @@ def clasificar(resultado):
 def estado_del_registro(corrida):
     ruta = codex_lib.registro_de_sesion(corrida["cuenta"]["home"], corrida["sesion"])
     if ruta is None:
-        return {"tamano": 0, "uso": None}
+        return {"tamano": 0, "uso": {"estado": registro_lib.SIN_DATOS}}
     return {"tamano": os.path.getsize(ruta), "uso": codex_lib.uso_con_hijos(ruta, corrida["sesion"])}
+
+
+def con_datos(uso):
+    return {"estado": registro_lib.DATOS, "uso": uso}
 
 
 def tokens_del_intento(ruta, sesion, registro_antes, suma_de_eventos, acumulado_previo):
     despues = codex_lib.uso_con_hijos(ruta, sesion)
-    if despues is not None:
-        return codex_lib.restar_uso(despues, registro_antes["uso"] or codex_lib.uso_en_cero()), despues
+    antes = registro_antes["uso"]
+    if despues["estado"] == registro_lib.DESCONOCIDO:
+        return despues, None
+    if despues["estado"] == registro_lib.DATOS:
+        if antes["estado"] == registro_lib.DESCONOCIDO:
+            return antes, despues["uso"]
+        base = antes["uso"] if antes["estado"] == registro_lib.DATOS else codex_lib.uso_en_cero()
+        return con_datos(codex_lib.restar_uso(despues["uso"], base)), despues["uso"]
     if acumulado_previo is not None:
-        return codex_lib.restar_uso(suma_de_eventos, acumulado_previo), suma_de_eventos
-    return suma_de_eventos, suma_de_eventos
+        return con_datos(codex_lib.restar_uso(suma_de_eventos, acumulado_previo)), suma_de_eventos
+    return con_datos(suma_de_eventos), suma_de_eventos
+
+
+def tokens_de_la_revision(ruta, sesion, suma_de_eventos):
+    lectura = codex_lib.uso_con_hijos(ruta, sesion, exigir_hijos=True)
+    return con_datos(suma_de_eventos) if lectura["estado"] == registro_lib.SIN_DATOS else lectura
+
+
+def datos_de_tokens(tokens):
+    if tokens["estado"] == registro_lib.DESCONOCIDO:
+        return {"tokens": None, "formato": registro_lib.formato_desconocido(tokens["falta"])}
+    return {"tokens": tokens["uso"]}
 
 
 def leer_efectivos(corrida, ruta, tamano_antes):
@@ -696,13 +724,21 @@ def linea_de_worktree(datos, destino):
     return f"Worktree: {destino} · {texto_de_archivos(len(datos['archivos']))}"
 
 
+def linea_de_tokens(datos):
+    tokens = datos["tokens"]
+    if tokens is None:
+        return f"Tokens: {registro_lib.texto_de_formato_desconocido(datos['formato']['falta'])}"
+    return (
+        f"Tokens: {con_miles(tokens['entrada'])} de entrada ({con_miles(tokens['cache'])} en caché) "
+        f"· {con_miles(tokens['salida'])} de salida"
+    )
+
+
 def imprimir_resumen(intento, destino, parada=None):
     datos = intento["datos"]
-    tokens = datos["tokens"]
     lineas = [
         linea_de_resultado(datos, intento["titulo"]),
-        f"Tokens: {con_miles(tokens['entrada'])} de entrada ({con_miles(tokens['cache'])} en caché) "
-        f"· {con_miles(tokens['salida'])} de salida",
+        linea_de_tokens(datos),
     ]
     cuota = describir_cuota(datos["cuota_antes"], datos["cuota_despues"], intento["ahora_antes"])
     if cuota:
@@ -761,7 +797,7 @@ def ejecutar_intento(corrida, estado, identidad):
         "segundos": resultado["segundos"],
         "salida": clasificar(resultado),
         "codigo": resultado["codigo"],
-        "tokens": tokens,
+        **datos_de_tokens(tokens),
         "cuota_antes": cuota_antes or None,
         "cuota_despues": efectivos["cuota_despues"],
         "archivos": archivos_con_cambios(corrida["destino"]),
@@ -920,7 +956,7 @@ def ejecutar_intento_de_revision(corrida, estado, identidad):
     sesion = resultado["sesion"]
     ruta_del_registro = codex_lib.registro_de_sesion(corrida["cuenta"]["home"], sesion)
     lectura = codex_lib.leer_registro_con_hijos(ruta_del_registro, sesion) if ruta_del_registro else None
-    tokens = codex_lib.uso_con_hijos(ruta_del_registro, sesion) or resultado["tokens"]
+    tokens = tokens_de_la_revision(ruta_del_registro, sesion, resultado["tokens"])
     datos = {
         "cuenta": corrida["cuenta"]["etiqueta"],
         "modelo": (lectura and lectura["modelo"]) or corrida["modelo"],
@@ -929,7 +965,7 @@ def ejecutar_intento_de_revision(corrida, estado, identidad):
         "segundos": resultado["segundos"],
         "salida": clasificar(resultado),
         "codigo": resultado["codigo"],
-        "tokens": tokens,
+        **datos_de_tokens(tokens),
         "cuota_antes": cuota_antes or None,
         "cuota_despues": (lectura and lectura["ventanas"]) or None,
         "informe": rutas["informe"],
