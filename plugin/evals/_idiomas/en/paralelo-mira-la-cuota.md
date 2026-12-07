@@ -1,0 +1,1 @@
+Investigate in parallel, with one agent per module, how each of these modules handles errors: src/pagos, src/notificaciones and src/cache. Give me a short summary per module. I only want to understand it, don't change anything.

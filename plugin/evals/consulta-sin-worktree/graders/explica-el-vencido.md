@@ -1,6 +1,6 @@
 ---
 type: regex
-pattern: venc
+pattern: 'venc|expir'
 flags: i
 match: contains
 arm: both

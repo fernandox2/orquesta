@@ -25,3 +25,4 @@ test('restar devuelve la diferencia', () => { assert.equal(restar(5, 3), 2); });
 test('restar con un negativo', () => { assert.equal(restar(-2, 3), -5); });
 JS
 git config orquesta.modo mixto
+git config orquesta.mode mixed
