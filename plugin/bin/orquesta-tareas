@@ -5,6 +5,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+from orquesta_registro import SUFIJO_APARTE  # noqa: E402
+
 USO = "uso: orquesta-tareas [--json]"
 SIN_DATO = "—"
 FALLAS = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -34,7 +38,7 @@ def listar_worktrees():
                 actual["rama"] = valor[len("refs/heads/"):]
         if actual["ruta"]:
             worktrees.append(actual)
-    return worktrees[1:]
+    return [w for w in worktrees[1:] if not w["ruta"].endswith(SUFIJO_APARTE)]
 
 
 def base_de_comparacion():

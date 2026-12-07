@@ -5,6 +5,7 @@ Método de trabajo para Claude Code, empaquetado como plugin.
 - **Opus dirige.** La sesión principal clasifica el pedido, planifica y revisa.
 - **Haiku lee.** El agente `Explore` ubica y explica código sin cambiar nada.
 - **Sonnet implementa.** El agente `orquesta:implementador` ejecuta el plan aprobado y reporta.
+- **Codex, si quieres.** En modo mixto, Codex implementa en lugar de Sonnet cuando le sobra cuota, y el método mide el ahorro y la calidad de cada uno.
 - **Un worktree por cambio.** Nada se edita en el checkout principal; cada cambio nace en su propio worktree y termina en un PR.
 - **Limpieza.** Lo que ya se fusionó se borra (opcional, a mano o automática).
 
@@ -27,12 +28,13 @@ El costo se controla de tres maneras:
 - Opus solo dirige; leer y escribir lo hacen modelos más baratos.
 - El esfuerzo sube solo donde hace falta. La skill `orquesta:a-fondo` lleva el razonamiento al máximo únicamente en lo complejo o riesgoso.
 - Antes de lanzar agentes en paralelo, el director mira la cuota con `orquesta-cuota` y frena con 5 horas al 85 % o más, o con 7 días al 80 % o más.
+- En modo mixto, la implementación usa la cuota de Codex mientras le sobre (más abajo, en «Modo mixto con Codex»).
 
 ## Requisitos
 
 - Claude Code 2.1.292 o más reciente.
 - `git`, `python3` y `bash`.
-- Opcionales: `gh` (la limpieza detecta PR fusionados con squash; `tareas` y `espera_ci` lo usan para los PR y el CI), `lsof` (sin él la limpieza no borra ningún worktree y `tareas` no sabe qué worktrees están en uso), `docker` (limpia contenedores y volúmenes etiquetados) y `zsh` (para los comandos de terminal: `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria` y `espera_ci`).
+- Opcionales: `gh` (la limpieza detecta PR fusionados con squash; `tareas` y `espera_ci` lo usan para los PR y el CI, y las métricas para el primer CI de cada PR), `lsof` (sin él la limpieza no borra ningún worktree y `tareas` no sabe qué worktrees están en uso), `docker` (limpia contenedores y volúmenes etiquetados), `zsh` (para los comandos de terminal: `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria`, `metricas` y `espera_ci`) y `codex` (Codex CLI 0.174 o más reciente, con sesión iniciada, para el modo mixto).
 
 ## Instalación
 
@@ -65,7 +67,8 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 | `espera_ci <pr> [--sha <sha>] [--intervalo s] [--max-min m]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas y 2 si se acabó el tiempo. Es lo que usa `orquesta:tarea` para esperar el CI. |
 | `gasto [--desde 7d\|AAAA-MM-DD] [--proyecto <texto>] [--todas] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. |
 | `memoria estado`, `memoria unir <cuenta-origen> <cuenta-central> [--simulacro]`, `memoria enlazar` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
-| `cuota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta. El `*` marca la actual. Lee lo que guarda la barra de estado. |
+| `cuota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado) y la cuota de cada cuenta de Codex. |
+| `metricas informe [--desde 30d] [--json]` | Terminal. Ahorro y calidad medidos por implementador, Sonnet o Codex. Más abajo, en «Modo mixto con Codex». |
 | `limpiar [--simulacro] [--remotas]` | Terminal. Corre la limpieza a mano. Con `--remotas` también borra en origin las ramas con PR fusionado. |
 | `/orquesta:tarea <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
 | `/orquesta:a-fondo` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
@@ -76,8 +79,8 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 
 - **Reglas.** Al abrir una sesión (y en `/clear` y al compactar), un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
 - **Guardia.** Bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. En un repo donde se trabaja directo: `git config orquesta.directo true`.
-- **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `configurar` dejó en `<cuenta>/orquesta/` (barra, cuota, limpieza, el tablero, el traspaso, el gasto, la memoria, la espera del CI y las funciones de zsh), y el `Explore` de la cuenta mientras no lo hayas modificado.
-- **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `cuota` y `tarea`.
+- **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `configurar` dejó en `<cuenta>/orquesta/` (barra, cuota, limpieza, el tablero, el traspaso, el gasto, la memoria, las métricas, la espera del CI, las bibliotecas que usan y las funciones de zsh), y el `Explore` de la cuenta mientras no lo hayas modificado.
+- **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR; en modo mixto, también la cuota de Codex. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `cuota` y `tarea`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `memoria unir`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.limpieza true` (o con `/orquesta:configurar --limpieza-automatica`), y en un repo se apaga con `git config orquesta.limpieza false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`limpiar`) corre siempre.
 
@@ -85,6 +88,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige el
 
 - Worktrees cuya rama tiene el PR fusionado, junto con su rama y los contenedores y volúmenes de Docker con la etiqueta `orquesta.worktree=<nombre>`.
 - Ramas locales sin worktree con PR fusionado o ya contenidas en la rama por defecto.
+- Worktrees de comparación (`<tarea>--codex`) cuya tarea ya no existe, si Codex no está corriendo en ellos.
 - Con `--remotas`, a mano, las ramas de origin con PR fusionado y sin PR abierto.
 - Adelanta (solo `--ff-only`) el checkout principal si está en la rama por defecto. Si ahí corre un servidor de desarrollo, va a recargar con el código nuevo.
 
@@ -118,6 +122,53 @@ Cada cuenta guarda la memoria de un proyecto por separado, así que lo que una s
 - `memoria enlazar` enlaza a la central los proyectos que todavía no lo están.
 
 Una vez que se unió, cada sesión nueva (solo al abrir, no en `/clear` ni al compactar) corre `memoria enlazar --silencioso` en segundo plano si existe `<cuenta>/orquesta/memoria-central`; así los proyectos nuevos quedan enlazados solos.
+
+## Modo mixto con Codex
+
+Con `git config --global orquesta.modo mixto`, Codex puede implementar en lugar de Sonnet. Opus sigue dirigiendo, revisando e integrando, y las lecturas siguen en Haiku: una consulta trivial a Codex ya cuesta unos 26.000 tokens y varios segundos de arranque. Por defecto el modo es `claude` y nada cambia.
+
+**Reparto.** Antes de delegar una implementación, el director corre `orquesta-cuota --recomendar <clase>`:
+
+- `codex` si alguna cuenta de Codex tiene más cuota libre que la reserva (`orquesta.codexReserva`, 20 % por defecto), que queda para tu uso directo de Codex. Elige la cuenta con más cuota libre y, si empatan, la que se reinicia antes. Una ventana ya vencida cuenta como libre.
+- `comparar` en lugar de `codex` mientras `orquesta.comparar` sea mayor que 0 (más abajo).
+- `claude` si no hay Codex, no hay sesión o todas las cuentas están bajo la reserva.
+
+| Fila de la tabla | Sonnet | Codex |
+|---|---|---|
+| Cambio mecánico | medium | medium |
+| Implementación normal | high | high |
+| Implementación difícil | max | xhigh |
+
+El modelo es el de `orquesta.codexModelo` o, si no está, el del `config.toml` de la cuenta.
+
+**Cuentas de Codex.** `~/.codex` y cada `~/.codex-<etiqueta>` con sesión iniciada, o las rutas de `ORQUESTA_CODEX_CUENTAS` (o de `orquesta.codexCuentas`) separadas por `:`. Para sumar una: `CODEX_HOME=~/.codex-2 codex login`.
+
+**`orquesta-codex`.** Corre `codex exec` en el worktree de la tarea, en segundo plano:
+
+- con las reglas del implementador más el encargo, que recibe por stdin (`--encargo -`) o de un archivo;
+- con `--ignore-user-config`: sin tus servidores MCP ni tus ajustes de Codex, con el modelo y el esfuerzo que fija Orquesta;
+- en un entorno aislado que solo escribe en el worktree, con red y sin pedir aprobaciones;
+- con un tope de 40 minutos (`--tiempo-max`).
+
+No commitea ni hace push: el entorno no le deja escribir en `.git`, y el director integra. Como tampoco escribe fuera del worktree, el director deja instaladas las dependencias antes de lanzarlo, o usa `--preparar "<comando>"`. Las correcciones retoman la misma sesión con `--continuar "<qué corregir>"`.
+
+**Cuando se acaba la cuota.**
+
+- **Una cuenta de Codex:** `orquesta-codex` copia el registro de la sesión a otra cuenta de Codex con cuota y la retoma ahí, con el mismo modelo y esfuerzo. Si no puede retomarla, empieza de nuevo en esa cuenta sobre lo que ya quedó en el worktree.
+- **Todas las cuentas de Codex:** sale con 3 e indica con qué seguir: Sonnet con el esfuerzo equivalente (medium, high o max).
+- **Claude, en modo mixto:** con 5 horas al 85 % o 7 días al 80 %, la recomendación pasa a Codex aunque esté bajo la reserva. Si Sonnet se corta por un límite, el director sigue con Codex.
+- **La cuenta del director:** a eso no lo puede resolver solo, porque la sesión que dirige es la que se detiene. Avisa al 95 % y `tarea --traspasar` lleva la conversación entera a otra cuenta de Claude.
+
+**Métricas.** Se guardan en `~/.local/share/orquesta/` (o en `ORQUESTA_DATOS`) y nunca salen de la máquina:
+
+- `orquesta-metricas verificar -- <comando>`: el director verifica así con cualquier implementador. Devuelve el código del comando y anota si pasó al primer intento.
+- `orquesta-metricas cerrar …`: al cerrar una tarea delegada anota la clase, quién implementó, las rondas de corrección y los hallazgos de la revisión. El resultado del primer CI lo saca de `gh`.
+- `metricas informe [--desde 30d] [--json]`, en la terminal, reúne:
+  - **ahorro:** tokens de Claude por tarea (director e implementador, de las conversaciones de todas las cuentas), tokens y cuota de Codex por tarea, tokens de Sonnet evitados y el pico semanal de cuota de cada cuenta de Claude;
+  - **calidad**, por implementador y clase: verificación al primer intento, rondas, hallazgos y CI al primer intento;
+  - el tamaño de la muestra de cada cifra, con un aviso cuando es chica para concluir.
+
+**Comparación pareada.** Para decidir con datos, `git config --global orquesta.comparar 6`: las próximas 6 implementaciones las hacen Sonnet y Codex a la vez, con el mismo encargo. Codex trabaja en `<worktree>--codex`. El director verifica los dos con los mismos comandos, revisa los dos diffs y se queda con el mejor: `orquesta-codex --adoptar` trae el de Codex y guarda el de Sonnet en un respaldo. El cierre anota el ganador, borra el worktree de Codex y descuenta una comparación. El informe compara cada par: verificación, hallazgos, tokens y minutos.
 
 ## Preparar un proyecto
 
@@ -156,6 +207,12 @@ Cada persona sigue corriendo `/orquesta:configurar` en su cuenta.
 | Modo de permisos de `tarea` | `ORQUESTA_PERMISOS`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |
 | Modelo de `tarea` | `ORQUESTA_MODELO`, `opus` por defecto |
 | Cuántos PR consulta la limpieza (y `tareas`) | `ORQUESTA_LIMITE_PR`: 300 por defecto, 2000 con `--remotas` en la limpieza |
+| Modo mixto con Codex | `git config --global orquesta.modo mixto`; `claude` por defecto |
+| Cuota de Codex que queda para tu uso directo | `orquesta.codexReserva`, 20 por defecto |
+| Modelo de Codex | `orquesta.codexModelo`; si no, el del `config.toml` de la cuenta |
+| Cuentas de Codex | `ORQUESTA_CODEX_CUENTAS` u `orquesta.codexCuentas`, rutas separadas por `:` |
+| Comparaciones pareadas pendientes | `orquesta.comparar`, 0 por defecto |
+| Dónde se guardan las métricas | `ORQUESTA_DATOS`, `~/.local/share/orquesta` por defecto |
 
 ## Actualizar y desinstalar
 
@@ -176,7 +233,8 @@ claude plugin uninstall orquesta
 - Un `CLAUDE.md` dentro de un plugin no se carga. Las reglas llegan por un hook de SessionStart, con tope de 10.000 caracteres.
 - Los comandos de `bin/` entran al PATH del Bash de Claude, no al de tu terminal. Por eso `configurar` deja una copia estable en `<cuenta>/orquesta/` y la carga desde el `.zshrc`.
 - Los agentes de un plugin ignoran `permissionMode`, `hooks`, `mcpServers` e `initialPrompt`.
-- Probado en macOS con Claude Code 2.1.337.
+- Codex trabaja en un entorno aislado que no escribe fuera del worktree: ni en `.git` ni en las cachés de paquetes. Las dependencias se instalan antes de lanzarlo.
+- Probado en macOS con Claude Code 2.1.337 y Codex CLI 0.174.
 
 ## Desarrollo
 

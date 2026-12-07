@@ -40,3 +40,5 @@ Base `high`. Ante un pedido complejo o riesgoso, invoca la skill `orquesta:a-fon
 ## Cuota
 
 Antes de lanzar agentes en paralelo corre `orquesta-cuota`; la línea con `*` es esta cuenta. Con 5 h al 85 % o más, no lances agentes nuevos. Con 7 d al 80 % o más, menos paralelismo y la fila más barata que alcance.
+
+Si esta cuenta llega a 5 h o 7 d al 95 %, avísale al usuario antes de seguir: `tarea --traspasar <nombre>` lleva esta conversación a la cuenta con más cuota, sin perderla.

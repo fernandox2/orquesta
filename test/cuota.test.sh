@@ -192,7 +192,7 @@ c = json.load(open(sys.argv[1]))
 print(sorted(c), c["five_hour"], c["seven_day"], abs(c["actualizado"] - time.time()) < 60)
 ' "$cache")"
 comprobar "caché escrita en CLAUDE_CONFIG_DIR" \
-  "['actualizado', 'five_hour', 'seven_day'] {'used_percentage': 72, 'resets_at': $EN_UNA_HORA} {'used_percentage': 90, 'resets_at': $EN_DOS_DIAS} True" \
+  "['actualizado', 'five_hour', 'historial', 'seven_day'] {'used_percentage': 72, 'resets_at': $EN_UNA_HORA} {'used_percentage': 90, 'resets_at': $EN_DOS_DIAS} True" \
   "$resumen"
 comprobar "sin archivos temporales sobrantes" "orquesta-cuota.json" "$(ls -A "$CUENTA2")"
 comprobar "la cuota guardada alimenta a cuota" "* cuenta2   5h 72% (↻ $(hora_de "$EN_UNA_HORA")) · 7d 90% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" \
@@ -201,7 +201,7 @@ comprobar "la cuota guardada alimenta a cuota" "* cuenta2   5h 72% (↻ $(hora_d
 rm -f "$cache"
 entrada='{"rate_limits":{"seven_day":{"used_percentage":30}}}'
 comprobar "solo ventana de 7d" "7d 30%" "$(barra "$entrada")"
-comprobar "caché con solo la ventana presente" "['actualizado', 'seven_day']" \
+comprobar "caché con solo la ventana presente" "['actualizado', 'historial', 'seven_day']" \
   "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$cache")"
 
 rm -f "$cache"
@@ -225,6 +225,411 @@ comprobar "workspace.git_worktree antes del directorio" "otro-worktree (rama-pru
 unset CLAUDE_CONFIG_DIR
 comprobar "sin CLAUDE_CONFIG_DIR escribe en ~/.claude" "orquesta-cuota.json" \
   "$(mkdir -p "$HOME/.claude"; barra '{"rate_limits":{"five_hour":{"used_percentage":5}}}' >/dev/null; ls "$HOME/.claude")"
+
+mkdir -p "$TMP/cwd"
+cd "$TMP/cwd" || exit 1
+export GIT_CONFIG_GLOBAL="$TMP/gitconfig"
+export GIT_CONFIG_SYSTEM=/dev/null
+: >"$GIT_CONFIG_GLOBAL"
+export ORQUESTA_DATOS="$TMP/datos"
+
+CODEX1="$TMP/codex/.codex"
+CODEX2="$TMP/codex/.codex-2"
+CODEX3="$TMP/codex/.codex-3"
+export ORQUESTA_CODEX_CUENTAS="$CODEX1:$CODEX2"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/falso/codex"
+chmod +x "$TMP/falso/codex"
+
+contiene() {
+  local descripcion="$1" texto="$2" fragmento="$3"
+  case "$texto" in
+    *"$fragmento"*) echo "ok   $descripcion" ;;
+    *) echo "FALLA $descripcion (no contiene: $fragmento)"; fallos=$((fallos + 1)) ;;
+  esac
+}
+
+no_contiene() {
+  local descripcion="$1" texto="$2" fragmento="$3"
+  case "$texto" in
+    *"$fragmento"*) echo "FALLA $descripcion (contiene: $fragmento)"; fallos=$((fallos + 1)) ;;
+    *) echo "ok   $descripcion" ;;
+  esac
+}
+
+ventana_codex() {
+  printf '{"used_percent":%s,"window_minutes":%s,"resets_at":%s}' "$1" "$2" "$3"
+}
+
+escribir_codex() {
+  local home="$1" principal="$2" secundaria="${3:-null}"
+  rm -rf "$home/sessions"
+  mkdir -p "$home/sessions/2026/01/01"
+  echo '{}' >"$home/auth.json"
+  printf '{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":%s,"secondary":%s,"plan_type":"pro"}}}\n' \
+    "$principal" "$secundaria" >"$home/sessions/2026/01/01/rollout-2026-01-01T00-00-00-id.jsonl"
+}
+
+git_global() {
+  git config --file "$GIT_CONFIG_GLOBAL" "$@"
+}
+
+recomendar() {
+  "$CUOTA" --recomendar "$1"
+}
+
+listar_con_tres_cuentas_de_codex() {
+  ORQUESTA_CODEX_CUENTAS="$CODEX1:$CODEX2:$CODEX3" "$CUOTA"
+}
+
+limpiar_cuentas
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 10 300 "$EN_UNA_HORA")" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
+mkdir -p "$CODEX3"
+echo '{}' >"$CODEX3/auth.json"
+esperado="$(printf '  cuenta1   sin datos\n  cuenta2   sin datos\n  cuenta3   sin datos\n  codex     7d 26%% (↻ %s)\n  codex-2   5h 10%% (↻ %s) · 7d 40%% (↻ %s)\n  codex-3   sin datos' \
+  "$(dia_y_hora_de "$EN_DOS_DIAS")" "$(hora_de "$EN_UNA_HORA")" "$(dia_y_hora_de "$EN_DOS_DIAS")")"
+comprobar "las cuentas de Codex van tras las de Claude, sin marca" "$esperado" "$(listar_con_tres_cuentas_de_codex)"
+
+escribir_codex "$CODEX1" "$(ventana_codex 95 10080 "$PASADO")"
+comprobar "una ventana de Codex ya reiniciada cuenta como 0 y no muestra reinicio" "  codex     7d 0%" "$(listar_con_tres_cuentas_de_codex | sed -n 4p)"
+escribir_codex "$CODEX1" "$(ventana_codex 5 60 "$EN_UNA_HORA")"
+comprobar "una ventana de otra duración se nombra en minutos y sin día" "  codex     60min 5% (↻ $(hora_de "$EN_UNA_HORA"))" "$(listar_con_tres_cuentas_de_codex | sed -n 4p)"
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+comprobar "sin modo mixto no hay línea de modo" "6" "$(listar_con_tres_cuentas_de_codex | wc -l | tr -d ' ')"
+git_global orquesta.modo mixto
+comprobar "en modo mixto la última línea resume reserva y comparaciones" "modo mixto · reserva 20% · comparaciones pendientes 0" "$(listar_con_tres_cuentas_de_codex | tail -n 1)"
+git_global orquesta.codexReserva 35
+git_global orquesta.comparar 3
+comprobar "el resumen refleja la reserva y las comparaciones configuradas" "modo mixto · reserva 35% · comparaciones pendientes 3" "$(listar_con_tres_cuentas_de_codex | tail -n 1)"
+git_global --unset orquesta.codexReserva
+git_global --unset orquesta.comparar
+git_global --unset orquesta.modo
+
+mkdir -p "$TMP/sin-cuentas"
+comprobar "sin cuentas de Codex la lista queda como antes" "3" "$(ORQUESTA_CODEX_CUENTAS="$TMP/sin-cuentas" "$CUOTA" | wc -l | tr -d ' ')"
+
+registro_con_limites() {
+  local home="$1" dia="$2" id="$3" limites="$4"
+  mkdir -p "$home/sessions/$dia"
+  echo '{}' >"$home/auth.json"
+  printf '{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":%s}}\n' \
+    "$limites" >"$home/sessions/$dia/rollout-2026-01-01T00-00-00-$id.jsonl"
+}
+
+LIMITES_44="{\"primary\":$(ventana_codex 44 10080 "$EN_DOS_DIAS"),\"secondary\":null,\"plan_type\":\"pro\"}"
+HOME_GRANDE="$TMP/codex-grande/.codex"
+mkdir -p "$HOME_GRANDE/sessions/2026/01/01"
+echo '{}' >"$HOME_GRANDE/auth.json"
+python3 -B -c '
+import json, sys
+ruta, limites = sys.argv[1], json.loads(sys.argv[2])
+with open(ruta, "w") as archivo:
+    archivo.write(json.dumps({"timestamp": "2026-01-01T00:00:00.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": limites}}) + "\n")
+    relleno = json.dumps({"timestamp": "2026-01-01T00:00:01.000Z", "type": "response_item", "payload": {"type": "message", "text": "x" * 1000}}) + "\n"
+    for _ in range(700):
+        archivo.write(relleno)
+    archivo.write(json.dumps({"type": "response_item", "payload": {"text": "y" * 600000}}) + "\n")
+    archivo.write(json.dumps({"timestamp": "2026-01-01T00:00:02.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": None}}) + "\n")
+' "$HOME_GRANDE/sessions/2026/01/01/rollout-2026-01-01T00-00-00-grande.jsonl" "$LIMITES_44"
+comprobar "lee la cuota al principio de un registro de más de un megabyte, saltando líneas enormes" \
+  "  codex     7d 44% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" "$(ORQUESTA_CODEX_CUENTAS="$HOME_GRANDE" "$CUOTA" | grep '^  codex ')"
+
+HOME_VARIOS="$TMP/codex-varios/.codex"
+registro_con_limites "$HOME_VARIOS" 2026/01/15 antiguo "$LIMITES_44"
+for dia in 02 03 04 05; do
+  registro_con_limites "$HOME_VARIOS" "2026/02/$dia" "nulo-$dia" null
+done
+comprobar "busca hacia atrás hasta en 5 registros: el quinto todavía cuenta" "  codex     7d 44% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" \
+  "$(ORQUESTA_CODEX_CUENTAS="$HOME_VARIOS" "$CUOTA" | grep '^  codex ')"
+registro_con_limites "$HOME_VARIOS" 2026/02/06 nulo-06 null
+comprobar "más allá de 5 registros no sigue buscando" "  codex     sin datos" "$(ORQUESTA_CODEX_CUENTAS="$HOME_VARIOS" "$CUOTA" | grep '^  codex ')"
+registro_con_limites "$HOME_VARIOS" 2026/03/01 reciente "{\"primary\":$(ventana_codex 12 10080 "$EN_DOS_DIAS"),\"secondary\":null}"
+comprobar "el registro más nuevo manda sobre los antiguos" "  codex     7d 12% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" \
+  "$(ORQUESTA_CODEX_CUENTAS="$HOME_VARIOS" "$CUOTA" | grep '^  codex ')"
+
+HOME_DESCUBRIR="$TMP/home-descubrir"
+mkdir -p "$HOME_DESCUBRIR/.codex" "$HOME_DESCUBRIR/.codex-2" "$HOME_DESCUBRIR/.codex-sin-auth"
+echo '{}' >"$HOME_DESCUBRIR/.codex/auth.json"
+echo '{}' >"$HOME_DESCUBRIR/.codex-2/auth.json"
+listar_codex_en() {
+  env -u ORQUESTA_CODEX_CUENTAS HOME="$HOME_DESCUBRIR" ORQUESTA_CUENTAS="$CUENTA1" "$CUOTA" | tail -n +2
+}
+comprobar "sin configuración busca ~/.codex y ~/.codex-* con auth.json" "  codex     sin datos
+  codex-2   sin datos" "$(listar_codex_en)"
+git_global orquesta.codexCuentas "$HOME_DESCUBRIR/.codex-2"
+comprobar "orquesta.codexCuentas manda sobre la búsqueda en HOME" "  codex-2   sin datos" "$(listar_codex_en)"
+comprobar "ORQUESTA_CODEX_CUENTAS manda sobre orquesta.codexCuentas" "  codex     sin datos" \
+  "$(HOME="$HOME_DESCUBRIR" ORQUESTA_CODEX_CUENTAS="$HOME_DESCUBRIR/.codex" ORQUESTA_CUENTAS="$CUENTA1" "$CUOTA" | tail -n +2)"
+git_global --unset orquesta.codexCuentas
+
+: >"$REGISTRO_DE_SESIONES"
+comprobar "--recomendar en modo claude" 'claude motivo="orquesta.modo no es mixto"' "$(recomendar normal)"
+comprobar "--recomendar sale con 0" "0" "$("$CUOTA" --recomendar normal >/dev/null; echo $?)"
+git_global orquesta.modo mixto
+comprobar "mixto con cuota libre recomienda la cuenta con más libre" "codex cuenta=codex modelo=predeterminado esfuerzo=high libre=74%" "$(recomendar normal)"
+printf 'model = "gpt-de-config"\n' >"$CODEX1/config.toml"
+comprobar "el modelo sale del config.toml de la cuenta" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%" "$(recomendar normal)"
+git_global orquesta.codexModelo gpt-forzado
+comprobar "orquesta.codexModelo manda sobre el config.toml" "codex cuenta=codex modelo=gpt-forzado esfuerzo=high libre=74%" "$(recomendar normal)"
+git_global --unset orquesta.codexModelo
+comprobar "mecánico es medium (acepta tilde)" "codex cuenta=codex modelo=gpt-de-config esfuerzo=medium libre=74%" "$(recomendar mecánico)"
+comprobar "mecanico es medium" "codex cuenta=codex modelo=gpt-de-config esfuerzo=medium libre=74%" "$(recomendar mecanico)"
+comprobar "difícil es xhigh (acepta tilde)" "codex cuenta=codex modelo=gpt-de-config esfuerzo=xhigh libre=74%" "$(recomendar difícil)"
+comprobar "dificil es xhigh" "codex cuenta=codex modelo=gpt-de-config esfuerzo=xhigh libre=74%" "$(recomendar dificil)"
+comprobar "--recomendar no consulta la sesión de Claude" "" "$(cat "$REGISTRO_DE_SESIONES")"
+
+git_global orquesta.comparar 2
+comprobar "con comparaciones pendientes recomienda comparar" "comparar cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%" "$(recomendar normal)"
+git_global orquesta.comparar 0
+comprobar "sin comparaciones pendientes vuelve a codex" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%" "$(recomendar normal)"
+git_global --unset orquesta.comparar
+
+escribir_codex "$CODEX1" "$(ventana_codex 90 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 85 10080 "$EN_DOS_DIAS")"
+comprobar "bajo la reserva recomienda claude con el libre en el motivo" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' "$(recomendar normal)"
+git_global orquesta.codexReserva 10
+comprobar "la reserva es estricta: solo cuentas con más libre que ella" "codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15%" "$(recomendar normal)"
+git_global orquesta.codexReserva 15
+comprobar "libre igual a la reserva no alcanza" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 15%"' "$(recomendar normal)"
+git_global --unset orquesta.codexReserva
+
+escribir_codex "$CODEX1" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 40 10080 "$EN_UNA_HORA")"
+comprobar "con el mismo libre gana la que se reinicia antes" "codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=60%" "$(recomendar normal)"
+escribir_codex "$CODEX1" "$(ventana_codex 40 10080 "$EN_UNA_HORA")"
+escribir_codex "$CODEX2" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
+comprobar "el desempate por reinicio no depende del orden" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=60%" "$(recomendar normal)"
+escribir_codex "$CODEX1" "$(ventana_codex 95 10080 "$PASADO")"
+escribir_codex "$CODEX2" "$(ventana_codex 50 10080 "$EN_DOS_DIAS")"
+comprobar "una ventana vencida cuenta como libre" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=100%" "$(recomendar normal)"
+escribir_codex "$CODEX1" "$(ventana_codex 10 300 "$EN_UNA_HORA")" "$(ventana_codex 70 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 50 10080 "$EN_DOS_DIAS")"
+comprobar "la ventana más usada de la cuenta manda sobre las demás" "codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=50%" "$(recomendar normal)"
+
+mkdir -p "$TMP/herramientas"
+ln -sf "$(command -v python3)" "$TMP/herramientas/python3"
+ln -sf "$(command -v git)" "$TMP/herramientas/git"
+comprobar "sin codex en el PATH recomienda claude" 'claude motivo="codex no está instalado"' "$(env PATH="$TMP/herramientas:/usr/bin:/bin" "$CUOTA" --recomendar normal)"
+comprobar "sin cuentas de Codex con sesión recomienda claude" 'claude motivo="no hay cuentas de Codex con sesión iniciada"' "$(ORQUESTA_CODEX_CUENTAS="$TMP/sin-cuentas" recomendar normal)"
+git_global --unset orquesta.modo
+comprobar "volver a modo claude desactiva la recomendación" 'claude motivo="orquesta.modo no es mixto"' "$(recomendar normal)"
+
+recomendar_con_claude() {
+  CLAUDE_CONFIG_DIR="$CUENTA2" "$CUOTA" --recomendar "$1"
+}
+
+git_global orquesta.modo mixto
+limpiar_cuentas
+escribir_codex "$CODEX1" "$(ventana_codex 90 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 85 10080 "$EN_DOS_DIAS")"
+escribir_cuota "$CUENTA2" 50 "$EN_UNA_HORA" 50 "$EN_DOS_DIAS"
+comprobar "Claude con cuota y Codex bajo la reserva: claude, como siempre" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' "$(recomendar_con_claude normal)"
+escribir_cuota "$CUENTA2" 85 "$EN_UNA_HORA" 10 "$EN_DOS_DIAS"
+comprobar "Claude con 5 h al 85% y Codex bajo la reserva: codex, con el motivo" \
+  'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+escribir_cuota "$CUENTA2" 84 "$EN_UNA_HORA" 79 "$EN_DOS_DIAS"
+comprobar "5 h al 84% y 7 d al 79% todavía no es el límite" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' "$(recomendar_con_claude normal)"
+escribir_cuota "$CUENTA2" 10 "$EN_UNA_HORA" 80 "$EN_DOS_DIAS"
+comprobar "7 d al 80% es el límite" 'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+escribir_cuota "$CUENTA2" 95 "$PASADO" 90 "$PASADO"
+comprobar "ventanas de Claude ya reiniciadas no cuentan" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' "$(recomendar_con_claude normal)"
+escribir_cuota "$CUENTA2" 95 "$PASADO" 80 "$EN_DOS_DIAS"
+comprobar "la ventana vencida no tapa a la vigente" 'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+rm -f "$CUENTA2/orquesta-cuota.json"
+comprobar "sin datos de cuota de Claude no se asume el límite" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' "$(recomendar_con_claude normal)"
+
+escribir_cuota "$CUENTA2" 90 "$EN_UNA_HORA" 10 "$EN_DOS_DIAS"
+escribir_codex "$CODEX1" "$(ventana_codex 88 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 92 10080 "$EN_DOS_DIAS")"
+comprobar "con Claude al límite elige la cuenta de Codex con más libre" 'codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=12% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+escribir_codex "$CODEX1" "$(ventana_codex 98 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 95 10080 "$EN_DOS_DIAS")"
+comprobar "con Claude al límite basta 5% libre en Codex" 'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=5% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+escribir_codex "$CODEX2" "$(ventana_codex 96 10080 "$EN_DOS_DIAS")"
+comprobar "con menos de 5% libre en Codex y Claude al límite: claude, con el motivo de ambos" 'claude motivo="claude y codex al límite"' "$(recomendar_con_claude normal)"
+comprobar "el motivo de ambos al límite sale también con la salida 0" "0" "$(CLAUDE_CONFIG_DIR="$CUENTA2" "$CUOTA" --recomendar normal >/dev/null; echo $?)"
+
+escribir_codex "$CODEX2" "$(ventana_codex 85 10080 "$EN_DOS_DIAS")"
+git_global orquesta.comparar 2
+comprobar "con Claude al límite nunca se recomienda comparar" 'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15% motivo="claude al límite"' "$(recomendar_con_claude normal)"
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+comprobar "con Codex sobre la reserva se compara aunque Claude esté al límite, sin motivo" 'comparar cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%' "$(recomendar_con_claude normal)"
+git_global --unset orquesta.comparar
+comprobar "con Codex sobre la reserva se recomienda codex aunque Claude esté al límite, sin motivo" 'codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%' "$(recomendar_con_claude normal)"
+
+escribir_codex "$CODEX1" "$(ventana_codex 90 10080 "$EN_DOS_DIAS")"
+comprobar "la cuota de Claude es la de CLAUDE_CONFIG_DIR" 'claude motivo="Codex tiene 15% libre, bajo la reserva de 20%"' \
+  "$(CLAUDE_CONFIG_DIR="$CUENTA3" "$CUOTA" --recomendar normal)"
+mkdir -p "$HOME/.claude"
+escribir_cuota "$HOME/.claude" 90 "$EN_UNA_HORA" 10 "$EN_DOS_DIAS"
+comprobar "sin CLAUDE_CONFIG_DIR la cuota de Claude es la de ~/.claude" 'codex cuenta=codex-2 modelo=predeterminado esfuerzo=high libre=15% motivo="claude al límite"' "$("$CUOTA" --recomendar normal)"
+rm -f "$HOME/.claude/orquesta-cuota.json"
+comprobar "con Claude al límite pero sin codex en el PATH sigue siendo claude" 'claude motivo="codex no está instalado"' \
+  "$(CLAUDE_CONFIG_DIR="$CUENTA2" env PATH="$TMP/herramientas:/usr/bin:/bin" "$CUOTA" --recomendar normal)"
+git_global --unset orquesta.modo
+comprobar "con Claude al límite pero en modo claude no cambia nada" 'claude motivo="orquesta.modo no es mixto"' "$(recomendar_con_claude normal)"
+
+comprobar "clase inválida sale con 64" "64" "$("$CUOTA" --recomendar enorme >/dev/null 2>&1; echo $?)"
+comprobar "clase ausente sale con 64" "64" "$("$CUOTA" --recomendar >/dev/null 2>&1; echo $?)"
+comprobar "clase de más sale con 64" "64" "$("$CUOTA" --recomendar normal dificil >/dev/null 2>&1; echo $?)"
+comprobar "el uso va por stderr" "" "$("$CUOTA" --recomendar enorme 2>/dev/null)"
+contiene "el uso nombra --recomendar" "$("$CUOTA" --recomendar enorme 2>&1 >/dev/null)" "--recomendar <mecanico|normal|dificil>"
+
+lineas_de_historial() {
+  python3 -c '
+import json, sys
+try:
+    lineas = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError:
+    lineas = []
+print(len([l for l in lineas if l.strip()]))' "$ORQUESTA_DATOS/cuota.jsonl"
+}
+
+campo_de_historial() {
+  python3 -c '
+import json, sys
+lineas = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+d = lineas[int(sys.argv[2])]
+print(eval(sys.argv[3], {"d": d}))' "$ORQUESTA_DATOS/cuota.jsonl" "$1" "$2"
+}
+
+envejecer_historial() {
+  python3 -c '
+import json, sys
+ruta = sys.argv[1]
+datos = json.load(open(ruta))
+datos["historial"]["en"] -= int(sys.argv[2])
+json.dump(datos, open(ruta, "w"))' "$1/orquesta-cuota.json" "$2"
+}
+
+limpiar_cuentas
+rm -rf "$ORQUESTA_DATOS"
+export CLAUDE_CONFIG_DIR="$CUENTA2"
+entrada_de_cuota() {
+  printf '{"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' \
+    "$1" "$EN_UNA_HORA" "$2" "$EN_DOS_DIAS"
+}
+barra "$(entrada_de_cuota 72 90)" >/dev/null
+comprobar "la primera lectura abre el historial" "1" "$(lineas_de_historial)"
+comprobar "la línea lleva versión, plataforma y cuenta" "1 claude cuenta2" "$(campo_de_historial 0 'str(d["v"]) + " " + d["plataforma"] + " " + d["cuenta"]')"
+comprobar "la línea lleva las ventanas con su uso y reinicio" "{'five_hour': {'used_percentage': 72, 'resets_at': $EN_UNA_HORA}, 'seven_day': {'used_percentage': 90, 'resets_at': $EN_DOS_DIAS}}" "$(campo_de_historial 0 'd["ventanas"]')"
+comprobar "la línea lleva la hora en UTC con Z" "si" "$(campo_de_historial 0 '"si" if __import__("re").fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", d["ts"]) else "no"')"
+comprobar "el historial vive en el directorio de datos, no en la cuenta" "orquesta-cuota.json" "$(ls -A "$CUENTA2")"
+barra "$(entrada_de_cuota 72 90)" >/dev/null
+comprobar "sin cambios no agrega líneas" "1" "$(lineas_de_historial)"
+barra "$(entrada_de_cuota 73 90)" >/dev/null
+comprobar "un cambio antes de 10 minutos no agrega líneas" "1" "$(lineas_de_historial)"
+envejecer_historial "$CUENTA2" 585
+barra "$(entrada_de_cuota 73 90)" >/dev/null
+comprobar "a poco menos de 10 minutos todavía no" "1" "$(lineas_de_historial)"
+envejecer_historial "$CUENTA2" 30
+barra "$(entrada_de_cuota 73 90)" >/dev/null
+comprobar "pasados los 10 minutos y con cambios agrega una línea" "2" "$(lineas_de_historial)"
+comprobar "la nueva línea trae el uso nuevo" "73" "$(campo_de_historial 1 'd["ventanas"]["five_hour"]["used_percentage"]')"
+envejecer_historial "$CUENTA2" 700
+barra "$(entrada_de_cuota 73 90)" >/dev/null
+comprobar "pasados los 10 minutos pero sin cambios no agrega líneas" "2" "$(lineas_de_historial)"
+envejecer_historial "$CUENTA2" 700
+barra "$(entrada_de_cuota 5 91)" >/dev/null
+comprobar "un reinicio de ventana también cuenta como cambio" "3" "$(lineas_de_historial)"
+barra '{"model":{"display_name":"Opus"}}' >/dev/null
+comprobar "sin rate_limits no agrega líneas" "3" "$(lineas_de_historial)"
+comprobar "el historial no se lee entero: el estado vive en el caché de la cuenta" "5 91" \
+  "$(python3 -c 'import json,sys; h=json.load(open(sys.argv[1]))["historial"]["ventanas"]; print(h["five_hour"]["used_percentage"], h["seven_day"]["used_percentage"])' "$CUENTA2/orquesta-cuota.json")"
+unset CLAUDE_CONFIG_DIR
+mkdir -p "$HOME/.claude"
+rm -f "$HOME/.claude/orquesta-cuota.json"
+barra "$(entrada_de_cuota 1 2)" >/dev/null
+comprobar "sin CLAUDE_CONFIG_DIR la cuenta es cuenta1" "cuenta1" "$(campo_de_historial 3 'd["cuenta"]')"
+
+limpiar_cuentas
+export CLAUDE_CONFIG_DIR="$CUENTA2"
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 70 10080 "$EN_DOS_DIAS")"
+entrada_con_5h='{"rate_limits":{"five_hour":{"used_percentage":10}}}'
+comprobar "sin modo mixto la barra no muestra Codex" "5h 10%" "$(barra "$entrada_con_5h")"
+comprobar "sin modo mixto no se escribe el caché de Codex" "no" "$([ -e "$CUENTA2/orquesta-codex-cuota.json" ] && echo si || echo no)"
+git_global orquesta.modo mixto
+comprobar "en modo mixto suma el uso de la mejor cuenta de Codex" "5h 10% │ codex 26%" "$(barra "$entrada_con_5h")"
+comprobar "el caché de Codex guarda el uso" "26" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usado"])' "$CUENTA2/orquesta-codex-cuota.json")"
+escribir_codex "$CODEX1" "$(ventana_codex 80 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX2" "$(ventana_codex 72 10080 "$EN_DOS_DIAS")"
+comprobar "durante 60 s la barra usa el caché de Codex" "5h 10% │ codex 26%" "$(barra "$entrada_con_5h")"
+python3 -c '
+import json, sys, time
+ruta = sys.argv[1]
+datos = json.load(open(ruta))
+datos["actualizado"] = time.time() - 61
+json.dump(datos, open(ruta, "w"))' "$CUENTA2/orquesta-codex-cuota.json"
+comprobar "vencido el caché recalcula y colorea como la cuota de Claude (70%)" "5h 10% │ codex ${AMARILLO}72%${REINICIO}" "$(barra "$entrada_con_5h")"
+python3 -c '
+import json, sys, time
+ruta = sys.argv[1]
+datos = json.load(open(ruta))
+datos["actualizado"] = time.time() - 61
+json.dump(datos, open(ruta, "w"))' "$CUENTA2/orquesta-codex-cuota.json"
+escribir_codex "$CODEX2" "$(ventana_codex 90 10080 "$EN_DOS_DIAS")"
+escribir_codex "$CODEX1" "$(ventana_codex 88 10080 "$EN_DOS_DIAS")"
+comprobar "desde 85% se pinta en rojo" "5h 10% │ codex ${ROJO}88%${REINICIO}" "$(barra "$entrada_con_5h")"
+comprobar "sin archivos temporales sobrantes con el caché de Codex" "orquesta-codex-cuota.json
+orquesta-cuota.json" "$(ls -A "$CUENTA2")"
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+comprobar "el segmento va entre la cuota de Claude y el PR" "5h 10% │ codex ${ROJO}88%${REINICIO} │ PR #7" \
+  "$(barra '{"rate_limits":{"five_hour":{"used_percentage":10}},"pr":{"number":7}}')"
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+comprobar "sin cuentas de Codex no hay segmento" "5h 10%" "$(ORQUESTA_CODEX_CUENTAS="$TMP/sin-cuentas" barra "$entrada_con_5h")"
+comprobar "sin cuentas de Codex no se escribe caché" "no" "$([ -e "$CUENTA2/orquesta-codex-cuota.json" ] && echo si || echo no)"
+
+git_global --unset orquesta.modo
+git init -q "$TMP/repo-mixto"
+git -C "$TMP/repo-mixto" config orquesta.modo mixto
+git init -q "$TMP/repo-claude"
+escribir_codex "$CODEX1" "$(ventana_codex 26 10080 "$EN_DOS_DIAS")"
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+entrada_repo_mixto="{\"workspace\":{\"current_dir\":\"$TMP/repo-mixto\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":10}}}"
+entrada_repo_claude="{\"workspace\":{\"current_dir\":\"$TMP/repo-claude\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":10}}}"
+linea_repo_mixto="$(barra "$entrada_repo_mixto")"
+linea_repo_claude="$(barra "$entrada_repo_claude")"
+contiene "el modo se lee en el directorio de la sesión (repo mixto)" "$linea_repo_mixto" "5h 10% │ codex 26%"
+no_contiene "el modo se lee en el directorio de la sesión (repo sin modo)" "$linea_repo_claude" "codex"
+contiene "la línea de un repo sin modo conserva la cuota de Claude" "$linea_repo_claude" "5h 10%"
+git_global orquesta.modo mixto
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+entrada_sin_repo="{\"workspace\":{\"current_dir\":\"$TMP/cwd\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":10}}}"
+contiene "el modo global se aplica aunque el directorio de la sesión no sea un repo" "$(barra "$entrada_sin_repo")" "codex 26%"
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+entrada_sin_directorio="{\"workspace\":{\"current_dir\":\"$TMP/ya-no-existe\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":10}}}"
+contiene "si el directorio de la sesión ya no existe usa el directorio actual" "$(barra "$entrada_sin_directorio")" "codex 26%"
+git_global --unset orquesta.modo
+rm -f "$CUENTA2/orquesta-codex-cuota.json"
+
+CUENTA_ESTABLE="$TMP/.claude-estable"
+mkdir -p "$CUENTA_ESTABLE"
+python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/lib")
+import orquesta_cuenta
+orquesta_cuenta.sincronizar_copia_estable(sys.argv[1], sys.argv[2], True)' "$AQUI/plugin" "$CUENTA_ESTABLE"
+ESTABLE="$CUENTA_ESTABLE/orquesta"
+for relativo in lib/orquesta_codex.py lib/orquesta_cuenta.py lib/orquesta_registro.py bin/orquesta-cuota bin/orquesta-barra; do
+  comprobar "la copia estable lleva $relativo" "" "$(diff "$AQUI/plugin/$relativo" "$ESTABLE/$relativo")"
+done
+git_global orquesta.modo mixto
+rm -rf "$ORQUESTA_DATOS"
+CLAUDE_CONFIG_DIR="$CUENTA_ESTABLE" "$ESTABLE/bin/orquesta-barra" <<<"$entrada_con_5h" >"$TMP/linea-estable"
+comprobar "la barra de la copia estable encuentra lib/ (segmento de Codex)" "5h 10% │ codex 26%" "$(cat "$TMP/linea-estable")"
+comprobar "la barra de la copia estable escribe el historial" "1" "$(lineas_de_historial)"
+comprobar "la copia estable usa la misma etiqueta de cuenta" "estable" "$(campo_de_historial 0 'd["cuenta"]')"
+comprobar "cuota de la copia estable lista las cuentas de Codex" "  codex     7d 26% (↻ $(dia_y_hora_de "$EN_DOS_DIAS"))" "$("$ESTABLE/bin/orquesta-cuota" | grep '^  codex ')"
+comprobar "--recomendar de la copia estable" "codex cuenta=codex modelo=gpt-de-config esfuerzo=high libre=74%" "$("$ESTABLE/bin/orquesta-cuota" --recomendar normal)"
+rm -rf "$ESTABLE/lib"
+rm -f "$CUENTA_ESTABLE/orquesta-codex-cuota.json" "$CUENTA_ESTABLE/orquesta-cuota.json"
+CLAUDE_CONFIG_DIR="$CUENTA_ESTABLE" "$ESTABLE/bin/orquesta-barra" <<<"$entrada_con_5h" >"$TMP/linea-sin-lib" 2>"$TMP/error-sin-lib"
+comprobar "sin lib/ la barra imprime la línea de siempre" "5h 10%" "$(cat "$TMP/linea-sin-lib")"
+comprobar "sin lib/ la barra no avisa por stderr" "" "$(cat "$TMP/error-sin-lib")"
+comprobar "sin lib/ la barra sigue guardando la cuota" "['actualizado', 'five_hour']" "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$CUENTA_ESTABLE/orquesta-cuota.json")"
+git_global --unset orquesta.modo
+unset CLAUDE_CONFIG_DIR
 
 if [ "$fallos" -ne 0 ]; then
   echo "$fallos prueba(s) fallaron"

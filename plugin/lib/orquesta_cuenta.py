@@ -5,23 +5,68 @@ import shutil
 import tempfile
 
 ARCHIVOS_ESTABLES = (
+    # lib antes que bin: un comando que se copia nunca queda sin las bibliotecas que importa
+    "lib/orquesta_codex.py",
+    "lib/orquesta_cuenta.py",
+    "lib/orquesta_registro.py",
+    "lib/orquesta_transcripciones.py",
     "bin/orquesta-barra",
     "bin/orquesta-cuota",
     "bin/orquesta-espera-ci",
     "bin/orquesta-gasto",
     "bin/orquesta-limpiar",
     "bin/orquesta-memoria",
+    "bin/orquesta-metricas",
     "bin/orquesta-tareas",
     "bin/orquesta-traspasar",
     "shell/orquesta.zsh",
 )
 EXPLORE_RELATIVO = "extras/Explore.md"
 CLAVE_SHA_EXPLORE = "explore_sha256"
+LIMITE_CINCO_HORAS = 85
+LIMITE_SIETE_DIAS = 80
 
 
 def cuenta_actual():
     definida = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
     return os.path.abspath(os.path.expanduser(definida))
+
+
+def etiqueta_de(ruta):
+    nombre = os.path.basename(ruta.rstrip("/"))
+    if nombre == ".claude":
+        return "cuenta1"
+    prefijo = ".claude-"
+    return nombre[len(prefijo):] if nombre.startswith(prefijo) else nombre
+
+
+def leer_cuota(ruta):
+    try:
+        with open(os.path.join(ruta, "orquesta-cuota.json")) as archivo:
+            contenido = json.load(archivo)
+    except Exception:
+        return None
+    return contenido if isinstance(contenido, dict) else None
+
+
+def uso_efectivo(ventana, ahora):
+    if not isinstance(ventana, dict):
+        return 0
+    reinicio = ventana.get("resets_at")
+    if isinstance(reinicio, (int, float)) and reinicio <= ahora:
+        return 0
+    porcentaje = ventana.get("used_percentage")
+    return porcentaje if isinstance(porcentaje, (int, float)) else 0
+
+
+def claude_al_limite(ahora):
+    cuota = leer_cuota(cuenta_actual())
+    if cuota is None:
+        return False
+    return (
+        uso_efectivo(cuota.get("five_hour"), ahora) >= LIMITE_CINCO_HORAS
+        or uso_efectivo(cuota.get("seven_day"), ahora) >= LIMITE_SIETE_DIAS
+    )
 
 
 def ruta_estable(cuenta):
