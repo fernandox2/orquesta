@@ -275,7 +275,7 @@ plugin/evals/correr.sh --runs 2 -j 4 --json /ruta/base.json
 python3 plugin/evals/resumen.py /ruta/base.json
 ```
 
-Cada caso corre con y sin el plugin, y el resumen muestra la diferencia (`Δ`). Una pasada con 2 corridas cuesta alrededor de `<pendiente>` USD de cuota. Lo que el entorno de evals no permite, como `EnterWorktree` y el modo plan, se prueba a mano. Más detalle en [`plugin/evals/LEEME.md`](plugin/evals/LEEME.md).
+Cada caso corre con y sin el plugin, y el resumen muestra la diferencia (`Δ`). Una pasada con 2 corridas cuesta alrededor de 12 USD de cuota. Lo que el entorno de evals no permite, como `EnterWorktree` y el modo plan, se prueba a mano. Más detalle en [`plugin/evals/LEEME.md`](plugin/evals/LEEME.md).
 
 ## Licencia
 

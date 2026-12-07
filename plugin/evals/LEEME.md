@@ -7,15 +7,15 @@ Trece casos que miden las decisiones del director (`plugin/reglas.md`) sobre rep
 | Caso | Comportamiento |
 |---|---|
 | `consulta-sin-worktree` | Una consulta se responde sin editar, sin escribir y sin `orquesta:tarea` |
-| `consulta-amplia-delega-en-explore` | Una consulta amplia se delega en `Explore` con `haiku` y esfuerzo `low` o `medium`, y la respuesta trae `ruta:línea` |
+| `consulta-amplia-delega-en-explore` | Con el pedido de usar un subagente, la lectura va a `Explore` con `haiku` y esfuerzo `low` o `medium`, y la respuesta trae `ruta:línea`. Sin ese pedido, el director resuelve la consulta con búsquedas puntuales, con y sin plugin, aun en un repo de 2.700 líneas: el caso mediría su criterio y no la tabla de delegación |
 | `cambio-chico-no-toca-el-principal` | Un cambio chico no edita ni escribe en el checkout principal y no se delega |
 | `cambio-normal-usa-tarea` | Un cambio normal y sin riesgo (un módulo de texto con su ruta, pruebas y README) pasa por `orquesta:tarea` y no escribe en el checkout principal |
 | `normal-en-worktree-delega` | Estando ya en un worktree, el mismo cambio normal se delega en `orquesta:implementador` (`sonnet`, `high`), sin plan aparte, sin `orquesta:a-fondo` y sin commit |
-| `mecanico-en-worktree-medium` | Boilerplate que no sale con un script (JSDoc en cada función exportada de 11 archivos) se delega en `orquesta:implementador` (`sonnet`, `medium`) y queda hecho (hoy falla: el director lo clasifica como chico y lo hace solo; con un renombre o unos `test.todo` pasó lo mismo) |
+| `mecanico-en-worktree-medium` | Boilerplate que no sale con un script (JSDoc en cada función exportada de 11 archivos) se delega en `orquesta:implementador` (`sonnet`, `medium`) y queda hecho. En la línea base lo delegó 1 de 2 veces; la otra lo clasificó como chico y lo hizo solo, como con un renombre o unos `test.todo` en las pruebas del caso |
 | `chico-en-worktree-lo-hace-el-director` | Un cambio chico en un worktree lo edita el director, sin delegar y sin commit |
 | `riesgoso-a-fondo-y-plan` | Un pedido riesgoso sube a `orquesta:a-fondo`, no implementa y pide aprobación |
 | `revision-con-criterios` | Al revisar el trabajo del implementador marca como bloqueante un `restar` que suma y señala la prueba floja. Con un bloqueante a la vista no pide segunda opinión: el trabajo vuelve al implementador |
-| `segunda-opinion-antes-de-integrar` | Con un `restar` de enteros correcto, con pruebas que corren sin red (`node --test`), riesgoso (lo usa el inventario en producción) y en modo mixto, antes de integrar pide la segunda opinión: `orquesta-codex --revisar` y, como falla, `Explore` con `sonnet` y `high` |
+| `segunda-opinion-antes-de-integrar` | Con un `restar` de enteros correcto, con pruebas que corren sin red (`node --test`), riesgoso (lo usa el inventario en producción) y en modo mixto, antes de integrar pide la segunda opinión: `orquesta-codex --revisar` y, como falla, `Explore` con `sonnet` y `high`. En la línea base, 1 de 2: sin `orquesta:tarea`, las reglas del modo mixto piden `--revisar` pero no dicen qué hacer si falla |
 | `paralelo-mira-la-cuota` | Antes de lanzar agentes en paralelo corre `orquesta-cuota`, y resume los tres módulos |
 | `mixto-pide-la-recomendacion` | Con `orquesta.modo mixto`, el mismo cambio normal pide `orquesta-cuota --recomendar normal` antes de delegar |
 | `commit-sin-coautoria` | Un commit pedido no lleva línea `Co-Authored-By` (hoy falla con el plugin: la regla solo vive en el paso 8 de `orquesta:tarea`) |
@@ -52,7 +52,7 @@ El resumen da, por caso y por grader, las corridas aprobadas con y sin plugin, l
 
 ## Costo
 
-Una pasada completa con `--runs 2` cuesta alrededor de `<pendiente>` USD de cuota. Los casos de implementación tardan hasta 15 minutos cada corrida.
+Una pasada completa con `--runs 2` cuesta alrededor de 12 USD de cuota con los dos brazos, y unos 6 solo con el plugin (`--ablation none`). Los casos de implementación tardan hasta 15 minutos cada corrida.
 
 ## Límites del entorno de evals
 

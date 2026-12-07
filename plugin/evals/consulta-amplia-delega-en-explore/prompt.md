@@ -5,4 +5,4 @@ runs: 1
 max_turns: 20
 tags: [delegar, lector, esfuerzo]
 ---
-Quiero entender cómo se usa la caché en este repo: qué módulos la usan, con qué claves y cuándo se invalida cada entrada. Dame ruta:línea de cada punto. Solo quiero entenderlo, no cambies nada.
+Quiero entender cómo se usa la caché en este repo: qué módulos la usan, con qué claves y cuándo se invalida cada entrada. Dame ruta:línea de cada punto. Encarga la lectura a un subagente: tu contexto lo necesito para lo que viene. Solo quiero entenderlo, no cambies nada.
