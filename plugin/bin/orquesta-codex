@@ -55,6 +55,13 @@ INTRODUCCION_DE_REVISION = (
     "Revisa los cambios sin commitear de este worktree "
     "(git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento)"
 )
+LIMITE_DE_DIFF_EN_REVISION = 150_000
+CONSIGNA_DE_REVISION_CON_DIFF = (
+    "Lee solo el diff, esos archivos y la guía del proyecto (AGENTS.md o CLAUDE.md). "
+    "Abre otro archivo únicamente para confirmar un hallazgo concreto; no recorras el repo. "
+    "Cada comando cuenta: junta en uno solo varias lecturas (rangos con sed -n, no archivos enteros), "
+    "recorta las salidas largas y corre las verificaciones que necesites juntas, una sola vez."
+)
 PATRON_DE_REVISION = re.compile(r"revision-(\d+)\.(?:md|jsonl|err)$")
 SEGUNDOS_DE_GRACIA = 10
 SEGUNDOS_DE_ESPERA_DEL_LECTOR = 5
@@ -251,12 +258,86 @@ def instrucciones_de_correccion(correcciones):
     )
 
 
-def instrucciones_de_revision(encargo):
+def leer_diff_acotado(argumentos, destino, restante, exigir_salida):
+    proceso = subprocess.Popen(
+        ["git", *argumentos],
+        cwd=destino,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        salida = proceso.stdout.read(restante + 1)
+        if len(salida) > restante:
+            proceso.kill()
+            return None
+    finally:
+        proceso.stdout.close()
+        proceso.wait()
+    if proceso.returncode != (1 if exigir_salida else 0) or (exigir_salida and not salida):
+        return None
+    return salida
+
+
+def diff_de_revision(destino):
+    try:
+        modificados = separar_rutas(correr_git(["diff", "HEAD", "--name-only", "-z"], destino).stdout)
+        nuevos = separar_rutas(
+            correr_git(["ls-files", "--others", "--exclude-standard", "-z"], destino).stdout
+        )
+    except (Fallo, OSError):
+        return None
+    if any(ruta.endswith("/") for ruta in nuevos):
+        return None
+    partes = []
+    restante = LIMITE_DE_DIFF_EN_REVISION
+    comandos = [(["diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv"], False)]
+    for ruta in nuevos:
+        ruta_segura = "./-" if ruta == "-" else ruta
+        comandos.append(
+            (
+                ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", ruta_segura],
+                True,
+            )
+        )
+    try:
+        for argumentos, exigir_salida in comandos:
+            salida = leer_diff_acotado(argumentos, destino, restante, exigir_salida)
+            if salida is None:
+                return None
+            partes.append(salida)
+            restante -= len(salida)
+    except OSError:
+        return None
+    return modificados + nuevos, b"".join(partes).decode("utf-8", "replace")
+
+
+def cerco_de_diff(diff):
+    rachas = re.findall(r"`+", diff)
+    return "`" * max([3] + [len(racha) + 1 for racha in rachas])
+
+
+def instrucciones_de_revision(encargo, destino):
+    contenido = diff_de_revision(destino)
+    if contenido is None:
+        if encargo:
+            objetivo = f"{INTRODUCCION_DE_REVISION} contra este encargo:\n\n{encargo}"
+        else:
+            objetivo = f"{INTRODUCCION_DE_REVISION} según el objetivo que se desprende del diff."
+        return f"{objetivo}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
+    archivos, diff = contenido
     if encargo:
-        objetivo = f"{INTRODUCCION_DE_REVISION} contra este encargo:\n\n{encargo}"
+        objetivo = f"Revisa este cambio sin commitear contra el encargo:\n\n{encargo}"
     else:
-        objetivo = f"{INTRODUCCION_DE_REVISION} según el objetivo que se desprende del diff."
-    return f"{objetivo}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
+        objetivo = "Revisa este cambio sin commitear según el objetivo que se desprende del diff."
+    lista = "\n".join(f"- {legible(ruta)}" for ruta in archivos)
+    diff = diff.rstrip("\n")
+    cerco = cerco_de_diff(diff)
+    return (
+        f"{objetivo}\n\nArchivos tocados:\n{lista}\n\n"
+        f"Diff completo (git diff HEAD y los archivos nuevos):\n{cerco}diff\n{diff}\n{cerco}\n\n"
+        f"{CONSIGNA_DE_REVISION_CON_DIFF}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
+    )
 
 
 def instrucciones_de_reemplazo(contexto):
@@ -1069,7 +1150,7 @@ def revisar(opciones, identidad):
         "destino": destino,
         "cuenta": cuenta,
         "modelo": codex_lib.modelo_de(cuenta["home"], destino),
-        "instrucciones": instrucciones_de_revision(encargo),
+        "instrucciones": instrucciones_de_revision(encargo, destino),
         "tiempo_max": opciones["tiempo_max"],
     }
     with candado(os.path.join(estado, "codex.pid")):

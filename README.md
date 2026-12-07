@@ -186,11 +186,11 @@ El director no da por bueno lo que entrega el implementador. En el paso «Verifi
 
    Cada hallazgo queda como bloqueante o menor.
 2. **Pide una segunda opinión** a un modelo distinto del que implementó, sin pasarle sus conclusiones. Va en toda tarea que no sea chica y es obligatoria en las complejas o riesgosas.
-   - Si implementó Sonnet, revisa Codex: `orquesta-codex --revisar --encargo -` corre `codex exec review` en solo lectura, contra el mismo encargo que recibió Sonnet y los mismos criterios.
+   - Si implementó Sonnet, revisa Codex: `orquesta-codex --revisar --encargo -` corre `codex exec review` en solo lectura, contra el mismo encargo que recibió Sonnet y los mismos criterios. El pedido lleva el diff completo y la lista de archivos tocados, con la consigna de leer solo eso y juntar las lecturas en pocos comandos. Con un diff de más de 150 KB, o si `git` falla, Codex busca los cambios por su cuenta, como antes.
    - Si implementó Codex, o Codex no puede revisar (sin cuota, sin cuenta o por tiempo), revisa `Explore` con Sonnet en `high`.
 3. **Verifica cada hallazgo** contra el código. Los bloqueantes vuelven al mismo implementador, y después se verifica de nuevo, hasta 3 rondas.
 
-Las métricas cuentan las rondas, los hallazgos del director y los que trajo la segunda opinión que el director no había visto (`--hallazgos-revisor`). En una prueba con un bug sembrado (`restar` que sumaba, con una prueba que no lo detectaba), `--revisar` lo marcó como bloqueante y señaló la prueba floja. Sobre su propio PR, la segunda opinión encontró tres hallazgos bloqueantes en las instrucciones del director que la revisión del director había dejado pasar.
+Las métricas cuentan las rondas, los hallazgos del director y los que trajo la segunda opinión que el director no había visto (`--hallazgos-revisor`). En una prueba con un bug sembrado (`restar` que sumaba, con una prueba que no lo detectaba), `--revisar` lo marcó como bloqueante y señaló la prueba floja. Con el diff en el pedido, la revisión del bug sembrado bajó de 115 k a 31 k tokens de entrada sobre una copia de este repo, y de 2,2 M a 1,5 M en promedio sobre un diff de 690 líneas, con los mismos hallazgos. Sobre su propio PR, la segunda opinión encontró tres hallazgos bloqueantes en las instrucciones del director que la revisión del director había dejado pasar.
 
 ## Preparar un proyecto
 
