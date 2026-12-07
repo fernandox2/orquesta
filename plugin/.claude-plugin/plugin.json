@@ -1,5 +1,6 @@
 {
   "name": "orquesta",
+  "version": "1.0.0",
   "description": "Método de trabajo para Claude Code: Opus dirige, Sonnet implementa y Haiku lee, con un worktree por cambio y limpieza de lo ya fusionado.",
   "author": {
     "name": "fernandox2"

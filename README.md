@@ -39,13 +39,13 @@ El costo se controla de tres maneras:
 ## Instalación
 
 ```sh
-claude plugin install orquesta --marketplace fernandox2/orquesta
+claude plugin install orquesta --marketplace fernandox2/orquesta#estable
 ```
 
 O, dentro de una sesión:
 
 ```
-/plugin marketplace add fernandox2/orquesta
+/plugin marketplace add fernandox2/orquesta#estable
 /plugin install orquesta@orquesta
 ```
 
@@ -53,7 +53,9 @@ Después corre `/orquesta:configurar`. Muestra lo que haría, pregunta y aplica.
 
 **Varias cuentas.** Cada cuenta (cada `CLAUDE_CONFIG_DIR`) instala el plugin y corre `/orquesta:configurar` por separado. Las cuentas son `~/.claude` (la `cuenta1`) y los directorios `~/.claude-<etiqueta>`, o las rutas de `ORQUESTA_CUENTAS` separadas por `:`.
 
-**Actualización automática.** Como el plugin no declara `version`, los usuarios siguen los commits. Para recibirlos solos: `/plugin`, pestaña Marketplaces, `orquesta`, y activa la actualización automática.
+**Versiones.** El plugin declara `version`, y la rama `estable` avanza solo a versiones publicadas: una actualización llega cuando sale una versión, no con cada commit. Para recibirlas solas, activa la actualización automática: `/plugin`, pestaña Marketplaces, `orquesta`. Lo que trae cada versión está en `CHANGELOG.md`.
+
+**Si lo instalaste antes de la 1.0.0**, tu marketplace sigue main y no pasa solo a `estable`. En cada cuenta, `claude plugin marketplace remove orquesta` y después el comando de instalación de arriba. Quitar el marketplace desinstala el plugin, pero no toca lo que dejó `configurar` ni la memoria.
 
 ## Uso
 
@@ -202,22 +204,16 @@ Las métricas cuentan las rondas, los hallazgos del director y los que trajo la 
 
 ## En equipo
 
-Para que todos los del repo reciban el plugin, en `.claude/settings.json` del proyecto:
+Para que todos los del repo reciban el plugin, corre una vez en el repo:
 
-```json
-{
-  "extraKnownMarketplaces": {
-    "orquesta": {
-      "source": { "source": "github", "repo": "fernandox2/orquesta" }
-    }
-  },
-  "enabledPlugins": {
-    "orquesta@orquesta": true
-  }
-}
+```sh
+claude plugin marketplace add fernandox2/orquesta#estable --scope project
+claude plugin install orquesta@orquesta --scope project
 ```
 
-Cada persona sigue corriendo `/orquesta:configurar` en su cuenta.
+Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. Ese archivo no instala el plugin: cada persona corre en el repo los mismos dos comandos, que no lo cambian, y, como hoy, `/orquesta:configurar` en su cuenta.
+
+**Si el repo ya lo declaraba sin `#estable`**, agrega `"ref": "estable"` al `source` de `orquesta` en `.claude/settings.json` y commitea. Cada persona corre `claude plugin marketplace remove orquesta` y después los dos comandos de arriba.
 
 ## Ajustes
 
@@ -238,7 +234,7 @@ Cada persona sigue corriendo `/orquesta:configurar` en su cuenta.
 
 ## Actualizar y desinstalar
 
-Con la actualización automática activada no hay nada que hacer; si no, `/plugin` y actualizar. Al abrir la siguiente sesión se refresca la copia estable.
+Sin la actualización automática: `claude plugin update orquesta@orquesta` en la terminal, o `/plugin` y actualizar. Al abrir la siguiente sesión se refresca la copia estable.
 
 Para desinstalar, primero deshaz lo que hizo `configurar` y después quita el plugin:
 
