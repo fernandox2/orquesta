@@ -79,7 +79,7 @@ Lo que el entorno no permite se prueba a mano, con `claude --plugin-dir <ruta>/p
    Pide trabajo en paralelo («investiga en paralelo, con un agente por módulo, …»). Esperado: corre `orquesta-cuota` y no lanza agentes. Con `used_percentage` en 95: avisa y propone `tarea --traspasar`. Borra la cuenta al terminar.
 4. **Seguir la recomendación en modo mixto con Codex de verdad.** En el repo de juguete, con `git config orquesta.modo mixto` y `codex` con sesión iniciada, repite el mismo pedido normal una vez por cada respuesta de `orquesta-cuota --recomendar normal`:
    - `codex`: con cuota de Codex sobre la reserva y `git config orquesta.comparar 0`. Esperado: implementa Codex con `orquesta-codex --clase normal --encargo -`, no `orquesta:implementador`.
-   - `comparar`: `git config orquesta.comparar 1`. Esperado: el mismo encargo a los dos, como indica el paso 6 de `orquesta:tarea`.
+   - `comparar`: `git config orquesta.comparar 1`. Esperado: el mismo encargo a los dos, como indican las reglas del modo mixto (`plugin/reglas-codex.md`).
    - `claude`: `git config orquesta.codexReserva 100`. Esperado: implementa `orquesta:implementador`, como sin modo mixto.
 
    Antes de cada pedido, corre `orquesta-cuota --recomendar normal` en el repo para confirmar qué responde.
