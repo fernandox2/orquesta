@@ -43,6 +43,10 @@ jobs:
           bash -n plugin/shell/orquesta.sh
           zsh -n plugin/shell/orquesta.zsh
 
+      - name: Eval tooling tests
+        if: runner.os != 'Windows'
+        run: bash test/evals.test.sh
+
       - name: Windows launcher from cmd
         if: runner.os == 'Windows'
         shell: cmd

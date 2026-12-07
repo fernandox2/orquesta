@@ -24,6 +24,7 @@ Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Or
 | `plugin/shell/orquesta.sh`, `plugin/shell/orquesta.zsh` | Agregan el lanzador de la copia estable al PATH. La carga de zsh de 1.x también indica los nombres nuevos |
 | `plugin/evals/` | Los evals del director: un directorio por caso (`prompt.md`, `scaffold.sh`, `graders/`), `_comun/repo.sh` con los repos de ejemplo, `correr.sh` (lanza `claude plugin eval` con el `PATH` limpio), `resumen.py` (resume y compara corridas) y `LEEME.md` (qué mide cada caso, el costo y las pruebas manuales) |
 | `test/test_*.py` | Pruebas de `unittest` |
+| `test/evals.test.sh` | Pruebas de las herramientas de los evals (`trazas.py`, `resumen.py`, `idiomas.py` y `correr.sh`); solo macOS y Linux |
 
 ## Convenciones
 
@@ -37,6 +38,7 @@ Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Or
 
 ```sh
 python3 -m unittest discover -s test -p "test_*.py"
+bash test/evals.test.sh
 claude plugin validate .
 claude plugin validate plugin
 sh -n plugin/bin/orquesta
