@@ -184,10 +184,10 @@ comprobar "un tipo de subagente con solo respuestas desconocidas aparece con cer
   "$(echo "$salida" | json_de "d['subagentes']['Explore']['total']['pedidos']")"
 texto="$(CLAUDE_CONFIG_DIR="$PARCIAL" "$GASTO" --desde 7d)"
 comprobar "el texto avisa cuántas respuestas tienen formato desconocido y qué falta" \
-  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens) · check with orquesta formats" \
   "$(echo "$texto" | grep '^Aviso')"
 comprobar "el grupo con solo respuestas desconocidas no dice sin uso" \
-  "formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "formato desconocido (falta message.usage.input_tokens) · check with orquesta formats" \
   "$(echo "$texto" | grep -A1 -x 'subagentes · Explore' | tail -n 1 | sed 's/^ *//')"
 comprobar "el grupo con respuestas buenas y desconocidas sigue mostrando su tabla" "1" \
   "$(echo "$texto" | grep -A3 -x director | grep modelo-grande | head -1 | awk '{print $2}')"
@@ -197,15 +197,15 @@ mkdir -p "$TOTAL/projects/-work-delta"
 linea_sin_entrada "$HOY" solo-malo >"$TOTAL/projects/-work-delta/sesion1.jsonl"
 texto="$(CLAUDE_CONFIG_DIR="$TOTAL" "$GASTO" --desde 7d)"
 comprobar "si todas las respuestas del director son desconocidas no dice sin uso" \
-  "formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "formato desconocido (falta message.usage.input_tokens) · check with orquesta formats" \
   "$(echo "$texto" | grep -A1 -x director | tail -n 1 | sed 's/^ *//')"
 comprobar "el total tampoco dice sin uso" "0" "$(echo "$texto" | grep -c 'sin uso')"
 comprobar "con una sola respuesta el aviso va en singular" \
-  "Aviso: 1 respuesta con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "Aviso: 1 respuesta con formato desconocido (falta message.usage.input_tokens) · check with orquesta formats" \
   "$(echo "$texto" | grep '^Aviso')"
 printf '{"type":"assistant","timestamp":"%s","requestId":"sin-usage","message":{"id":"msg_x","model":"modelo-grande"}}\n' "$HOY" >>"$TOTAL/projects/-work-delta/sesion1.jsonl"
 comprobar "una respuesta sin message.usage también es formato desconocido y lo dice" \
-  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens, message.usage) · revisa con orquesta-formatos" \
+  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens, message.usage) · check with orquesta formats" \
   "$(CLAUDE_CONFIG_DIR="$TOTAL" "$GASTO" --desde 7d | grep '^Aviso')"
 
 if [ "$fallos" -ne 0 ]; then

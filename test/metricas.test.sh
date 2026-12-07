@@ -535,10 +535,10 @@ comprobar "formato: las respuestas desconocidas de Claude se cuentan en el aviso
 comprobar "formato: un implementador con todas las respuestas desconocidas queda sin pedidos" "0" "$(tarea_de_f s1 '["claude"]["implementador"]["pedidos"]')"
 texto_f="$(ORQUESTA_DATOS="$DATOS_F" ORQUESTA_CUENTAS="$CUENTA_F" "$METRICAS" informe)"
 comprobar "formato: el informe avisa de las corridas de Codex sin tokens" \
-  "Aviso: 3 corridas de Codex sin contar en los tokens, con formato desconocido (falta info.total_token_usage.input_tokens) · revisa con orquesta-formatos" \
+  "Aviso: 3 corridas de Codex sin contar en los tokens, con formato desconocido (falta info.total_token_usage.input_tokens) · check with orquesta formats" \
   "$(printf '%s\n' "$texto_f" | grep '^Aviso: .* de Codex')"
 comprobar "formato: el informe avisa de las respuestas de Claude de formato desconocido" \
-  "Aviso: 5 respuestas de Claude sin contar, con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "Aviso: 5 respuestas de Claude sin contar, con formato desconocido (falta message.usage.input_tokens) · check with orquesta formats" \
   "$(printf '%s\n' "$texto_f" | grep '^Aviso: .* de Claude')"
 comprobar "formato: el informe sigue saliendo con 0" "0" "$(ORQUESTA_DATOS="$DATOS_F" ORQUESTA_CUENTAS="$CUENTA_F" "$METRICAS" informe >/dev/null 2>&1; echo $?)"
 

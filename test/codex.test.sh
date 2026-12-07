@@ -1309,7 +1309,7 @@ correr "$WT_H" --continuar "ajusta otra vez" >/dev/null 2>&1
 comprobar "una ronda sin hijos nuevos no cuenta los viejos" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$(ultimo_evento codex)" 'd["tokens"]')"
 
 FALTA_DE_ENTRADA="info.total_token_usage.input_tokens"
-AVISO_DE_ENTRADA="Tokens: formato desconocido (falta $FALTA_DE_ENTRADA) · revisa con orquesta-formatos"
+AVISO_DE_ENTRADA="Tokens: formato desconocido (falta $FALTA_DE_ENTRADA) · check with orquesta formats"
 
 reiniciar_cuentas
 WT_F="$(nuevo_worktree formato-desconocido)"
@@ -1342,7 +1342,7 @@ salida="$(FALSO_REVISION_HIJOS=0 correr "$WT_FS" --revisar 2>"$TMP/error")"
 codigo=$?
 comprobar "una revisión sin sesión hija termina con el código de Codex" "0" "$codigo"
 contiene "una revisión sin sesión hija no da ceros: falta session_meta.parent_thread_id" "$salida" \
-  "Tokens: formato desconocido (falta session_meta.parent_thread_id) · revisa con orquesta-formatos"
+  "Tokens: formato desconocido (falta session_meta.parent_thread_id) · check with orquesta formats"
 comprobar "el evento de la revisión sin hija guarda tokens en null y la marca" "None ['session_meta.parent_thread_id']" \
   "$(campo "$(ultimo_evento revision)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
 
@@ -1360,7 +1360,7 @@ salida="$(FALSO_SIN_INFO=1 correr "$WT_SI" --encargo - <<<"x" 2>"$TMP/error")"
 codigo=$?
 comprobar "con un token_count sin la clave info la corrida termina bien" "0" "$codigo"
 contiene "sin la clave info el resumen dice formato desconocido y no cae al respaldo del stream" "$salida" \
-  "Tokens: formato desconocido (falta info) · revisa con orquesta-formatos"
+  "Tokens: formato desconocido (falta info) · check with orquesta formats"
 comprobar "sin la clave info el evento guarda tokens en null y la marca con la clave" "None ['info']" \
   "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
 WT_IN="$(nuevo_worktree info-nulo)"
@@ -1373,7 +1373,7 @@ reiniciar_cuentas
 WT_SIR="$(nuevo_worktree sin-info-revision)"
 salida="$(FALSO_SIN_INFO=1 correr "$WT_SIR" --revisar 2>"$TMP/error")"
 contiene "sin la clave info la revisión dice formato desconocido y no da ceros" "$salida" \
-  "Tokens: formato desconocido (falta info) · revisa con orquesta-formatos"
+  "Tokens: formato desconocido (falta info) · check with orquesta formats"
 comprobar "sin la clave info el evento de la revisión guarda tokens en null y la marca" "None ['info']" \
   "$(campo "$(ultimo_evento revision)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
 
@@ -1381,7 +1381,7 @@ reiniciar_cuentas
 WT_SP="$(nuevo_worktree sin-payload)"
 salida="$(FALSO_SIN_PAYLOAD=1 correr "$WT_SP" --encargo - <<<"x" 2>"$TMP/error")"
 contiene "con eventos sin payload los tokens son formato desconocido y dicen qué falta" "$salida" \
-  "Tokens: formato desconocido (falta payload) · revisa con orquesta-formatos"
+  "Tokens: formato desconocido (falta payload) · check with orquesta formats"
 comprobar "con eventos sin payload el evento guarda tokens en null y la marca" "None ['payload']" \
   "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
 
@@ -1395,7 +1395,7 @@ salida="$(FALSO_SIN_PAYLOAD=1 correr "$WT_CP" --continuar "ajusta" 2>"$TMP/error
 codigo=$?
 comprobar "--continuar con un conteo sin payload termina bien" "0" "$codigo"
 contiene "un conteo sin payload no reusa el anterior: los tokens son formato desconocido, no cero" "$salida" \
-  "Tokens: formato desconocido (falta payload) · revisa con orquesta-formatos"
+  "Tokens: formato desconocido (falta payload) · check with orquesta formats"
 no_contiene "el resumen de esa ronda no publica tokens en cero" "$salida" "de entrada"
 comprobar "la métrica de esa ronda guarda tokens en null y la marca" "None ['payload'] 2" \
   "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"]) + " " + str(d["ronda"])')"
@@ -1430,7 +1430,7 @@ n0="$(llamadas)"
 salida="$(correr "$WT_E3" --encargo - <<<"x" 2>&1)"
 codigo=$?
 comprobar "con todas las cuentas en formato desconocido y sin --cuenta se rechaza con 2" "2" "$codigo"
-contiene "el rechazo manda a revisar con orquesta-formatos" "$salida" "revisa con orquesta-formatos"
+contiene "el rechazo manda a revisar con orquesta-formatos" "$salida" "check with orquesta formats"
 comprobar "el rechazo no lanza a Codex" "$n0" "$(llamadas)"
 
 reiniciar_cuentas

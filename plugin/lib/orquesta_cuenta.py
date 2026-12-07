@@ -8,6 +8,7 @@ import orquesta_registro as registro
 
 ARCHIVOS_ESTABLES = (
     # lib antes que bin: un comando que se copia nunca queda sin las bibliotecas que importa
+    "lib/orquesta_platform.py",
     "lib/orquesta_registro.py",
     "lib/orquesta_cuenta.py",
     "lib/orquesta_codex.py",

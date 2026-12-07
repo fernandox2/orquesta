@@ -13,27 +13,69 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Instalar lsof y zsh
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install lsof and zsh
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lsof zsh
 
-      - name: Pruebas
+      - name: Python tests
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            if command -v python >/dev/null 2>&1; then PYTHON=python; else PYTHON="py -3"; fi
+          else
+            PYTHON=python3
+          fi
+          $PYTHON --version
+          $PYTHON -m unittest discover -s test -p "test_*.py" -v
+
+      - name: Bash tests
+        if: runner.os != 'Windows'
         run: for t in test/*.test.sh; do bash "$t" || exit 1; done
 
-      - name: Sintaxis de zsh
-        run: if command -v zsh >/dev/null; then zsh -n plugin/shell/orquesta.zsh; fi
+      - name: Shell syntax
+        if: runner.os != 'Windows'
+        run: |
+          bash -n plugin/bin/orquesta
+          sh -n plugin/bin/orquesta
+          if command -v zsh >/dev/null; then zsh -n plugin/shell/orquesta.zsh; fi
 
-      - name: Instalar Claude Code
-        if: matrix.os == 'ubuntu-latest'
+      - name: Windows launcher from cmd
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "PATH=%GITHUB_WORKSPACE%\plugin\bin;%PATH%"
+          orquesta --version | findstr /R /C:"^orquesta [0-9]"
+
+      - name: Windows launcher from PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:GITHUB_WORKSPACE\plugin\bin;$env:PATH"
+          $output = orquesta --version
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch '^orquesta \S+$') {
+            throw "unexpected output: $output (exit code $LASTEXITCODE)"
+          }
+          $output
+
+      - name: Windows launcher from Git Bash
+        if: runner.os == 'Windows'
+        run: |
+          PATH="$PWD/plugin/bin:$PATH"
+          orquesta --version | grep -E '^orquesta [^ ]+$'
+
+      - name: Install Claude Code
+        if: runner.os == 'Linux'
         run: npm install -g @anthropic-ai/claude-code
 
-      - name: Validar el marketplace y el plugin
-        if: matrix.os == 'ubuntu-latest'
+      - name: Validate the marketplace and the plugin
+        if: runner.os == 'Linux'
         run: |
           claude plugin validate .
           claude plugin validate plugin
@@ -43,5 +85,5 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Comprobar el resultado de la matriz
+      - name: Check the result of the matrix
         run: test "${{ needs.pruebas.result }}" = success

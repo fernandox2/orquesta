@@ -177,7 +177,7 @@ printf '{"five_hour":{"resets_at":%s},"seven_day":{"used_percentage":10,"resets_
 escribir_cuota "$CUENTA2" 41 "$EN_UNA_HORA" 62 "$EN_DOS_DIAS"
 escribir_cuota "$CUENTA3" 50 "$EN_UNA_HORA" 60 "$EN_DOS_DIAS"
 comprobar "una ventana sin used_percentage se muestra como formato desconocido, no como 0%" \
-  "  cuenta1   formato desconocido (falta five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+  "  cuenta1   formato desconocido (falta five_hour.used_percentage) · check with orquesta formats" "$("$CUOTA" | sed -n 1p)"
 comprobar "el 5h desconocido no se ordena como 0% al elegir cuenta" "$CUENTA2" "$("$CUOTA" --elegir)"
 comprobar "una cuenta con formato desconocido queda detrás de las demás también con --excluir" "$CUENTA3" "$("$CUOTA" --elegir --excluir "$CUENTA2")"
 comprobar "una única cuenta con formato desconocido se elige igual" "$CUENTA1" "$(ORQUESTA_CUENTAS="$CUENTA1" "$CUOTA" --elegir)"
@@ -197,10 +197,10 @@ comprobar "con todas las conocidas sobre el umbral semanal gana la de menos sema
 printf '{"five_hour":{"used_percentage":10,"resets_at":%s},"seven_day":{"used_percentage":20,"resets_at":%s},"actualizado":%s,"formato":"desconocido","falta":["rate_limits.seven_day.used_percentage"]}\n' \
   "$EN_UNA_HORA" "$EN_DOS_DIAS" "$AHORA" >"$CUENTA1/orquesta-cuota.json"
 comprobar "la marca de formato desconocido que dejó la barra gana sobre los porcentajes" \
-  "  cuenta1   formato desconocido (falta rate_limits.seven_day.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+  "  cuenta1   formato desconocido (falta rate_limits.seven_day.used_percentage) · check with orquesta formats" "$("$CUOTA" | sed -n 1p)"
 echo '{"actualizado":1}' >"$CUENTA1/orquesta-cuota.json"
 comprobar "un archivo de cuota sin ninguna ventana es formato desconocido" \
-  "  cuenta1   formato desconocido (falta five_hour, seven_day) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 1p)"
+  "  cuenta1   formato desconocido (falta five_hour, seven_day) · check with orquesta formats" "$("$CUOTA" | sed -n 1p)"
 
 barra() {
   printf '%s' "$1" | "$BARRA"
@@ -255,7 +255,7 @@ import json, sys
 c = json.load(open(sys.argv[1]))
 print(sorted(c), c["formato"], c["falta"])' "$cache")"
 comprobar "cuota muestra la cuenta de la barra con formato desconocido y lo que falta" \
-  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 2p)"
+  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · check with orquesta formats" "$("$CUOTA" | sed -n 2p)"
 barra '{"rate_limits":{"five_hour":{"used_percentage":10},"seven_day":{"used_percentage":30}}}' >/dev/null
 comprobar "una lectura con el formato de siempre quita la marca del caché" "['actualizado', 'five_hour', 'historial', 'seven_day']" \
   "$(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$cache")"
@@ -285,7 +285,7 @@ comprobar "una ventana null con la otra válida no deja marca en el archivo" "['
 rm -f "$cache"
 barra "{\"rate_limits\":{\"five_hour\":{\"resets_at\":$EN_UNA_HORA}}}" >/dev/null
 comprobar "el archivo marcado informa solo su falta: cuota no suma las ventanas que la barra no guardó" \
-  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · revisa con orquesta-formatos" "$("$CUOTA" | sed -n 2p)"
+  "* cuenta2   formato desconocido (falta rate_limits.five_hour.used_percentage) · check with orquesta formats" "$("$CUOTA" | sed -n 2p)"
 rm -f "$cache"
 
 git init -q -b rama-prueba "$TMP/repo-de-prueba"
@@ -501,7 +501,7 @@ solo_codex1() {
 }
 
 git_global orquesta.modo mixto
-FORMATO_DE_CODEX1='  codex     formato desconocido (falta rate_limits.primary.used_percent) · revisa con orquesta-formatos'
+FORMATO_DE_CODEX1='  codex     formato desconocido (falta rate_limits.primary.used_percent) · check with orquesta formats'
 rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
 escribir_codex "$CODEX1" '{"usado":5,"window_minutes":10080}'
 comprobar "rate_limits sin ninguna ventana válida se muestra como formato desconocido, no como sin datos" "$FORMATO_DE_CODEX1" \
@@ -528,7 +528,7 @@ rm -rf "$CODEX1/sessions"
 escribir_registro_de_codex "$CODEX1" 2026/01/01 contexto \
   '{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","payload":{"model":"gpt-x"}}'
 comprobar "turn_context sin ningún token_count es formato desconocido" \
-  "  codex     formato desconocido (falta event_msg.token_count) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta event_msg.token_count) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 escribir_registro_de_codex "$CODEX1" 2026/01/02 contexto-y-conteo-nulo \
   '{"timestamp":"2026-01-02T00:00:00.000Z","type":"turn_context","payload":{"model":"gpt-x"}}' \
   '{"timestamp":"2026-01-02T00:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}'
@@ -542,15 +542,15 @@ comprobar "un registro sin turn_context ni token_count es sin datos" "  codex   
 rm -rf "$CODEX1/sessions"
 escribir_codex "$CODEX1" "{\"used_percent\":5,\"resets_at\":$EN_DOS_DIAS}"
 comprobar "una ventana sin window_minutes no es una ventana válida" \
-  "  codex     formato desconocido (falta rate_limits.primary.window_minutes) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta rate_limits.primary.window_minutes) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 rm -rf "$CODEX1/sessions"
 registro_con_limites "$CODEX1" 2026/01/01 extrano '"mucho"'
 comprobar "rate_limits que no es un objeto es formato desconocido" \
-  "  codex     formato desconocido (falta rate_limits) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta rate_limits) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 rm -rf "$CODEX1/sessions"
 registro_con_limites "$CODEX1" 2026/01/01 vacio '{"primary":null,"secondary":null}'
 comprobar "rate_limits sin primary ni secondary es formato desconocido" \
-  "  codex     formato desconocido (falta rate_limits.primary, rate_limits.secondary) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta rate_limits.primary, rate_limits.secondary) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 rm -rf "$CODEX1/sessions"
 registro_con_limites "$CODEX1" 2026/01/15 antiguo "$LIMITES_44"
 registro_con_limites "$CODEX1" 2026/02/01 nuevo '{"primary":{"usado":1,"window_minutes":10080},"secondary":null}'
@@ -561,7 +561,7 @@ rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
 escribir_registro_de_codex "$CODEX1" 2026/01/01 sin-limites \
   '{"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null}}'
 comprobar "un token_count sin la clave rate_limits es formato desconocido, no sin datos" \
-  "  codex     formato desconocido (falta rate_limits) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta rate_limits) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 comprobar "--recomendar no elige la cuenta cuyo token_count perdió rate_limits" 'claude motivo="formato desconocido en la cuota de Codex"' \
   "$(solo_codex1 "$CUOTA" --recomendar normal)"
 escribir_codex "$CODEX2" "$(ventana_codex 40 10080 "$EN_DOS_DIAS")"
@@ -573,7 +573,7 @@ escribir_registro_de_codex "$CODEX1" 2026/01/01 sin-payload \
   '{"timestamp":"2026-01-01T00:00:00.000Z","type":"turn_context","data":{"model":"gpt-x"}}' \
   '{"timestamp":"2026-01-01T00:00:01.000Z","type":"event_msg","data":{"type":"token_count","info":null,"rate_limits":null}}'
 comprobar "eventos sin payload son formato desconocido, no sin datos" \
-  "  codex     formato desconocido (falta payload) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta payload) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 
 rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
 escribir_registro_de_codex "$CODEX1" 2026/01/01 valido-y-luego-sin-payload \
@@ -581,7 +581,7 @@ escribir_registro_de_codex "$CODEX1" 2026/01/01 valido-y-luego-sin-payload \
   '{"timestamp":"2026-01-01T00:00:01.000Z","type":"turn_context","data":{"model":"gpt-x"}}' \
   '{"timestamp":"2026-01-01T00:00:02.000Z","type":"event_msg","data":{"type":"token_count","info":null,"rate_limits":null}}'
 comprobar "un conteo sin payload después de uno válido no reusa el anterior: la cuota es formato desconocido" \
-  "  codex     formato desconocido (falta payload) · revisa con orquesta-formatos" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
+  "  codex     formato desconocido (falta payload) · check with orquesta formats" "$(solo_codex1 "$CUOTA" | grep '^  codex ')"
 rm -rf "$CODEX1/sessions"
 registro_con_limites "$CODEX1" 2026/01/01 antiguo "$LIMITES_44"
 escribir_registro_de_codex "$CODEX1" 2026/01/02 reciente-sin-payload \

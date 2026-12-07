@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 
+import orquesta_platform
+
 SUFIJO_APARTE = "--codex"
 RAZON_DE_BLOQUEO = "orquesta-comparacion"
 METRICAS = "metricas.jsonl"
@@ -11,7 +13,27 @@ CUOTA = "cuota.jsonl"
 DATOS = "datos"
 SIN_DATOS = "sin_datos"
 DESCONOCIDO = "desconocido"
-REVISAR_FORMATOS = "revisa con orquesta-formatos"
+REVISAR_FORMATOS = "check with orquesta formats"
+
+CONFIG_ALIASES = {
+    "orquesta.mode": "orquesta.modo",
+    "orquesta.cleanup": "orquesta.limpieza",
+    "orquesta.direct": "orquesta.directo",
+    "orquesta.compare": "orquesta.comparar",
+    "orquesta.codexAccounts": "orquesta.codexCuentas",
+    "orquesta.codexReserve": "orquesta.codexReserva",
+    "orquesta.codexModel": "orquesta.codexModelo",
+}
+ENV_ALIASES = {
+    "ORQUESTA_ACCOUNTS": "ORQUESTA_CUENTAS",
+    "ORQUESTA_CODEX_ACCOUNTS": "ORQUESTA_CODEX_CUENTAS",
+    "ORQUESTA_DATA": "ORQUESTA_DATOS",
+    "ORQUESTA_SHELL_RC": "ORQUESTA_ZSHRC",
+    "ORQUESTA_MODEL": "ORQUESTA_MODELO",
+    "ORQUESTA_PERMISSION_MODE": "ORQUESTA_PERMISOS",
+    "ORQUESTA_PR_LIMIT": "ORQUESTA_LIMITE_PR",
+}
+VALUE_ALIASES = {"orquesta.mode": {"mixto": "mixed"}}
 
 
 def unir_faltas(*listas):
@@ -32,8 +54,20 @@ def texto_de_formato_desconocido(falta):
     return f"formato desconocido{detalle} · {REVISAR_FORMATOS}"
 
 
+def env_value(name, default=None):
+    for candidate in (name, ENV_ALIASES.get(name)):
+        value = os.environ.get(candidate) if candidate else None
+        if value:
+            return value
+    return default
+
+
+def resolve_data_dir():
+    return env_value("ORQUESTA_DATA") or orquesta_platform.default_data_dir()
+
+
 def directorio_de_datos():
-    ruta = os.environ.get("ORQUESTA_DATOS") or os.path.expanduser("~/.local/share/orquesta")
+    ruta = resolve_data_dir()
     os.makedirs(ruta, mode=0o700, exist_ok=True)
     return ruta
 
@@ -55,6 +89,21 @@ def git(argumentos, directorio=None):
 def leer_config(clave, directorio=None, defecto=None):
     valor = git(["config", "--get", clave], directorio)
     return valor if valor else defecto
+
+
+def config_value(key, directory=None, default=None, args=()):
+    for candidate in (key, CONFIG_ALIASES.get(key)):
+        value = git(["config", *args, "--get", candidate], directory) if candidate else None
+        if value:
+            return VALUE_ALIASES.get(key, {}).get(value.lower(), value)
+    return default
+
+
+def config_key_in_use(key, directory=None, args=()):
+    old = CONFIG_ALIASES.get(key)
+    if not old or git(["config", *args, "--get", key], directory):
+        return key
+    return old if git(["config", *args, "--get", old], directory) else key
 
 
 def es_worktree_enlazado(directorio):
@@ -107,7 +156,7 @@ def registrar(evento, datos, identidad_de_tarea):
 
 
 def leer_lineas(archivo):
-    ruta = os.path.join(os.environ.get("ORQUESTA_DATOS") or os.path.expanduser("~/.local/share/orquesta"), archivo)
+    ruta = os.path.join(resolve_data_dir(), archivo)
     try:
         manejador = open(ruta, encoding="utf-8", errors="replace")
     except OSError:
