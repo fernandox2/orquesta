@@ -1,6 +1,6 @@
 ---
 name: a-fondo
-description: Sube el razonamiento al máximo por el resto del turno. Invócala antes de planear un cambio complejo o riesgoso (datos o migraciones, seguridad, contratos entre servicios, producción, diseño abierto), al buscar la causa raíz de una falla difícil, al revisar un diff riesgoso o al decidir arquitectura. No la uses para trabajo mecánico.
+description: Sube el razonamiento al máximo por el resto del turno. Invócala antes de planear un cambio complejo o riesgoso, al buscar la causa raíz de una falla difícil, al revisar un diff complejo o riesgoso o al decidir arquitectura. No la uses para trabajo mecánico.
 effort: max
 ---
 

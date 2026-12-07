@@ -172,7 +172,7 @@ No commitea ni hace push: el entorno no le deja escribir en `.git`, y el directo
 
 ## Revisión del trabajo del implementador
 
-El director no da por bueno lo que entrega el implementador. En el paso 7 de `orquesta:tarea`:
+El director no da por bueno lo que entrega el implementador. En el paso «Verificar» de `orquesta:tarea`:
 
 1. **Revisa el diff con criterios fijos:**
    - cumple el encargo, y nada más;

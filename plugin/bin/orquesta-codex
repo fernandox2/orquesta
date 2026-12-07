@@ -60,7 +60,9 @@ SEGUNDOS_DE_GRACIA = 10
 SEGUNDOS_DE_ESPERA_DEL_LECTOR = 5
 PREAMBULO = (
     "Eres el implementador de Orquesta y trabajas con Codex, en un entorno aislado que solo escribe "
-    "en este worktree. Tus reglas son las que siguen. No intentes commitear, hacer push ni abrir PR: "
+    "en este worktree. Tus reglas son las que siguen. "
+    "Sigue también las guías del proyecto: los CLAUDE.md de la raíz y de cada carpeta que tocas, además de AGENTS.md. "
+    "No intentes commitear, hacer push ni abrir PR: "
     "el director lo hace después de revisar tu trabajo. Tu último mensaje es el reporte."
 )
 AVISO_DE_RELEVO = (

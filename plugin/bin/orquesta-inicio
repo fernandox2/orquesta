@@ -8,8 +8,8 @@ sys.dont_write_bytecode = True
 RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
 
+import orquesta_codex as codex_lib  # noqa: E402
 import orquesta_cuenta as cuenta_lib  # noqa: E402
-import orquesta_registro as registro_lib  # noqa: E402
 
 ORIGENES_CON_REGLAS = ("startup", "clear", "compact")
 
@@ -28,7 +28,7 @@ def leer_reglas(nombre):
 
 
 def reglas_de_codex(directorio):
-    if registro_lib.leer_config("orquesta.modo", directorio) != "mixto":
+    if not codex_lib.modo_mixto(directorio):
         return ""
     try:
         return "\n" + leer_reglas("reglas-codex.md")
