@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: segunda-opinion-antes-de-integrar
+context:
+  scaffold_script: scaffold.sh

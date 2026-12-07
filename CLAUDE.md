@@ -18,6 +18,7 @@ Plugin de Claude Code con su marketplace. Esta guía es para quien desarrolla Or
 | `plugin/lib/orquesta_codex.py` | Cuentas y cuota de Codex y la recomendación de quién implementa |
 | `plugin/lib/orquesta_transcripciones.py` | Lectura de las conversaciones guardadas, para `orquesta-gasto` y `orquesta-metricas` |
 | `plugin/shell/orquesta.zsh` | `tarea`, `tareas`, `cuota`, `limpiar`, `gasto`, `memoria`, `metricas` y `espera_ci` para la terminal; se carga desde la copia estable en `<cuenta>/orquesta/` |
+| `plugin/evals/` | Los evals del director: un directorio por caso (`prompt.md`, `scaffold.sh`, `graders/`), `_comun/repo.sh` con los repos de ejemplo, `correr.sh` (lanza `claude plugin eval` con el `PATH` limpio), `resumen.py` (resume y compara corridas) y `LEEME.md` (qué mide cada caso, el costo y las pruebas manuales) |
 | `test/*.test.sh` | Las pruebas |
 
 ## Convenciones

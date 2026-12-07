@@ -268,19 +268,14 @@ Las pruebas corren en directorios temporales, con un `gh` falso y cuentas de pru
 
 ### Evals del director
 
-`plugin/evals/` mide las decisiones del director con pedidos de ejemplo sobre un repo de juguete:
-- que una consulta no abra worktree ni edite;
-- que un cambio pase por `orquesta:tarea` y nunca edite el checkout principal;
-- que un pedido riesgoso no implemente sin aprobación.
+`plugin/evals/` mide las decisiones del director en trece casos sobre repos de juguete: clasificar el pedido, delegar con el modelo y el esfuerzo correctos, no tocar el checkout principal, pedir aprobación en lo riesgoso, revisar con segunda opinión, mirar la cuota y no firmar commits como coautor.
 
 ```sh
-cd plugin
-claude plugin eval . --scaffold --trust-plugin --runs 1 --model opus \
-  --allow-tools Bash Edit Write Agent Skill EnterWorktree ExitWorktree EnterPlanMode ExitPlanMode \
-  --max-cost-usd 5 --no-publish
+plugin/evals/correr.sh --runs 2 -j 4 --json /ruta/base.json
+python3 plugin/evals/resumen.py /ruta/base.json
 ```
 
-Cada caso corre con y sin el plugin, y el reporte muestra la diferencia (`Δ`). Una pasada completa cuesta alrededor de 1,5 USD de cuota. En el entorno de evals no existen `EnterWorktree` ni el modo plan, y `.git` es de solo lectura. Por eso la creación del worktree y la delegación en `orquesta:implementador` se verifican a mano, con `claude --plugin-dir ./plugin`.
+Cada caso corre con y sin el plugin, y el resumen muestra la diferencia (`Δ`). Una pasada con 2 corridas cuesta alrededor de `<pendiente>` USD de cuota. Lo que el entorno de evals no permite, como `EnterWorktree` y el modo plan, se prueba a mano. Más detalle en [`plugin/evals/LEEME.md`](plugin/evals/LEEME.md).
 
 ## Licencia
 
