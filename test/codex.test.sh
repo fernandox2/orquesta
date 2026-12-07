@@ -381,6 +381,7 @@ comprobar "CODEX_HOME es la cuenta con más cuota libre" "$CODEX2" "$(cat "$FALS
 comprobar "Codex corre en el worktree de la tarea" "$WT1" "$(cat "$FALSO_REGISTRO/llamada-1.cwd")"
 instrucciones="$(cat "$FALSO_REGISTRO/llamada-1.stdin")"
 contiene "las instrucciones llevan el preámbulo" "$instrucciones" "Eres el implementador de Orquesta y trabajas con Codex"
+contiene "las instrucciones piden seguir los CLAUDE.md" "$instrucciones" "los CLAUDE.md de la raíz y de cada carpeta que tocas"
 contiene "las instrucciones prohíben commitear" "$instrucciones" "No intentes commitear, hacer push ni abrir PR"
 contiene "las instrucciones llevan las reglas del implementador" "$instrucciones" "Eres el implementador: ejecutas el plan que te da el director"
 no_contiene "las instrucciones no llevan el frontmatter" "$instrucciones" "name: implementador"
