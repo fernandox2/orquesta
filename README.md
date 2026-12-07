@@ -170,6 +170,25 @@ No commitea ni hace push: el entorno no le deja escribir en `.git`, y el directo
 
 **Comparación pareada.** Para decidir con datos, `git config --global orquesta.comparar 6`: las próximas 6 implementaciones las hacen Sonnet y Codex a la vez, con el mismo encargo. Codex trabaja en `<worktree>--codex`. El director verifica los dos con los mismos comandos, revisa los dos diffs y se queda con el mejor: `orquesta-codex --adoptar` trae el de Codex y guarda el de Sonnet en un respaldo. El cierre anota el ganador, borra el worktree de Codex y descuenta una comparación. El informe compara cada par: verificación, hallazgos, tokens y minutos.
 
+## Revisión del trabajo del implementador
+
+El director no da por bueno lo que entrega el implementador. En el paso 7 de `orquesta:tarea`:
+
+1. **Revisa el diff con criterios fijos:**
+   - cumple el encargo, y nada más;
+   - es correcto en casos borde y errores;
+   - sus pruebas prueban el comportamiento pedido;
+   - es simple;
+   - respeta las reglas del proyecto.
+
+   Cada hallazgo queda como bloqueante o menor.
+2. **Pide una segunda opinión** a un modelo distinto del que implementó, sin pasarle sus conclusiones. Va en toda tarea que no sea chica y es obligatoria en las complejas o riesgosas.
+   - Si implementó Sonnet, revisa Codex: `orquesta-codex --revisar --encargo -` corre `codex exec review` en solo lectura, contra el mismo encargo que recibió Sonnet y los mismos criterios.
+   - Si implementó Codex, o Codex no puede revisar (sin cuota, sin cuenta o por tiempo), revisa `Explore` con Sonnet en `high`.
+3. **Verifica cada hallazgo** contra el código. Los bloqueantes vuelven al mismo implementador, y después se verifica de nuevo, hasta 3 rondas.
+
+Las métricas cuentan las rondas, los hallazgos del director y los que trajo la segunda opinión que el director no había visto (`--hallazgos-revisor`). En una prueba con un bug sembrado (`restar` que sumaba, con una prueba que no lo detectaba), `--revisar` lo marcó como bloqueante y señaló la prueba floja. Sobre su propio PR, la segunda opinión encontró tres hallazgos bloqueantes en las instrucciones del director que la revisión del director había dejado pasar.
+
 ## Preparar un proyecto
 
 `/orquesta:preparar` hace, con tus respuestas y por el procedimiento de `orquesta:tarea` (worktree y PR):

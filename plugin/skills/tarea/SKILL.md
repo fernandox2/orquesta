@@ -40,8 +40,21 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 ## 7. Verificar
 - `git status --short` y `git diff --stat`; lee el diff de lo sustantivo.
 - Corre las pruebas del área y los chequeos previos al PR que pida el proyecto con `orquesta-metricas verificar -- <comando>`: devuelve el código del comando y mide si pasó al primer intento. En una comparación, los mismos comandos en los dos worktrees.
-- Revisa el diff contra las reglas del proyecto: comentarios, alcance de más, secretos, patrones existentes. Cuenta los hallazgos que pidieron una corrección: van al cierre.
-- Si es complejo o riesgoso, revísalo con `orquesta:a-fondo`.
+- Revisa el diff con estos criterios, siempre, y marca cada hallazgo como bloqueante o menor:
+  - **Objetivo:** cumple cada punto del encargo y nada más.
+  - **Correcto:** casos borde, errores, datos existentes y concurrencia, si aplica.
+  - **Pruebas:** prueban el comportamiento pedido; en un fix, fallan sin el cambio.
+  - **Simple:** sin código de más ni abstracciones que sobren; reusa lo que ya existe.
+  - **Reglas:** comentarios, secretos y convenciones del proyecto.
+- Segunda opinión, si la tarea no es chica: la da el modelo que no implementó, sin tu opinión.
+  - Si implementó Sonnet: `orquesta-codex --revisar --encargo -`, con el mismo encargo que recibió Sonnet por stdin. En las normales, solo si hay Codex con cuota; en las complejas o riesgosas, siempre.
+  - Si implementó Codex: `Explore` con `model: sonnet` y `effort: high`, con el encargo y la consigna de revisar el diff con los mismos criterios, sin tu opinión.
+  - En una comparación, Codex revisa el worktree de la tarea (el brazo de Sonnet, sin `--aparte`) y `Explore` revisa `<worktree>--codex`.
+  - Si `--revisar` sale distinto de 0 (sin cuota, sin Codex o por tiempo), la segunda opinión la da `Explore`, igual que arriba; en las complejas o riesgosas no se integra sin ella.
+  - Verifica cada hallazgo contra el código antes de aceptarlo.
+- Los bloqueantes vuelven al mismo implementador, con `ruta:línea` y qué se espera; después, otra verificación. Repite hasta que no quede ninguno, con un máximo de 3 rondas; si no alcanza, corrige tú o replantea el plan. Los menores se corrigen o se anotan en el PR.
+- Si es complejo o riesgoso, haz tu revisión con `orquesta:a-fondo`.
+- Cuenta los hallazgos reales, los tuyos y los que trajo la segunda opinión y no habías visto: van al cierre.
 
 ## 8. Integrar
 - Commit con la convención del proyecto, nunca con un trailer de coautoría de una IA. Si la guía del proyecto pide preguntar antes de commitear, pregunta una sola vez, con el mensaje propuesto y el diff resumido.
@@ -50,7 +63,7 @@ Renómbrala con la convención del proyecto antes del primer commit: `git branch
 - Fallas reales: corrígelas (con el mismo implementador si el código fue suyo), push y otra espera. Fallas intermitentes conocidas: relanza solo lo fallido.
 
 ## 9. Cerrar
-- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta-metricas cerrar --clase <clase> --implementador codex|sonnet --rondas <correcciones pedidas> --hallazgos <n>`. En una comparación, el implementador es el ganador y se suman `--ganador codex|sonnet|empate --hallazgos-sonnet <n> --hallazgos-codex <n>`; el cierre borra `<worktree>--codex` y descuenta una comparación.
+- Si delegaste la implementación, registra la tarea antes de borrar el worktree, aunque el PR siga abierto: `orquesta-metricas cerrar --clase <clase> --implementador codex|sonnet --rondas <correcciones pedidas> --hallazgos <n> --hallazgos-revisor <n>`, este último si hubo segunda opinión. En una comparación, el implementador es el ganador y se suman `--ganador codex|sonnet|empate --hallazgos-sonnet <n> --hallazgos-codex <n>`; el cierre borra `<worktree>--codex` y descuenta una comparación.
 - PR fusionado y worktree creado con `EnterWorktree` en esta sesión: `ExitWorktree` con `remove`. Si se niega por commits que no ve en la rama original (pasa con squash o con el principal atrasado), no uses `discard_changes`: sal con `keep` y corre `orquesta-limpiar`, que borra el worktree y la rama solo después de confirmar el merge en GitHub.
 - Sesión nacida en el worktree (`claude -w`): se borra al salir, si eliges quitarlo, o cuando corra la limpieza (`orquesta-limpiar` a mano, o la automática si está activada).
 - PR todavía abierto (review o merge humano): deja el worktree; la limpieza lo borra cuando se fusione y corra.

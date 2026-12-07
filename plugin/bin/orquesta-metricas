@@ -23,7 +23,7 @@ from orquesta_transcripciones import (  # noqa: E402
 
 USO = (
     "uso: orquesta-metricas verificar -- <comando> [args…]\n"
-    "     orquesta-metricas cerrar --clase <c> --implementador codex|sonnet|director [--rondas N] [--hallazgos N]\n"
+    "     orquesta-metricas cerrar --clase <c> --implementador codex|sonnet|director [--rondas N] [--hallazgos N] [--hallazgos-revisor N]\n"
     "                              [--ganador codex|sonnet|empate --hallazgos-sonnet N --hallazgos-codex N] [--sin-ci]\n"
     "     orquesta-metricas informe [--desde 30d|AAAA-MM-DD] [--json]"
 )
@@ -215,6 +215,7 @@ def validar_cierre(opciones):
         "implementador": opciones["implementador"],
         "rondas": entero_opcional(opciones["rondas"]),
         "hallazgos": entero_opcional(opciones["hallazgos"]),
+        "hallazgos_revisor": entero_opcional(opciones["hallazgos-revisor"]),
         "comparacion": comparacion,
     }
 
@@ -224,9 +225,11 @@ def resumen_de_cierre(identidad, datos):
     ci = {True: "verde", False: "con fallas", None: SIN_DATO}[datos["ci_primer_intento"]]
     rondas = SIN_DATO if datos["rondas"] is None else datos["rondas"]
     hallazgos = SIN_DATO if datos["hallazgos"] is None else datos["hallazgos"]
+    hallazgos_revisor = SIN_DATO if datos["hallazgos_revisor"] is None else datos["hallazgos_revisor"]
     resumen = (
         f"cierre registrado: {os.path.basename(identidad['tarea'])} · clase {datos['clase']} · "
-        f"{datos['implementador']} · rondas {rondas} · hallazgos {hallazgos} · PR {pr} · CI al primer intento {ci}"
+        f"{datos['implementador']} · rondas {rondas} · hallazgos {hallazgos} · "
+        f"hallazgos del revisor {hallazgos_revisor} · PR {pr} · CI al primer intento {ci}"
     )
     if datos["comparacion"]:
         resumen += f" · comparación ganada por {datos['comparacion']['ganador']}"
@@ -236,7 +239,10 @@ def resumen_de_cierre(identidad, datos):
 def cerrar(argumentos):
     opciones = leer_opciones(
         argumentos,
-        ("clase", "implementador", "rondas", "hallazgos", "ganador", "hallazgos-sonnet", "hallazgos-codex"),
+        (
+            "clase", "implementador", "rondas", "hallazgos", "hallazgos-revisor",
+            "ganador", "hallazgos-sonnet", "hallazgos-codex",
+        ),
         ("sin-ci",),
     )
     try:
@@ -429,6 +435,7 @@ def armar_tarea(cierre, eventos, uso_de_claude):
         "implementador": cierre.get("implementador"),
         "rondas": cierre.get("rondas"),
         "hallazgos": cierre.get("hallazgos"),
+        "hallazgos_revisor": cierre.get("hallazgos_revisor"),
         "comparacion": cierre.get("comparacion"),
         "ci_primer_intento": cierre.get("ci_primer_intento"),
         "pr": cierre.get("pr"),
@@ -436,6 +443,7 @@ def armar_tarea(cierre, eventos, uso_de_claude):
         "codex": {
             "tarea": resumir_codex([e for e in codex if e.get("worktree") == tarea]),
             "aparte": resumir_codex([e for e in codex if e.get("worktree") == aparte]),
+            "revision": resumir_codex([e for e in eventos if e.get("evento") == "revision"]),
         },
         "verificacion_primer_intento": {
             "tarea": verificacion_al_primer_intento(eventos, tarea),
@@ -525,7 +533,22 @@ def calcular_ahorro(tareas):
             m: mediana([tarea["codex"]["tarea"]["cuota"].get(m, 0) for tarea in de_codex]) for m in minutos
         },
     }
-    return {"claude": claude, "codex": codex, "sonnet_evitado": calcular_sonnet_evitado(tareas, de_codex)}
+    revisadas = [tarea for tarea in tareas if tarea["codex"]["revision"]["corridas"] > 0]
+    minutos_de_revision = sorted({m for tarea in revisadas for m in tarea["codex"]["revision"]["cuota"]})
+    revision = {
+        "n": len(revisadas),
+        "tokens_nuevos": mediana([tarea["codex"]["revision"]["tokens_nuevos"] for tarea in revisadas]),
+        "cuota": {
+            m: mediana([tarea["codex"]["revision"]["cuota"].get(m, 0) for tarea in revisadas])
+            for m in minutos_de_revision
+        },
+    }
+    return {
+        "claude": claude,
+        "codex": codex,
+        "revision": revision,
+        "sonnet_evitado": calcular_sonnet_evitado(tareas, de_codex),
+    }
 
 
 def calcular_sonnet_evitado(tareas, de_codex):
@@ -557,6 +580,9 @@ def calcular_calidad(tareas):
         con_verificacion = [valor for valor in verificaciones if valor is not None]
         rondas = [tarea["rondas"] for tarea in grupo if tarea["rondas"] is not None]
         hallazgos = [tarea["hallazgos"] for tarea in grupo if tarea["hallazgos"] is not None]
+        hallazgos_revisor = [
+            tarea["hallazgos_revisor"] for tarea in grupo if tarea["hallazgos_revisor"] is not None
+        ]
         ci = [tarea["ci_primer_intento"] for tarea in grupo if tarea["ci_primer_intento"] is not None]
         filas.append(
             {
@@ -566,6 +592,7 @@ def calcular_calidad(tareas):
                 "verificacion_primer_intento": medida(porcentaje(con_verificacion), len(con_verificacion)),
                 "rondas": medida(promedio(rondas), len(rondas)),
                 "hallazgos": medida(promedio(hallazgos), len(hallazgos)),
+                "hallazgos_revisor": medida(promedio(hallazgos_revisor), len(hallazgos_revisor)),
                 "ci_primer_intento": medida(porcentaje(ci), len(ci)),
             }
         )
@@ -762,6 +789,12 @@ def seccion_de_ahorro(ahorro):
         f"  Codex por tarea, mediana de {codex['n']} tareas: "
         f"{texto_de_cantidad(codex['tokens_nuevos'], codex['n'])} tokens nuevos · cuota {texto_de_cuota(codex['cuota'])}"
     )
+    revision = ahorro["revision"]
+    lineas.append(
+        f"  Revisiones de Codex por tarea, mediana de {revision['n']} tareas: "
+        f"{texto_de_cantidad(revision['tokens_nuevos'], revision['n'])} tokens nuevos "
+        f"· cuota {texto_de_cuota(revision['cuota'])}"
+    )
     evitado = ahorro["sonnet_evitado"]
     if evitado["tokens"] is None:
         lineas.append("  Tokens de Sonnet evitados: sin base de tareas de Sonnet para estimarlos")
@@ -777,7 +810,12 @@ def seccion_de_calidad(calidad):
     lineas = ["Calidad por implementador y clase"]
     if not calidad:
         return lineas + ["  sin datos", ""]
-    filas = [("implementador", "clase", "n", "verificación 1.er intento", "rondas", "hallazgos", "CI 1.er intento")]
+    filas = [
+        (
+            "implementador", "clase", "n", "verificación 1.er intento", "rondas",
+            "hallazgos", "hallazgos del revisor", "CI 1.er intento",
+        )
+    ]
     for fila in calidad:
         filas.append(
             (
@@ -787,6 +825,7 @@ def seccion_de_calidad(calidad):
                 texto_de_medida(fila["verificacion_primer_intento"], lambda v: f"{v} %"),
                 texto_de_medida(fila["rondas"], decimal),
                 texto_de_medida(fila["hallazgos"], decimal),
+                texto_de_medida(fila["hallazgos_revisor"], decimal),
                 texto_de_medida(fila["ci_primer_intento"], lambda v: f"{v} %"),
             )
         )

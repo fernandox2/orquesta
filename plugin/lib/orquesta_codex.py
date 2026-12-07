@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import orquesta_cuenta as cuenta_lib
 import orquesta_registro as registro
@@ -167,6 +167,61 @@ def restar_uso(total, base):
     return {campo: max(0, total[campo] - base[campo]) for campo in CAMPOS_DE_USO}
 
 
+def sumar_usos(primero, segundo):
+    return {campo: primero[campo] + segundo[campo] for campo in CAMPOS_DE_USO}
+
+
+def sesion_padre_de(ruta):
+    try:
+        with open(ruta, "rb") as archivo:
+            apertura = json.loads(archivo.readline())
+    except (OSError, ValueError):
+        return None
+    payload = apertura.get("payload") if isinstance(apertura, dict) else None
+    return payload.get("parent_thread_id") if isinstance(payload, dict) else None
+
+
+def carpetas_de_dia_hasta_hoy(carpeta):
+    mes_carpeta, dia = os.path.split(carpeta)
+    anio_carpeta, mes = os.path.split(mes_carpeta)
+    raiz, anio = os.path.split(anio_carpeta)
+    try:
+        fecha = date(int(anio), int(mes), int(dia))
+    except ValueError:
+        return [carpeta]
+    carpetas = [carpeta]
+    while fecha < date.today():
+        fecha += timedelta(days=1)
+        carpetas.append(os.path.join(raiz, f"{fecha:%Y}", f"{fecha:%m}", f"{fecha:%d}"))
+    return carpetas
+
+
+def registros_hijos(ruta, sesion):
+    if not ruta or not sesion:
+        return []
+    carpeta, nombre = os.path.split(ruta)
+    candidatos = [
+        candidato
+        for del_dia in carpetas_de_dia_hasta_hoy(carpeta)
+        for candidato in sorted(glob.glob(os.path.join(glob.escape(del_dia), "rollout-*.jsonl")))
+        if os.path.basename(candidato) > nombre
+    ]
+    return [candidato for candidato in candidatos if sesion_padre_de(candidato) == sesion]
+
+
+def uso_con_hijos(ruta, sesion):
+    if not ruta:
+        return None
+    usos = [uso_acumulado_de(registro_hijo) for registro_hijo in [ruta, *registros_hijos(ruta, sesion)]]
+    presentes = [uso for uso in usos if uso is not None]
+    if not presentes:
+        return None
+    total = uso_en_cero()
+    for uso in presentes:
+        total = sumar_usos(total, uso)
+    return total
+
+
 def ultima_cuota_de(ruta):
     for objeto in objetos_desde_el_final(ruta):
         cuota = cuota_de_objeto(objeto)
@@ -193,6 +248,19 @@ def leer_registro(ruta):
         "ventanas": cuota["ventanas"],
         "plan": cuota["plan"],
         "actualizado": cuota["actualizado"],
+    }
+
+
+def leer_registro_con_hijos(ruta, sesion):
+    lecturas = [leer_registro(registro) for registro in [*reversed(registros_hijos(ruta, sesion)), ruta]]
+    con_cuota = [lectura for lectura in lecturas if lectura["ventanas"]]
+    vigente = max(con_cuota, key=lambda lectura: lectura["actualizado"] or 0) if con_cuota else lecturas[0]
+    return {
+        "modelo": next((lectura["modelo"] for lectura in lecturas if lectura["modelo"]), None),
+        "esfuerzo": next((lectura["esfuerzo"] for lectura in lecturas if lectura["esfuerzo"]), None),
+        "ventanas": vigente["ventanas"],
+        "plan": vigente["plan"],
+        "actualizado": vigente["actualizado"],
     }
 
 
