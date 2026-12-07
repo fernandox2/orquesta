@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orquesta-inicio\""
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orquesta\" hook session-start"
           }
         ]
       }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orquesta-guardia\""
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orquesta\" hook guard"
           }
         ]
       }

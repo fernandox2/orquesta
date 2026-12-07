@@ -6,10 +6,12 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 import orquesta_cuenta as cuenta_lib
+import orquesta_platform as platform
 import orquesta_registro as registro
 
 ESFUERZO_POR_CLASE = {"mecanico": "medium", "normal": "high", "dificil": "xhigh"}
 ESFUERZO_DE_SONNET_POR_CLASE = {"mecanico": "medium", "normal": "high", "dificil": "max"}
+CLASS_ALIASES = {"mechanical": "mecanico", "hard": "dificil"}
 RESERVA_PREDETERMINADA = 20
 LIBRE_MINIMO_CON_CLAUDE_AL_LIMITE = 5
 REGISTROS_PARA_CUOTA = 5
@@ -45,18 +47,18 @@ def es_numero(valor):
 
 
 def cuentas_codex(directorio=None):
-    definidas = os.environ.get("ORQUESTA_CODEX_CUENTAS") or registro.leer_config(
-        "orquesta.codexCuentas", directorio
+    definidas = registro.env_value("ORQUESTA_CODEX_ACCOUNTS") or registro.config_value(
+        "orquesta.codexAccounts", directorio
     )
     if definidas:
-        rutas = [os.path.expanduser(ruta) for ruta in definidas.split(":") if ruta]
+        rutas = [platform.native_path(os.path.expanduser(ruta)) for ruta in platform.split_path_list(definidas)]
     else:
         rutas = [os.path.expanduser("~/.codex")] + sorted(glob.glob(os.path.expanduser("~/.codex-*")))
     return [ruta for ruta in rutas if os.path.isfile(os.path.join(ruta, "auth.json"))]
 
 
 def etiqueta(home):
-    nombre = os.path.basename(home.rstrip("/"))
+    nombre = os.path.basename(os.path.normpath(home))
     return nombre[1:] if nombre.startswith(".") else nombre
 
 
@@ -432,7 +434,7 @@ def cuota_de(home, ahora):
 
 
 def modelo_de(home, directorio=None):
-    configurado = registro.leer_config("orquesta.codexModelo", directorio)
+    configurado = registro.config_value("orquesta.codexModel", directorio)
     if configurado:
         return configurado
     try:
@@ -450,6 +452,7 @@ def normalizar_clase(texto):
         return None
     descompuesto = unicodedata.normalize("NFD", texto.strip().lower())
     sin_tildes = "".join(caracter for caracter in descompuesto if not unicodedata.combining(caracter))
+    sin_tildes = CLASS_ALIASES.get(sin_tildes, sin_tildes)
     return sin_tildes if sin_tildes in ESFUERZO_POR_CLASE else None
 
 
@@ -479,23 +482,23 @@ def copiar_registro_de_sesion(home_origen, home_destino, sesion):
 
 
 def modo_mixto(directorio=None):
-    return (registro.leer_config("orquesta.modo", directorio) or "").strip().lower() == "mixto"
+    return registro.config_value("orquesta.mode", directorio, "").strip().lower() == "mixed"
 
 
 def entero_de_config(clave, directorio, defecto, minimo, maximo):
     try:
-        valor = int(registro.leer_config(clave, directorio))
+        valor = int(registro.config_value(clave, directorio))
     except (TypeError, ValueError):
         return defecto
     return valor if minimo <= valor <= maximo else defecto
 
 
 def reserva_de(directorio=None):
-    return entero_de_config("orquesta.codexReserva", directorio, RESERVA_PREDETERMINADA, 0, 100)
+    return entero_de_config("orquesta.codexReserve", directorio, RESERVA_PREDETERMINADA, 0, 100)
 
 
 def comparaciones_pendientes(directorio=None):
-    return entero_de_config("orquesta.comparar", directorio, 0, 0, 10**9)
+    return entero_de_config("orquesta.compare", directorio, 0, 0, 10**9)
 
 
 def proximo_reinicio(ventanas, ahora):
@@ -542,7 +545,7 @@ def cuenta_de_relevo(directorio, ahora, agotadas):
     candidatas = [
         cuenta
         for cuenta in con_formato_conocido(cuentas_con_cuota(directorio, ahora))
-        if os.path.realpath(cuenta["home"]) not in agotadas and cuenta["libre"] > 0
+        if cuenta["libre"] > 0 and not any(platform.same_path(cuenta["home"], home) for home in agotadas)
     ]
     return elegir_cuenta(candidatas)
 
@@ -573,29 +576,30 @@ def recomendacion_codex(accion, cuenta, clase, directorio, motivo=None):
 
 def recomendar(clase, directorio, ahora):
     if not modo_mixto(directorio):
-        return recomendacion_claude("orquesta.modo no es mixto")
-    if shutil.which("codex") is None:
-        return recomendacion_claude("codex no está instalado")
+        return recomendacion_claude("orquesta.mode is not mixed")
+    if platform.which("codex") is None:
+        return recomendacion_claude("codex is not installed")
     cuentas = cuentas_con_cuota(directorio, ahora)
     if not cuentas:
-        return recomendacion_claude("no hay cuentas de Codex con sesión iniciada")
+        return recomendacion_claude("no signed-in Codex accounts")
     cuentas = con_formato_conocido(cuentas)
     if not cuentas:
-        return recomendacion_claude("formato desconocido en la cuota de Codex")
+        return recomendacion_claude("unknown Codex quota format")
     reserva = reserva_de(directorio)
     sobre_la_reserva = [cuenta for cuenta in cuentas if cuenta["libre"] > reserva]
-    if sobre_la_reserva:
-        accion = "comparar" if comparaciones_pendientes(directorio) > 0 else "codex"
-        return recomendacion_codex(accion, elegir_cuenta(sobre_la_reserva), clase, directorio)
     al_limite = cuenta_lib.claude_al_limite(ahora)
+    if sobre_la_reserva:
+        accion = "compare" if not al_limite and comparaciones_pendientes(directorio) > 0 else "codex"
+        motivo = "claude at limit" if al_limite else None
+        return recomendacion_codex(accion, elegir_cuenta(sobre_la_reserva), clase, directorio, motivo)
     con_algo_libre = [cuenta for cuenta in cuentas if cuenta["libre"] >= LIBRE_MINIMO_CON_CLAUDE_AL_LIMITE]
     if al_limite and con_algo_libre:
         return recomendacion_codex(
-            "codex", elegir_cuenta(con_algo_libre), clase, directorio, "claude al límite"
+            "codex", elegir_cuenta(con_algo_libre), clase, directorio, "claude at limit"
         )
     libre = elegir_cuenta(cuentas)["libre"]
     if al_limite:
-        return recomendacion_claude("claude y codex al límite", libre)
+        return recomendacion_claude("claude and codex at limit", libre)
     return recomendacion_claude(
-        f"Codex tiene {int(round(libre))}% libre, bajo la reserva de {reserva}%", libre
+        f"Codex has {int(round(libre))}% free, below the {reserva}% reserve", libre
     )

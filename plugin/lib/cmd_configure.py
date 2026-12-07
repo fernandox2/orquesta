@@ -1,0 +1,414 @@
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+import orquesta_cuenta as cuenta_lib
+from orquesta_platform import IS_WINDOWS, is_dir_link, native_path, same_path, user_path_add, user_path_remove, which
+from orquesta_registro import config_key_in_use, config_value, env_value
+
+RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+EFECTO_MODELO = "claude-opus-5-5"
+OPCIONES = ("--dry-run", "--auto-cleanup", "--no-explore", "--statusline", "--remove")
+USO = "usage: orquesta configure [--dry-run] [--auto-cleanup] [--no-explore] [--statusline] [--remove]"
+PATRON_CARGA_DEL_SHELL = re.compile(
+    r"""(?:^|&&\s*)(?:source|\.)\s+(?:"([^"]+)"|'([^']+)'|([^\s;]+))(?:\s+#.*)?\s*$"""
+)
+
+
+class Contexto:
+    def __init__(self, cuenta, shell_rc, opciones):
+        self.cuenta = cuenta
+        self.shell_rc = shell_rc
+        self.aplicar = "--dry-run" not in opciones
+        self.opciones = opciones
+        self.acciones = []
+        self.avisos = []
+
+    def registrar(self, texto):
+        self.acciones.append(texto)
+
+    def avisar(self, texto):
+        self.avisos.append(texto)
+
+
+def linea_de_shell_rc(cuenta):
+    ruta = shell_script(cuenta, "orquesta.sh")
+    return f'[ -f "{ruta}" ] && . "{ruta}"'
+
+
+def shell_script(cuenta, nombre):
+    return os.path.join(cuenta_lib.ruta_estable(cuenta), "shell", nombre)
+
+
+def leer_texto(ruta):
+    with open(ruta, encoding="utf-8") as archivo:
+        return archivo.read()
+
+
+def agregar_linea(ruta, linea):
+    if not os.path.exists(ruta):
+        cuenta_lib.escribir_atomico(ruta, linea + "\n")
+        return
+    texto = leer_texto(ruta)
+    separador = "" if texto.endswith("\n") or not texto else "\n"
+    cuenta_lib.escribir_atomico(ruta, f"{texto}{separador}\n{linea}\n")
+
+
+def quitar_lineas(ruta, predicado):
+    if not os.path.exists(ruta):
+        return False
+    renglones = leer_texto(ruta).split("\n")
+    posiciones = [i for i, renglon in enumerate(renglones) if predicado(renglon)]
+    if not posiciones:
+        return False
+    for posicion in reversed(posiciones):
+        del renglones[posicion]
+        if posicion > 0 and renglones[posicion - 1] == "" and posicion == len(renglones) - 1:
+            del renglones[posicion - 1]
+    cuenta_lib.escribir_atomico(ruta, "\n".join(renglones))
+    return True
+
+
+def ruta_cargada_por(renglon):
+    if renglon.lstrip().startswith("#"):
+        return None
+    coincidencia = PATRON_CARGA_DEL_SHELL.search(renglon.strip())
+    if not coincidencia:
+        return None
+    ruta = next(grupo for grupo in coincidencia.groups() if grupo is not None)
+    if os.path.basename(ruta) not in ("orquesta.sh", "orquesta.zsh"):
+        return None
+    return os.path.expanduser(os.path.expandvars(ruta))
+
+
+def loads_this_account(renglon, cuenta):
+    ruta = ruta_cargada_por(renglon)
+    return ruta is not None and same_path(ruta, shell_script(cuenta, os.path.basename(ruta)))
+
+
+def es_carga_obsoleta(renglon):
+    ruta = ruta_cargada_por(renglon)
+    return (
+        ruta is not None
+        and ruta.endswith("/orquesta/shell/orquesta.zsh")
+        and not os.path.exists(ruta)
+    )
+
+
+def configure_user_path(ctx, remove=False):
+    carpeta = os.path.join(cuenta_lib.ruta_estable(ctx.cuenta), "bin")
+    change = user_path_remove if remove else user_path_add
+    if not ctx.aplicar or change(carpeta):
+        if remove:
+            ctx.registrar(f"User PATH: remove {carpeta}")
+        else:
+            ctx.registrar(f"User PATH: add {carpeta}")
+    if not remove:
+        ctx.avisar("New terminals can run orquesta")
+
+
+def configurar_shell_rc(ctx):
+    if IS_WINDOWS:
+        configure_user_path(ctx)
+        return
+    nuestra = linea_de_shell_rc(ctx.cuenta)
+    renglones = leer_texto(ctx.shell_rc).split("\n") if os.path.exists(ctx.shell_rc) else []
+    if any(loads_this_account(renglon, ctx.cuenta) for renglon in renglones):
+        return
+    obsoletas = [i for i, renglon in enumerate(renglones) if es_carga_obsoleta(renglon)]
+    if obsoletas:
+        ctx.registrar(f"{ctx.shell_rc}: replace line sourcing a missing orquesta.zsh")
+        if ctx.aplicar:
+            renglones[obsoletas[0]] = nuestra
+            for posicion in reversed(obsoletas[1:]):
+                del renglones[posicion]
+            cuenta_lib.escribir_atomico(ctx.shell_rc, "\n".join(renglones))
+        return
+    if any(ruta_cargada_por(renglon) is not None for renglon in renglones):
+        return
+    ctx.registrar(f"{ctx.shell_rc}: add line sourcing orquesta.sh")
+    if ctx.aplicar:
+        agregar_linea(ctx.shell_rc, nuestra)
+
+
+def configurar_copia_estable(ctx):
+    existia = os.path.isdir(cuenta_lib.ruta_estable(ctx.cuenta))
+    cambiados = cuenta_lib.sincronizar_copia_estable(RAIZ_PLUGIN, ctx.cuenta, ctx.aplicar)
+    if not cambiados:
+        return
+    verbo = "updated" if existia else "created"
+    ctx.registrar(f"Stable copy {verbo} at {cuenta_lib.ruta_estable(ctx.cuenta)}")
+    if ctx.aplicar and not os.path.exists(os.path.join(cuenta_lib.ruta_estable(ctx.cuenta), "estado.json")):
+        cuenta_lib.guardar_estado(ctx.cuenta, {})
+
+
+def apunta_a_orquesta(enlace):
+    return "orquesta" in os.path.normcase(os.path.realpath(enlace)).split(os.sep)
+
+
+def explore_es_nuestro(cuenta):
+    destino = cuenta_lib.ruta_explore(cuenta)
+    if os.path.islink(destino):
+        return apunta_a_orquesta(destino)
+    if cuenta_lib.explore_es_copia_sin_tocar(cuenta):
+        return True
+    origen = os.path.join(RAIZ_PLUGIN, cuenta_lib.EXPLORE_RELATIVO)
+    return os.path.isfile(destino) and cuenta_lib.sha256_de(destino) == cuenta_lib.sha256_de(origen)
+
+
+def configurar_explore(ctx):
+    if "--no-explore" in ctx.opciones:
+        return
+    destino = cuenta_lib.ruta_explore(ctx.cuenta)
+    origen = os.path.join(RAIZ_PLUGIN, cuenta_lib.EXPLORE_RELATIVO)
+    if not os.path.lexists(destino):
+        ctx.registrar(f"Explore copied to {destino}")
+    elif not explore_es_nuestro(ctx.cuenta):
+        ctx.avisar(f"{destino} already has a custom Explore (use --no-explore to skip this check)")
+        return
+    elif os.path.islink(destino):
+        ctx.registrar(f"Explore: replaced legacy link with a copy at {destino}")
+        if ctx.aplicar:
+            os.unlink(destino)
+    elif cuenta_lib.sha256_de(destino) == cuenta_lib.sha256_de(origen):
+        estado = cuenta_lib.leer_estado(ctx.cuenta)
+        if estado.get(cuenta_lib.CLAVE_SHA_EXPLORE) != cuenta_lib.sha256_de(origen) and ctx.aplicar:
+            estado[cuenta_lib.CLAVE_SHA_EXPLORE] = cuenta_lib.sha256_de(origen)
+            cuenta_lib.guardar_estado(ctx.cuenta, estado)
+        return
+    else:
+        ctx.registrar(f"Explore updated at {destino}")
+    if ctx.aplicar:
+        cuenta_lib.instalar_explore(RAIZ_PLUGIN, ctx.cuenta)
+
+
+def cargar_ajustes(ruta, ctx):
+    if not os.path.exists(ruta):
+        return {}
+    try:
+        ajustes = json.loads(leer_texto(ruta))
+    except ValueError:
+        ctx.avisar(f"{ruta} contains invalid JSON")
+        return None
+    if not isinstance(ajustes, dict):
+        ctx.avisar(f"{ruta} does not contain a JSON object")
+        return None
+    return ajustes
+
+
+def guardar_ajustes(ruta, ajustes):
+    respaldo = ruta + ".orquesta.bak"
+    if os.path.exists(ruta) and not os.path.exists(respaldo):
+        shutil.copy2(ruta, respaldo)
+    cuenta_lib.escribir_atomico(ruta, json.dumps(ajustes, indent=2, ensure_ascii=False) + "\n")
+
+
+def comando_de(existente):
+    return str(existente.get("command", "")) if isinstance(existente, dict) else ""
+
+
+def mezclar_barra(ajustes, ctx, hechos):
+    if cuenta_lib.migrate_statusline(ajustes, ctx.cuenta):
+        hechos.append("settings.json: migrated Orquesta status line")
+        return True
+    existente = ajustes.get("statusLine")
+    comando = comando_de(existente)
+    actual = cuenta_lib.comando_de_barra(ctx.cuenta)
+    if comando == actual:
+        return False
+    if existente is None or legacy_statusline_before_1x(comando) or "--statusline" in ctx.opciones:
+        ajustes["statusLine"] = {"type": "command", "command": actual}
+        hechos.append("settings.json: Orquesta status line")
+    elif "orquesta-barra" not in comando:
+        ctx.avisar("settings.json already has a custom status line (use --statusline to replace it)")
+    return False
+
+
+def legacy_statusline_before_1x(comando):
+    return comando.strip('"').endswith("/orquesta/bin/barra-estado")
+
+
+def mezclar_modelo(ajustes, hechos):
+    configuracion = ajustes.setdefault("modelSettings", {})
+    del_modelo = configuracion.setdefault(EFECTO_MODELO, {})
+    if "effortLevel" not in del_modelo:
+        del_modelo["effortLevel"] = "high"
+        hechos.append(f"settings.json: high effort for {EFECTO_MODELO}")
+    if "model" not in ajustes:
+        ajustes["model"] = "opus"
+        hechos.append("settings.json: opus model")
+
+
+def quitar_barra(ajustes, ctx, hechos):
+    existente = ajustes.get("statusLine")
+    comando = comando_de(existente)
+    if (
+        comando == cuenta_lib.comando_de_barra(ctx.cuenta)
+        or cuenta_lib.legacy_statusline(comando, ctx.cuenta)
+        or legacy_statusline_before_1x(comando)
+    ):
+        del ajustes["statusLine"]
+        hechos.append("settings.json: Orquesta status line removed")
+
+
+def procesar_ajustes(ctx, transformar):
+    ruta = os.path.join(ctx.cuenta, "settings.json")
+    ajustes = cargar_ajustes(ruta, ctx)
+    if ajustes is None:
+        return
+    original = copy.deepcopy(ajustes)
+    hechos = []
+    try:
+        transformar(ajustes, ctx, hechos)
+    except (TypeError, AttributeError):
+        ctx.avisar(f"{ruta} has an unexpected structure")
+        return
+    if ajustes == original:
+        return
+    for hecho in hechos:
+        ctx.registrar(hecho)
+    if ctx.aplicar:
+        guardar_ajustes(ruta, ajustes)
+
+
+def configurar_ajustes(ctx):
+    def transformar(ajustes, contexto, hechos):
+        migrated = mezclar_barra(ajustes, contexto, hechos)
+        try:
+            mezclar_modelo(ajustes, hechos)
+        except (TypeError, AttributeError):
+            if not migrated:
+                raise
+            contexto.avisar("settings.json has an unexpected modelSettings structure")
+
+    procesar_ajustes(ctx, transformar)
+
+
+def limpieza_global_activada():
+    return config_value("orquesta.cleanup", args=("--global", "--type=bool")) == "true"
+
+
+def configurar_limpieza_automatica(ctx):
+    if "--auto-cleanup" not in ctx.opciones or limpieza_global_activada():
+        return
+    ctx.registrar("git: set global orquesta.cleanup true")
+    if ctx.aplicar:
+        git = which("git")
+        if not git:
+            raise OSError("git not found")
+        subprocess.run([git, "config", "--global", "orquesta.cleanup", "true"], check=True)
+
+
+def quitar_explore(ctx):
+    destino = cuenta_lib.ruta_explore(ctx.cuenta)
+    if not os.path.lexists(destino) or not explore_es_nuestro(ctx.cuenta):
+        return
+    ctx.registrar(f"Explore removed from {destino}")
+    if ctx.aplicar:
+        os.unlink(destino)
+
+
+def quitar_linea_de_shell_rc(ctx):
+    if IS_WINDOWS:
+        configure_user_path(ctx, remove=True)
+        return
+    if not os.path.isfile(ctx.shell_rc):
+        return
+
+    def nuestra(renglon):
+        return loads_this_account(renglon, ctx.cuenta)
+
+    if not any(nuestra(renglon) for renglon in leer_texto(ctx.shell_rc).split("\n")):
+        return
+    ctx.registrar(f"{ctx.shell_rc}: remove Orquesta source lines")
+    if ctx.aplicar:
+        quitar_lineas(ctx.shell_rc, nuestra)
+
+
+def quitar_copia_estable(ctx):
+    carpeta = cuenta_lib.ruta_estable(ctx.cuenta)
+    if not os.path.isdir(carpeta) or is_dir_link(carpeta):
+        return
+    ctx.registrar(f"Stable copy removed from {carpeta}")
+    if ctx.aplicar:
+        shutil.rmtree(carpeta)
+
+
+def quitar_todo(ctx):
+    quitar_explore(ctx)
+    procesar_ajustes(ctx, quitar_barra)
+    quitar_linea_de_shell_rc(ctx)
+    quitar_copia_estable(ctx)
+    ajustes = cargar_ajustes(os.path.join(ctx.cuenta, "settings.json"), Contexto(ctx.cuenta, ctx.shell_rc, ()))
+    modelos = ajustes.get("modelSettings") if ajustes else None
+    if ajustes and ("model" in ajustes or (isinstance(modelos, dict) and EFECTO_MODELO in modelos)):
+        ctx.avisar("Remove model and effortLevel manually from settings.json if desired")
+    cleanup_key = config_key_in_use("orquesta.cleanup", args=("--global",))
+    ctx.avisar(f"Disable automatic cleanup with git config --global --unset {cleanup_key}")
+
+
+def configurar_todo(ctx):
+    configurar_ajustes(ctx)
+    configurar_copia_estable(ctx)
+    configurar_explore(ctx)
+    configurar_shell_rc(ctx)
+    configurar_limpieza_automatica(ctx)
+
+
+def shell_rc():
+    if IS_WINDOWS:
+        return None
+    override = env_value("ORQUESTA_SHELL_RC")
+    if override:
+        return native_path(os.path.expanduser(override))
+    shell = os.path.basename(os.environ.get("SHELL", "zsh"))
+    if shell == "bash":
+        return os.path.expanduser("~/.bash_profile" if sys.platform == "darwin" else "~/.bashrc")
+    return os.path.expanduser("~/.zshrc")
+
+
+def print_language(cuenta):
+    ruta = os.path.join(cuenta, "settings.json")
+    try:
+        ajustes = json.loads(leer_texto(ruta))
+    except (OSError, ValueError):
+        ajustes = {}
+    language = ajustes.get("language") if isinstance(ajustes, dict) else None
+    print(f"Claude Code language: {language or 'not set'}")
+    print('Set it with /config or add "language": "spanish" to settings.json')
+
+
+def main(argumentos):
+    if argumentos in (["--help"], ["-h"]):
+        print(USO)
+        return 0
+    if any(opcion not in OPCIONES for opcion in argumentos):
+        print(f"orquesta configure: unknown option\n{USO}", file=sys.stderr)
+        return 2
+    if "--remove" in argumentos and set(argumentos) - {"--remove", "--dry-run"}:
+        print(f"orquesta configure: --remove only accepts --dry-run\n{USO}", file=sys.stderr)
+        return 2
+    ctx = Contexto(cuenta_lib.cuenta_actual(), shell_rc(), tuple(argumentos))
+    if not ctx.aplicar:
+        print("Dry run")
+    try:
+        if "--remove" in argumentos:
+            quitar_todo(ctx)
+        else:
+            configurar_todo(ctx)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"orquesta configure: {error}", file=sys.stderr)
+        return 1
+    prefijo = "Would apply: " if not ctx.aplicar else ""
+    for accion in ctx.acciones:
+        print(f"{prefijo}{accion}")
+    if not ctx.acciones:
+        print("No changes")
+    for aviso in ctx.avisos:
+        print(f"Notice: {aviso}")
+    print_language(ctx.cuenta)
+    return 0

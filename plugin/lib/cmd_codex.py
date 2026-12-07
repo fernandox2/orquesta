@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import contextlib
 import json
 import os
@@ -12,89 +11,86 @@ import threading
 import time
 from datetime import datetime, timezone
 
-sys.dont_write_bytecode = True
-RAIZ_PLUGIN = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
-sys.path.insert(0, os.path.join(RAIZ_PLUGIN, "lib"))
+import orquesta_codex as codex_lib
+import orquesta_platform as platform
+import orquesta_registro as registro_lib
 
-import orquesta_codex as codex_lib  # noqa: E402
-import orquesta_registro as registro_lib  # noqa: E402
-
+RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 USO = (
-    "uso: orquesta-codex [--aparte] [--clase mecanico|normal|dificil] [--cuenta <etiqueta>] "
-    '[--preparar "<comando>"] [--tiempo-max <minutos>] --encargo <archivo|->\n'
-    '     orquesta-codex [--aparte] [--tiempo-max <minutos>] --continuar "<correcciones>"\n'
-    "     orquesta-codex --adoptar\n"
-    "     orquesta-codex --revisar [--aparte] [--cuenta <etiqueta>] [--tiempo-max <minutos>] [--encargo <archivo|->]\n"
-    "salida: 0 ok, 1 fallo, 2 rechazo o uso, 3 Codex sin cuota (sigue con Sonnet), 124 tiempo"
+    "usage: orquesta codex [--separate] [--class mechanical|normal|hard] [--account <label>] "
+    '[--setup "<command>"] [--max-minutes <minutes>] --brief <file|->\n'
+    '       orquesta codex [--separate] [--max-minutes <minutes>] --continue "<fixes>"\n'
+    "       orquesta codex --adopt\n"
+    "       orquesta codex --review [--separate] [--account <label>] [--max-minutes <minutes>] [--brief <file|->]\n"
+    "--setup runs with /bin/sh -c on POSIX, or Git Bash -c on Windows when available, otherwise cmd /c\n"
+    "exit codes: 0 ok, 1 failure, 2 rejected or invalid usage, 3 out of quota, 124 timeout, 130 interrupted"
 )
 SALIDA_FALLO = 1
 SALIDA_USO = 2
 SALIDA_SIN_CUOTA = 3
 SALIDA_TIEMPO = 124
 SALIDA_INTERRUMPIDO = 130
-SIN_ENCARGO = "orquesta-codex: no se puede seguir en otra cuenta: falta el encargo original (encargo.md)"
+SIN_ENCARGO = "orquesta codex: cannot continue on another account: the original brief (encargo.md) is missing"
 MAXIMO_DE_RELEVOS = 3
 TITULO_DE_CORRIDA = "Codex"
-TITULO_DE_REVISION = "Revisión de Codex"
+TITULO_DE_REVISION = "Codex review"
 MINUTOS_PREDETERMINADOS = 40
 ESFUERZO_DE_REVISION = "high"
-SIGUIENTE_PASO_SIN_CUOTA_EN_REVISION = "Sigue con: Explore model=sonnet effort=high"
+SIGUIENTE_PASO_SIN_CUOTA_EN_REVISION = "Continue with: orquesta:implementer model=sonnet effort=high"
 CRITERIOS_DE_REVISION = (
-    "Criterios:\n"
-    "- Objetivo: cumple cada punto del encargo y nada más.\n"
-    "- Correcto: casos borde, errores, datos existentes y concurrencia si aplica.\n"
-    "- Pruebas: prueban el comportamiento pedido y en un fix fallan sin el cambio.\n"
-    "- Simple: sin código de más ni abstracciones que sobren, y reusa lo existente.\n"
-    "- Reglas: las del proyecto (AGENTS.md o CLAUDE.md)."
+    "Criteria:\n"
+    "- Scope: meet every requirement in the brief and stay within its scope.\n"
+    "- Correctness: cover edge cases, errors, existing data and concurrency where applicable.\n"
+    "- Tests: cover the requested behavior and fail without the fix.\n"
+    "- Simplicity: reuse existing code and keep abstractions to a minimum.\n"
+    "- Project rules: follow AGENTS.md or CLAUDE.md."
 )
 CIERRE_DE_REVISION = (
-    "No cambies archivos. Reporta cada hallazgo con ruta:línea, si es bloqueante o menor, y por qué. "
-    "Si no hay hallazgos, dilo."
+    "Do not edit files. Report each finding in English with its path:line, severity (blocking or minor), and reason. "
+    "If there are no findings, say so."
 )
 INTRODUCCION_DE_REVISION = (
-    "Revisa los cambios sin commitear de este worktree "
-    "(git status, git diff HEAD para lo staged y lo no staged, y los archivos nuevos sin seguimiento)"
+    "Review the uncommitted changes in this worktree "
+    "(git status, git diff HEAD for staged and unstaged changes, and new untracked files)"
 )
 LIMITE_DE_DIFF_EN_REVISION = 150_000
 CONSIGNA_DE_REVISION_CON_DIFF = (
-    "Lee solo el diff, esos archivos y la guía del proyecto (AGENTS.md o CLAUDE.md). "
-    "Abre otro archivo únicamente para confirmar un hallazgo concreto; no recorras el repo. "
-    "Cada comando cuenta: junta en uno solo varias lecturas (rangos con sed -n, no archivos enteros), "
-    "recorta las salidas largas y corre las verificaciones que necesites juntas, una sola vez."
+    "Read only the diff, those files and the project guide (AGENTS.md or CLAUDE.md). "
+    "Open another file only to confirm a specific finding. Do not scan the repository. "
+    "Batch file reads, use sed -n for line ranges, trim long output, and run the required checks together once."
 )
 PATRON_DE_REVISION = re.compile(r"revision-(\d+)\.(?:md|jsonl|err)$")
 SEGUNDOS_DE_GRACIA = 10
 SEGUNDOS_DE_ESPERA_DEL_LECTOR = 5
 PREAMBULO = (
-    "Eres el implementador de Orquesta y trabajas con Codex, en un entorno aislado que solo escribe "
-    "en este worktree. Tus reglas son las que siguen. "
-    "Sigue también las guías del proyecto: los CLAUDE.md de la raíz y de cada carpeta que tocas, además de AGENTS.md. "
-    "No intentes commitear, hacer push ni abrir PR: "
-    "el director lo hace después de revisar tu trabajo. Tu último mensaje es el reporte."
+    "You are the Orquesta implementer working in Codex, in an isolated environment that can write only to this worktree. "
+    "Follow the rules below and the project guides, including the root CLAUDE.md, any CLAUDE.md in folders you edit, "
+    "and AGENTS.md. Do not commit, push or open a PR. The director handles that after reviewing your work. "
+    "Write your final report in English."
 )
 AVISO_DE_RELEVO = (
-    "Se acabó la cuota de la cuenta anterior. Sigue donde quedaste, con el mismo encargo "
-    "y el mismo formato de reporte.\n"
+    "The previous account ran out of quota. Pick up where you left off with the same brief and report format.\n"
 )
 AVISO_DE_INTENTO_A_MEDIAS = (
-    "Un intento anterior quedó a medias en este worktree: revisa `git status` y `git diff`, "
-    "y completa sin rehacer lo que esté bien."
+    "A previous attempt stopped partway through this worktree. Check `git status` and `git diff` and finish the work "
+    "while preserving changes that already meet the brief."
 )
 PATRON_SIN_CUOTA = re.compile(r"usage limit|rate limit|quota|limit reached", re.IGNORECASE)
+FLAG_OPTIONS = {"--separate": "aparte", "--adopt": "adoptar", "--review": "revisar"}
 OPCIONES_CON_VALOR = {
-    "--clase": "clase",
-    "--cuenta": "cuenta",
-    "--preparar": "preparar",
-    "--tiempo-max": "tiempo_max",
-    "--encargo": "encargo",
-    "--continuar": "continuar",
+    "--class": "clase",
+    "--account": "cuenta",
+    "--setup": "preparar",
+    "--max-minutes": "tiempo_max",
+    "--brief": "encargo",
+    "--continue": "continuar",
 }
 OPCIONES_DE_CORRIDA_NUEVA = {
-    "--aparte", "--clase", "--cuenta", "--preparar", "--tiempo-max", "--encargo",
+    "--separate", "--class", "--account", "--setup", "--max-minutes", "--brief",
 }
-OPCIONES_DE_CONTINUACION = {"--aparte", "--tiempo-max", "--continuar"}
-OPCIONES_DE_ADOPCION = {"--adoptar"}
-OPCIONES_DE_REVISION = {"--revisar", "--aparte", "--cuenta", "--tiempo-max", "--encargo"}
+OPCIONES_DE_CONTINUACION = {"--separate", "--max-minutes", "--continue"}
+OPCIONES_DE_ADOPCION = {"--adopt"}
+OPCIONES_DE_REVISION = {"--review", "--separate", "--account", "--max-minutes", "--brief"}
 DIFERENCIA_CON_HEAD = [
     "diff", "--cached", "--binary", "--no-color", "--no-ext-diff",
     "--src-prefix=a/", "--dst-prefix=b/", "HEAD",
@@ -125,8 +121,8 @@ def leer_argumentos(argumentos):
     pendientes = list(argumentos)
     while pendientes:
         actual = pendientes.pop(0)
-        if actual in ("--aparte", "--adoptar", "--revisar"):
-            opciones[actual[2:]] = True
+        if actual in FLAG_OPTIONS:
+            opciones[FLAG_OPTIONS[actual]] = True
         elif actual in OPCIONES_CON_VALOR and pendientes:
             opciones[OPCIONES_CON_VALOR[actual]] = pendientes.pop(0)
         else:
@@ -157,17 +153,24 @@ def validar_opciones(opciones, dadas):
     return {**opciones, "clase": clase, "tiempo_max": minutos}
 
 
+def git_command(argumentos):
+    executable = platform.which("git")
+    if executable is None:
+        raise Fallo("git is not on PATH")
+    return [os.path.abspath(executable), *argumentos]
+
+
 def correr_git(argumentos, directorio, salida=None):
     resultado = subprocess.run(
-        ["git", *argumentos],
+        git_command(argumentos),
         cwd=directorio,
         stdin=subprocess.DEVNULL,
         stdout=salida or subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     if resultado.returncode != 0:
-        detalle = resultado.stderr.decode("utf-8", "replace").strip() or f"código {resultado.returncode}"
-        raise Fallo(f"git {' '.join(argumentos)} falló: {detalle}")
+        detalle = resultado.stderr.decode("utf-8", "replace").strip() or f"exit code {resultado.returncode}"
+        raise Fallo(f"git {' '.join(argumentos)} failed: {detalle}")
     return resultado
 
 
@@ -197,15 +200,17 @@ def identidad_de_la_tarea():
     identidad = registro_lib.identidad()
     if identidad is None or not registro_lib.es_worktree_enlazado(os.getcwd()):
         raise Rechazo(
-            "hay que correr dentro del worktree enlazado de la tarea: "
-            "esto es el checkout principal o no es un repo git"
+            "run from the task's linked worktree: "
+            "this is the main checkout or is outside a git repository"
         )
     return identidad
 
 
 def exigir_codex_instalado():
-    if shutil.which("codex") is None:
-        raise Rechazo("codex no está en el PATH")
+    executable = platform.which("codex")
+    if executable is None:
+        raise Rechazo("codex is not on PATH")
+    return os.path.abspath(executable)
 
 
 def leer_encargo(origen):
@@ -213,12 +218,12 @@ def leer_encargo(origen):
         if origen == "-":
             texto = sys.stdin.buffer.read().decode("utf-8", "replace")
         else:
-            with open(origen, encoding="utf-8", errors="replace") as archivo:
+            with open(platform.native_path(origen), encoding="utf-8", errors="replace") as archivo:
                 texto = archivo.read()
     except OSError as error:
-        raise Rechazo(f"no se pudo leer el encargo ({error})")
+        raise Rechazo(f"could not read the brief ({error})")
     if not texto.strip():
-        raise Rechazo("el encargo está vacío")
+        raise Rechazo("the brief is empty")
     return texto.strip()
 
 
@@ -227,15 +232,15 @@ def cuenta_para_la_corrida(etiqueta_pedida, directorio):
     if etiqueta_pedida:
         cuentas = [cuenta for cuenta in cuentas if cuenta["etiqueta"] == etiqueta_pedida]
         if not cuentas:
-            raise Rechazo(f"no hay una cuenta de Codex con la etiqueta {etiqueta_pedida}")
+            raise Rechazo(f"no Codex account with label {etiqueta_pedida}")
     elif not cuentas:
-        raise Rechazo("no hay cuentas de Codex con sesión iniciada: CODEX_HOME=<carpeta> codex login")
+        raise Rechazo("no signed-in Codex accounts: set CODEX_HOME and run codex login")
     elegibles = codex_lib.con_formato_conocido(cuentas)
     if not elegibles and etiqueta_pedida:
         return cuentas[0]
     if not elegibles:
         raise Rechazo(
-            f"ninguna cuenta de Codex tiene la cuota en un formato conocido: {registro_lib.REVISAR_FORMATOS}"
+            f"no Codex account has a known quota format: {registro_lib.REVISAR_FORMATOS}"
         )
     return codex_lib.elegir_cuenta(elegibles)
 
@@ -248,19 +253,19 @@ def cuerpo_del_implementador():
 
 
 def instrucciones_nuevas(encargo):
-    return f"{PREAMBULO}\n\n{cuerpo_del_implementador()}\n\n## Encargo\n\n{encargo}\n"
+    return f"{PREAMBULO}\n\n{cuerpo_del_implementador()}\n\n## Brief\n\n{encargo}\n"
 
 
 def instrucciones_de_correccion(correcciones):
     return (
-        f"Correcciones del director:\n\n{correcciones.strip()}\n\n"
-        "Al terminar, reporta con el mismo formato.\n"
+        f"Fixes from the director:\n\n{correcciones.strip()}\n\n"
+        "Report in English using the same format.\n"
     )
 
 
 def leer_diff_acotado(argumentos, destino, restante, exigir_salida):
     proceso = subprocess.Popen(
-        ["git", *argumentos],
+        git_command(argumentos),
         cwd=destino,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -321,21 +326,21 @@ def instrucciones_de_revision(encargo, destino):
     contenido = diff_de_revision(destino)
     if contenido is None:
         if encargo:
-            objetivo = f"{INTRODUCCION_DE_REVISION} contra este encargo:\n\n{encargo}"
+            objetivo = f"{INTRODUCCION_DE_REVISION} against this brief:\n\n{encargo}"
         else:
-            objetivo = f"{INTRODUCCION_DE_REVISION} según el objetivo que se desprende del diff."
+            objetivo = f"{INTRODUCCION_DE_REVISION} against the goal implied by the diff."
         return f"{objetivo}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
     archivos, diff = contenido
     if encargo:
-        objetivo = f"Revisa este cambio sin commitear contra el encargo:\n\n{encargo}"
+        objetivo = f"Review this uncommitted change against the brief:\n\n{encargo}"
     else:
-        objetivo = "Revisa este cambio sin commitear según el objetivo que se desprende del diff."
+        objetivo = "Review this uncommitted change against the goal implied by the diff."
     lista = "\n".join(f"- {legible(ruta)}" for ruta in archivos)
     diff = diff.rstrip("\n")
     cerco = cerco_de_diff(diff)
     return (
-        f"{objetivo}\n\nArchivos tocados:\n{lista}\n\n"
-        f"Diff completo (git diff HEAD y los archivos nuevos):\n{cerco}diff\n{diff}\n{cerco}\n\n"
+        f"{objetivo}\n\nChanged files:\n{lista}\n\n"
+        f"Full diff (git diff HEAD and new files):\n{cerco}diff\n{diff}\n{cerco}\n\n"
         f"{CONSIGNA_DE_REVISION_CON_DIFF}\n\n{CRITERIOS_DE_REVISION}\n\n{CIERRE_DE_REVISION}\n"
     )
 
@@ -343,7 +348,7 @@ def instrucciones_de_revision(encargo, destino):
 def instrucciones_de_reemplazo(contexto):
     partes = [contexto["encargo"]]
     if contexto["correcciones"]:
-        partes.append(f"Correcciones del director:\n\n{contexto['correcciones'].strip()}")
+        partes.append(f"Fixes from the director:\n\n{contexto['correcciones'].strip()}")
     partes.append(AVISO_DE_INTENTO_A_MEDIAS)
     return instrucciones_nuevas("\n\n".join(partes))
 
@@ -363,7 +368,7 @@ def copiar_archivos_incluidos(tarea, destino):
             os.makedirs(os.path.dirname(copia), exist_ok=True)
             shutil.copy2(origen, copia, follow_symlinks=False)
         except OSError as error:
-            raise Fallo(f"no se pudo copiar {relativa} al worktree aparte ({error})")
+            raise Fallo(f"could not copy {relativa} to the separate worktree ({error})")
 
 
 def crear_worktree_aparte(tarea, ruta):
@@ -377,7 +382,7 @@ def destino_de_corrida_nueva(aparte, identidad):
         return identidad["worktree"]
     ruta = registro_lib.ruta_aparte(identidad["tarea"])
     if os.path.exists(ruta):
-        raise Rechazo(f"{ruta} ya existe: usa --continuar o ciérralo")
+        raise Rechazo(f"{ruta} already exists: use --continue or close it")
     crear_worktree_aparte(identidad["tarea"], ruta)
     return os.path.realpath(ruta)
 
@@ -387,22 +392,26 @@ def destino_de_continuacion(aparte, identidad):
         return identidad["worktree"]
     ruta = registro_lib.ruta_aparte(identidad["tarea"])
     if not os.path.isdir(ruta):
-        raise Rechazo(f"{ruta} no existe: se crea con --aparte en una corrida nueva")
+        raise Rechazo(f"{ruta} does not exist: start a new run with --separate to create it")
     destino = os.path.realpath(ruta)
     del_aparte = registro_lib.identidad(destino) if registro_lib.es_worktree_enlazado(destino) else None
-    if del_aparte is None or del_aparte["worktree"] != destino or del_aparte["repo"] != identidad["repo"]:
-        raise Rechazo(f"{ruta} no es un worktree enlazado de {identidad['repo']}: se crea con --aparte en una corrida nueva")
+    if (
+        del_aparte is None
+        or not platform.same_path(del_aparte["worktree"], destino)
+        or not platform.same_path(del_aparte["repo"], identidad["repo"])
+    ):
+        raise Rechazo(f"{ruta} is not a linked worktree of {identidad['repo']}: start a new run with --separate to create it")
     return destino
 
 
 def ruta_de_estado(destino):
     git_dir = correr_git(["rev-parse", "--absolute-git-dir"], destino).stdout
-    return os.path.join(os.fsdecode(git_dir).strip(), "orquesta")
+    return os.path.normpath(os.path.join(os.fsdecode(git_dir).strip(), "orquesta"))
 
 
 def leer_pid(ruta):
     try:
-        with open(ruta) as archivo:
+        with open(ruta, encoding="utf-8") as archivo:
             pid = int(archivo.read().strip())
     except (OSError, ValueError):
         return None
@@ -410,15 +419,7 @@ def leer_pid(ruta):
 
 
 def pid_vivo(pid):
-    if pid is None:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return pid is not None and platform.pid_alive(pid)
 
 
 def tomar_pid(ruta):
@@ -428,13 +429,13 @@ def tomar_pid(ruta):
         except FileExistsError:
             pid = leer_pid(ruta)
             if pid_vivo(pid):
-                raise Rechazo(f"ya hay una corrida de Codex en curso (pid {pid})")
+                raise Rechazo(f"a Codex run is already in progress (pid {pid})")
             quitar_si_existe(ruta)
             continue
-        with os.fdopen(descriptor, "w") as archivo:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as archivo:
             archivo.write(f"{os.getpid()}\n")
         return
-    raise Rechazo(f"no se pudo tomar {ruta}")
+    raise Rechazo(f"could not acquire {ruta}")
 
 
 @contextlib.contextmanager
@@ -458,9 +459,9 @@ def leer_json_de_estado(estado):
 def leer_estado_guardado(estado, destino):
     guardado = leer_json_de_estado(estado)
     if guardado is None:
-        raise Rechazo(f"no hay una corrida anterior en {destino}: usa --encargo")
+        raise Rechazo(f"no previous run in {destino}: use --brief")
     if not guardado.get("sesion"):
-        raise Rechazo("la corrida anterior no llegó a abrir una sesión de Codex: usa --encargo")
+        raise Rechazo("the previous run did not open a Codex session: use --brief")
     return guardado
 
 
@@ -474,7 +475,7 @@ def acumulado_guardado(estado):
 
 
 def guardar_encargo(estado, encargo):
-    with open(os.path.join(estado, "encargo.md"), "w", encoding="utf-8") as archivo:
+    with open(os.path.join(estado, "encargo.md"), "w", encoding="utf-8", newline="\n") as archivo:
         archivo.write(f"{encargo}\n")
 
 
@@ -488,16 +489,46 @@ def leer_encargo_guardado(estado):
 
 def guardar_estado(estado, datos):
     descriptor, temporal = tempfile.mkstemp(dir=estado, prefix=".codex-")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as archivo:
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as archivo:
         json.dump(datos, archivo, ensure_ascii=False, indent=2)
         archivo.write("\n")
     os.replace(temporal, os.path.join(estado, "codex.json"))
 
 
+def git_bash():
+    git = platform.which("git")
+    roots = [
+        os.path.join(base, "Git")
+        for name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")
+        if (base := os.environ.get(name))
+    ]
+    if git:
+        git_dir = os.path.dirname(git)
+        roots[:0] = [os.path.dirname(git_dir), os.path.dirname(os.path.dirname(git_dir))]
+    for root in roots:
+        bash = platform.which(os.path.join(root, "bin", "bash.exe"))
+        if bash:
+            return bash
+    return None
+
+
+def setup_command(command):
+    if not platform.IS_WINDOWS:
+        return ["/bin/sh", "-c", command]
+    bash = git_bash()
+    if bash:
+        return [bash, "-c", command]
+    cmd = platform.which(os.environ.get("COMSPEC") or "cmd")
+    if cmd is None:
+        raise Fallo("cmd is not available")
+    # cmd /s removes the outer quotes and passes the command's own quotes through.
+    return f'{subprocess.list2cmdline([cmd])} /d /s /c "{command}"'
+
+
 def preparar(comando, destino, identidad):
     inicio = time.monotonic()
     codigo = subprocess.run(
-        ["/bin/sh", "-c", comando], cwd=destino, stdin=subprocess.DEVNULL
+        setup_command(comando), cwd=destino, stdin=subprocess.DEVNULL
     ).returncode
     registro_lib.registrar(
         "preparacion",
@@ -505,7 +536,7 @@ def preparar(comando, destino, identidad):
         identidad,
     )
     if codigo != 0:
-        raise Fallo(f"la preparación terminó con código {codigo}; no se lanzó Codex")
+        raise Fallo(f"setup exited with code {codigo} before Codex started")
 
 
 def rutas_de_la_ronda(estado, ronda):
@@ -517,26 +548,27 @@ def rutas_de_la_ronda(estado, ronda):
 
 
 def opciones_de_ejecucion(corrida):
-    esfuerzo = ["-c", f'model_reasoning_effort="{corrida["esfuerzo"]}"']
+    esfuerzo = ["-c", f'model_reasoning_effort={corrida["esfuerzo"]}']
     modelo = ["-m", corrida["modelo"]] if corrida["modelo"] else []
-    return ["-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"] + esfuerzo + modelo
+    # cmd.exe can corrupt embedded quotes when Codex is launched through a .cmd wrapper.
+    return ["-c", "approval_policy=never", "-c", "sandbox_workspace_write.network_access=true"] + esfuerzo + modelo
 
 
 def construir_comando(corrida, informe):
     if corrida["sesion"]:
-        base = ["codex", "exec", "resume", "--ignore-user-config", "--json", "-c", 'sandbox_mode="workspace-write"']
+        base = [corrida["executable"], "exec", "resume", "--ignore-user-config", "--json", "-c", "sandbox_mode=workspace-write"]
         return base + opciones_de_ejecucion(corrida) + ["-o", informe, corrida["sesion"], "-"]
-    base = ["codex", "exec", "--ignore-user-config", "--json", "-C", corrida["destino"], "-s", "workspace-write"]
+    base = [corrida["executable"], "exec", "--ignore-user-config", "--json", "-C", corrida["destino"], "-s", "workspace-write"]
     return base + opciones_de_ejecucion(corrida) + ["-o", informe, "-"]
 
 
 def construir_comando_de_revision(corrida, informe):
     modelo = ["-m", corrida["modelo"]] if corrida["modelo"] else []
     return [
-        "codex", "exec", "review", "--ignore-user-config", "--json",
-        "-c", 'sandbox_mode="read-only"',
-        "-c", 'approval_policy="never"',
-        "-c", f'model_reasoning_effort="{ESFUERZO_DE_REVISION}"',
+        corrida["executable"], "exec", "review", "--ignore-user-config", "--json",
+        "-c", "sandbox_mode=read-only",
+        "-c", "approval_policy=never",
+        "-c", f"model_reasoning_effort={ESFUERZO_DE_REVISION}",
         *modelo, "-o", informe, "-",
     ]
 
@@ -560,7 +592,7 @@ class LectorDeEventos(threading.Thread):
         self.fallo_pendiente = False
 
     def run(self):
-        with open(self.ruta, "wb") as copia:
+        with self.flujo, open(self.ruta, "wb") as copia:
             for linea in self.flujo:
                 copia.write(linea)
                 copia.flush()
@@ -603,18 +635,8 @@ def enviar_instrucciones(proceso, instrucciones):
             proceso.stdin.close()
 
 
-def enviar_al_grupo(proceso, senal):
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proceso.pid, senal)
-
-
 def terminar_grupo(proceso):
-    enviar_al_grupo(proceso, signal.SIGTERM)
-    try:
-        proceso.wait(timeout=SEGUNDOS_DE_GRACIA)
-    except subprocess.TimeoutExpired:
-        enviar_al_grupo(proceso, signal.SIGKILL)
-        proceso.wait()
+    platform.terminate_tree(proceso, SEGUNDOS_DE_GRACIA)
 
 
 def convertir_en_interrupcion(numero, marco):
@@ -622,25 +644,25 @@ def convertir_en_interrupcion(numero, marco):
 
 
 def lanzar_codex(comando, corrida, rutas):
-    for senal in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(senal, convertir_en_interrupcion)
+    for senal in (signal.SIGTERM, platform.hangup_signal()):
+        if senal is not None:
+            signal.signal(senal, convertir_en_interrupcion)
     entorno = dict(os.environ, CODEX_HOME=corrida["cuenta"]["home"])
     tiempo_agotado = False
     interrumpido = False
     inicio = time.monotonic()
     with open(rutas["err"], "wb") as errores:
         try:
-            proceso = subprocess.Popen(
+            proceso = platform.popen_group(
                 comando,
                 cwd=corrida["destino"],
                 env=entorno,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=errores,
-                start_new_session=True,
             )
         except OSError as error:
-            raise Fallo(f"no se pudo lanzar codex ({error})")
+            raise Fallo(f"could not launch codex ({error})")
         lector = LectorDeEventos(proceso.stdout, rutas["jsonl"])
         lector.start()
         threading.Thread(
@@ -655,8 +677,11 @@ def lanzar_codex(comando, corrida, rutas):
             interrumpido = True
             terminar_grupo(proceso)
     lector.join(SEGUNDOS_DE_ESPERA_DEL_LECTOR)
+    codigo = proceso.returncode
+    if tiempo_agotado or interrumpido or (codigo is not None and codigo < 0):
+        codigo = None
     return {
-        "codigo": proceso.returncode if proceso.returncode >= 0 else None,
+        "codigo": codigo,
         "tiempo_agotado": tiempo_agotado,
         "interrumpido": interrumpido,
         "segundos": segundos_desde(inicio),
@@ -726,7 +751,7 @@ def leer_efectivos(corrida, ruta, tamano_antes):
 
 def archivos_con_cambios(destino):
     resultado = subprocess.run(
-        ["git", "status", "--porcelain", "-z", "-uall"],
+        git_command(["status", "--porcelain", "-z", "-uall"]),
         cwd=destino,
         capture_output=True,
         stdin=subprocess.DEVNULL,
@@ -747,7 +772,7 @@ def archivos_con_cambios(destino):
 
 
 def con_miles(cantidad):
-    return f"{cantidad:,}".replace(",", ".")
+    return f"{cantidad:,}"
 
 
 def duracion_legible(segundos):
@@ -757,8 +782,8 @@ def duracion_legible(segundos):
 
 def texto_de_archivos(cantidad):
     if cantidad == 0:
-        return "sin archivos con cambios"
-    return f"{cantidad} archivo con cambios" if cantidad == 1 else f"{cantidad} archivos con cambios"
+        return "0 changed files"
+    return f"{cantidad} changed file" if cantidad == 1 else f"{cantidad} changed files"
 
 
 def describir_cuota(antes, despues, ahora):
@@ -766,28 +791,29 @@ def describir_cuota(antes, despues, ahora):
     partes = []
     for ventana in despues or []:
         nombre = codex_lib.nombre_de_ventana(ventana["minutos"])
-        final = f"{int(round(ventana['usado']))} %"
+        final = f"{int(round(ventana['usado']))}%"
         previa = previas.get(ventana["minutos"])
         if previa is None:
             partes.append(f"{nombre} → {final}")
         else:
             inicial = int(round(codex_lib.usado_vigente(previa, ahora)))
-            partes.append(f"{nombre} {inicial} % → {final}")
+            partes.append(f"{nombre} {inicial}% → {final}")
     return " · ".join(partes)
 
 
 def leer_informe(ruta):
     try:
         with open(ruta, encoding="utf-8", errors="replace") as archivo:
-            return archivo.read().strip() or "(el informe de Codex está vacío)"
+            return archivo.read().strip() or "(Codex report is empty)"
     except OSError:
-        return "(Codex no dejó informe)"
+        return "(Codex did not leave a report)"
 
 
 def linea_de_resultado(datos, titulo):
-    modelo = datos["modelo"] or "predeterminado"
+    modelo = datos["modelo"] or "default"
+    status = {"ok": "ok", "fallo": "failed", "sin_cuota": "out of quota", "tiempo": "timeout"}[datos["salida"]]
     return (
-        f"{titulo}: {datos['salida']} · cuenta {datos['cuenta']} · {modelo} ({datos['esfuerzo']}) "
+        f"{titulo}: {status} · account {datos['cuenta']} · {modelo} ({datos['esfuerzo']}) "
         f"· {duracion_legible(datos['segundos'])}"
     )
 
@@ -795,7 +821,7 @@ def linea_de_resultado(datos, titulo):
 def imprimir_nota_de_intento(intento, nota):
     lineas = [linea_de_resultado(intento["datos"], intento["titulo"])]
     if intento["mensaje"]:
-        lineas.append(f"Error: {intento['mensaje']}")
+        lineas.append(f"orquesta codex: {intento['mensaje']}")
     escribir_en_stdout("\n".join(lineas + [nota]))
 
 
@@ -808,10 +834,12 @@ def linea_de_worktree(datos, destino):
 def linea_de_tokens(datos):
     tokens = datos["tokens"]
     if tokens is None:
-        return f"Tokens: {registro_lib.texto_de_formato_desconocido(datos['formato']['falta'])}"
+        missing = ", ".join(datos["formato"]["falta"])
+        detail = f" (missing {missing})" if missing else ""
+        return f"Tokens: unknown format{detail} · {registro_lib.REVISAR_FORMATOS}"
     return (
-        f"Tokens: {con_miles(tokens['entrada'])} de entrada ({con_miles(tokens['cache'])} en caché) "
-        f"· {con_miles(tokens['salida'])} de salida"
+        f"Tokens: {con_miles(tokens['entrada'])} input ({con_miles(tokens['cache'])} cached) "
+        f"· {con_miles(tokens['salida'])} output"
     )
 
 
@@ -823,11 +851,11 @@ def imprimir_resumen(intento, destino, parada=None):
     ]
     cuota = describir_cuota(datos["cuota_antes"], datos["cuota_despues"], intento["ahora_antes"])
     if cuota:
-        lineas.append(f"Cuota: {cuota}")
+        lineas.append(f"Quota: {cuota}")
     lineas.append(linea_de_worktree(datos, destino))
-    lineas.append(f"Informe: {datos['informe']}")
+    lineas.append(f"Report: {datos['informe']}")
     if intento["mensaje"] and datos["salida"] != "ok":
-        lineas.append(f"Error: {intento['mensaje']}")
+        lineas.append(f"orquesta codex: {intento['mensaje']}")
     if parada:
         lineas.append(parada["aviso"])
     lineas += ["---", leer_informe(datos["informe"])]
@@ -911,7 +939,7 @@ def parar_sin_cuota(intento, destino, aviso, siguiente_paso):
 
 def terminar_sin_cuota(intento, corrida, aviso):
     esfuerzo = codex_lib.ESFUERZO_DE_SONNET_POR_CLASE[corrida["clase"]]
-    siguiente_paso = f"Sigue con: orquesta:implementador model=sonnet effort={esfuerzo}"
+    siguiente_paso = f"Continue with: orquesta:implementer model=sonnet effort={esfuerzo}"
     return parar_sin_cuota(intento, corrida["destino"], aviso, siguiente_paso)
 
 
@@ -919,7 +947,7 @@ def trasladar_registro(home_origen, home_destino, sesion):
     try:
         return codex_lib.copiar_registro_de_sesion(home_origen, home_destino, sesion) is not None
     except OSError as error:
-        print(f"orquesta-codex: no se pudo copiar el registro de la sesión ({error})", file=sys.stderr)
+        print(f"orquesta codex: could not copy the session log ({error})", file=sys.stderr)
         return False
 
 
@@ -959,8 +987,8 @@ def reemplazo_tras_reanudar_sin_exito(intento, corrida, contexto):
         return None
     imprimir_nota_de_intento(
         intento,
-        f"No se pudo reanudar la sesión en {corrida['cuenta']['etiqueta']}: "
-        "corrida nueva con el encargo original",
+        f"Could not resume the session in {corrida['cuenta']['etiqueta']}: "
+        "starting a new run with the original brief",
     )
     return reemplazo
 
@@ -969,16 +997,16 @@ def elegir_cuenta_de_relevo(corrida, agotadas, relevos):
     agotadas.add(os.path.realpath(corrida["cuenta"]["home"]))
     cuenta = codex_lib.cuenta_de_relevo(corrida["destino"], time.time(), agotadas)
     if cuenta is None:
-        return None, "Codex sin cuota en todas las cuentas"
+        return None, "All Codex accounts are out of quota"
     if relevos == MAXIMO_DE_RELEVOS:
-        return None, f"Codex sin cuota: se llegó al tope de {MAXIMO_DE_RELEVOS} cambios de cuenta"
+        return None, f"Codex ran out of quota after {MAXIMO_DE_RELEVOS} account switches"
     return cuenta, None
 
 
 def nota_de_cambio_de_cuenta(corrida, cuenta, relevos):
     return (
-        f"Cambio de cuenta: {corrida['cuenta']['etiqueta']} → {cuenta['etiqueta']} "
-        f"({relevos + 1} de {MAXIMO_DE_RELEVOS})"
+        f"Account switch: {corrida['cuenta']['etiqueta']} → {cuenta['etiqueta']} "
+        f"({relevos + 1} of {MAXIMO_DE_RELEVOS})"
     )
 
 
@@ -1098,6 +1126,7 @@ def iniciar(opciones, identidad):
     cuenta = cuenta_para_la_corrida(opciones["cuenta"], identidad["worktree"])
     destino = destino_de_corrida_nueva(opciones["aparte"], identidad)
     corrida = {
+        "executable": opciones["executable"],
         "destino": destino,
         "cuenta": cuenta,
         "modelo": codex_lib.modelo_de(cuenta["home"], destino),
@@ -1118,6 +1147,7 @@ def continuar(opciones, identidad):
     estado = ruta_de_estado(destino)
     previo = leer_estado_guardado(estado, destino)
     corrida = {
+        "executable": opciones["executable"],
         "destino": destino,
         "cuenta": {"home": previo["home"], "etiqueta": previo["cuenta"]},
         "modelo": previo["modelo"],
@@ -1147,6 +1177,7 @@ def revisar(opciones, identidad):
     else:
         encargo = leer_encargo_guardado(estado)
     corrida = {
+        "executable": opciones["executable"],
         "destino": destino,
         "cuenta": cuenta,
         "modelo": codex_lib.modelo_de(cuenta["home"], destino),
@@ -1159,21 +1190,21 @@ def revisar(opciones, identidad):
 
 def verificar_adopcion(tarea, aparte):
     if not os.path.isdir(tarea) or not registro_lib.es_worktree_enlazado(tarea):
-        raise Rechazo(f"{tarea} no es un worktree enlazado")
+        raise Rechazo(f"{tarea} is not a linked worktree")
     if not os.path.isdir(aparte) or not registro_lib.es_worktree_enlazado(aparte):
-        raise Rechazo(f"no hay worktree aparte en {aparte}: se crea con --aparte")
+        raise Rechazo(f"no separate worktree at {aparte}: create one with --separate")
     cabeza_de_tarea = correr_git(["rev-parse", "HEAD"], tarea).stdout
     cabeza_de_aparte = correr_git(["rev-parse", "HEAD"], aparte).stdout
     if cabeza_de_tarea != cabeza_de_aparte:
-        raise Rechazo("el HEAD de la tarea y el del worktree aparte son distintos")
+        raise Rechazo("HEAD differs between the task and the separate worktree")
     pid = leer_pid(os.path.join(ruta_de_estado(aparte), "codex.pid"))
     if pid_vivo(pid):
-        raise Rechazo(f"Codex sigue corriendo en {aparte} (pid {pid})")
+        raise Rechazo(f"Codex is still running in {aparte} (pid {pid})")
 
 
 def reiniciar_indice(directorio):
     subprocess.run(
-        ["git", "reset", "-q"], cwd=directorio, stdin=subprocess.DEVNULL, capture_output=True
+        git_command(["reset", "-q"]), cwd=directorio, stdin=subprocess.DEVNULL, capture_output=True
     )
 
 
@@ -1181,7 +1212,7 @@ def abrir_parche(ruta):
     try:
         return open(ruta, "xb")
     except FileExistsError:
-        raise Fallo(f"{ruta} ya existe: espera un segundo y repite")
+        raise Fallo(f"{ruta} already exists: wait a second and retry")
 
 
 def guardar_parche(directorio, ruta):
@@ -1218,21 +1249,21 @@ def adoptar():
     try:
         reemplazar_cambios(tarea, parche_de_codex)
     except Fallo as error:
-        raise Fallo(f"{error}. Para restaurar lo que había en la tarea: git -C {tarea} apply {respaldo}")
+        raise Fallo(f'{error}. To restore the task changes, run git -C "{tarea}" apply "{respaldo}"')
     registro_lib.registrar(
         "adopcion",
         {"respaldo": respaldo, "parche_codex": parche_de_codex, "archivos": archivos},
         registro_lib.identidad(tarea),
     )
     resultado = (
-        f"la tarea quedó con los cambios de Codex ({texto_de_archivos(len(archivos))})"
+        f"applied the Codex changes to the task ({texto_de_archivos(len(archivos))})"
         if archivos
-        else "el parche de Codex está vacío: la tarea quedó sin cambios"
+        else "the Codex patch was empty and the task changes were cleared"
     )
     escribir_en_stdout(
-        f"Adopción: {resultado}\n"
-        f"Respaldo de lo que había en la tarea: {respaldo}\n"
-        f"Parche de Codex: {parche_de_codex}"
+        f"Adoption: {resultado}\n"
+        f"Task backup: {respaldo}\n"
+        f"Codex patch: {parche_de_codex}"
     )
     return 0
 
@@ -1241,7 +1272,7 @@ def correr(opciones):
     if opciones["adoptar"]:
         return adoptar()
     identidad = identidad_de_la_tarea()
-    exigir_codex_instalado()
+    opciones["executable"] = exigir_codex_instalado()
     if opciones["revisar"]:
         return revisar(opciones, identidad)
     if opciones["continuar"] is not None:
@@ -1249,23 +1280,22 @@ def correr(opciones):
     return iniciar(opciones, identidad)
 
 
-def main(argumentos):
-    opciones = leer_argumentos(argumentos)
+def main(argv) -> int:
+    if argv in (["--help"], ["-h"]):
+        print(USO)
+        return 0
+    opciones = leer_argumentos(argv)
     if opciones is None:
         print(USO, file=sys.stderr)
         return SALIDA_USO
     try:
         return correr(opciones)
     except Rechazo as error:
-        print(f"orquesta-codex: {error}", file=sys.stderr)
+        print(f"orquesta codex: {error}", file=sys.stderr)
         return SALIDA_USO
     except Fallo as error:
-        print(f"orquesta-codex: {error}", file=sys.stderr)
+        print(f"orquesta codex: {error}", file=sys.stderr)
         return SALIDA_FALLO
     except KeyboardInterrupt:
-        print("orquesta-codex: interrumpido", file=sys.stderr)
+        print("orquesta codex: interrupted", file=sys.stderr)
         return SALIDA_INTERRUMPIDO
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

@@ -4,27 +4,10 @@ import os
 import shutil
 import tempfile
 
+import orquesta_platform as platform
 import orquesta_registro as registro
 
-ARCHIVOS_ESTABLES = (
-    # lib antes que bin: un comando que se copia nunca queda sin las bibliotecas que importa
-    "lib/orquesta_platform.py",
-    "lib/orquesta_registro.py",
-    "lib/orquesta_cuenta.py",
-    "lib/orquesta_codex.py",
-    "lib/orquesta_transcripciones.py",
-    "bin/orquesta-barra",
-    "bin/orquesta-cuota",
-    "bin/orquesta-espera-ci",
-    "bin/orquesta-formatos",
-    "bin/orquesta-gasto",
-    "bin/orquesta-limpiar",
-    "bin/orquesta-memoria",
-    "bin/orquesta-metricas",
-    "bin/orquesta-tareas",
-    "bin/orquesta-traspasar",
-    "shell/orquesta.zsh",
-)
+STABLE_LAUNCHERS = ("orquesta", "orquesta.cmd", "orquesta-barra")
 EXPLORE_RELATIVO = "extras/Explore.md"
 CLAVE_SHA_EXPLORE = "explore_sha256"
 LIMITE_CINCO_HORAS = 85
@@ -38,20 +21,21 @@ CLAVE_DE_REINICIO = "resets_at"
 
 def cuenta_actual():
     definida = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
-    return os.path.abspath(os.path.expanduser(definida))
+    return os.path.abspath(platform.native_path(os.path.expanduser(definida)))
 
 
 def etiqueta_de(ruta):
-    nombre = os.path.basename(ruta.rstrip("/"))
-    if nombre == ".claude":
-        return "cuenta1"
+    nombre = os.path.basename(os.path.normpath(platform.native_path(ruta)))
+    normalizado = os.path.normcase(nombre)
+    if normalizado == ".claude":
+        return "default"
     prefijo = ".claude-"
-    return nombre[len(prefijo):] if nombre.startswith(prefijo) else nombre
+    return nombre[len(prefijo):] if normalizado.startswith(prefijo) else nombre
 
 
 def leer_cuota(ruta):
     try:
-        with open(os.path.join(ruta, "orquesta-cuota.json")) as archivo:
+        with open(os.path.join(ruta, "orquesta-cuota.json"), encoding="utf-8") as archivo:
             contenido = json.load(archivo)
     except Exception:
         return None
@@ -140,6 +124,27 @@ def ruta_estable(cuenta):
     return os.path.join(cuenta, "orquesta")
 
 
+def comando_de_barra(cuenta):
+    launcher = os.path.join(ruta_estable(cuenta), "bin", "orquesta")
+    if platform.IS_WINDOWS:
+        launcher = launcher.replace("\\", "/")
+    return f'"{launcher}" statusline'
+
+
+def legacy_statusline(command, cuenta):
+    launcher = os.path.join(ruta_estable(cuenta), "bin", "orquesta-barra")
+    paths = (launcher, launcher.replace("\\", "/")) if platform.IS_WINDOWS else (launcher,)
+    return any(command in (path, f'"{path}"') for path in paths)
+
+
+def migrate_statusline(ajustes, cuenta):
+    statusline = ajustes.get("statusLine")
+    if not isinstance(statusline, dict) or not legacy_statusline(statusline.get("command"), cuenta):
+        return False
+    statusline["command"] = comando_de_barra(cuenta)
+    return True
+
+
 def ruta_explore(cuenta):
     return os.path.join(cuenta, "agents", "Explore.md")
 
@@ -153,11 +158,11 @@ def sha256_de(ruta):
     return hashlib.sha256(leer_bytes(ruta)).hexdigest()
 
 
-def escribir_atomico(ruta, contenido, modo=None):
+def escribir_atomico(ruta, contenido, modo=None, staging=None):
     if isinstance(contenido, str):
         contenido = contenido.encode("utf-8")
     os.makedirs(os.path.dirname(ruta), exist_ok=True)
-    descriptor, temporal = tempfile.mkstemp(dir=os.path.dirname(ruta), prefix=".orquesta-")
+    descriptor, temporal = tempfile.mkstemp(dir=staging or os.path.dirname(ruta), prefix=".orquesta-")
     try:
         with os.fdopen(descriptor, "wb") as archivo:
             archivo.write(contenido)
@@ -188,19 +193,87 @@ def guardar_estado(cuenta, estado):
     escribir_atomico(os.path.join(ruta_estable(cuenta), "estado.json"), texto)
 
 
-def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
-    cambiados = []
-    for relativo in ARCHIVOS_ESTABLES:
-        origen = os.path.join(raiz_plugin, relativo)
-        destino = os.path.join(ruta_estable(cuenta), relativo)
-        if not os.path.isfile(origen):
-            continue
-        contenido = leer_bytes(origen)
-        if os.path.isfile(destino) and leer_bytes(destino) == contenido:
-            continue
+def remove_mirror_entry(ruta):
+    try:
+        if platform.is_dir_link(ruta):
+            platform.remove_dir_link(ruta)
+        elif os.path.isdir(ruta):
+            shutil.rmtree(ruta)
+        else:
+            os.unlink(ruta)
+    except FileNotFoundError:
+        pass
+
+
+def mirror_file(origen, destino, aplicar, staging):
+    contenido = leer_bytes(origen)
+    modo = os.stat(origen).st_mode & 0o777
+    if not platform.is_dir_link(destino) and os.path.isfile(destino):
+        same_mode = platform.IS_WINDOWS or os.stat(destino).st_mode & 0o777 == modo
+        if same_mode and leer_bytes(destino) == contenido:
+            return False
+    if aplicar:
+        if os.path.isdir(destino):
+            remove_mirror_entry(destino)
+        escribir_atomico(destino, contenido, modo, staging=staging)
+    return True
+
+
+def mirror_directory(raiz_plugin, estable, relativo, nombres, aplicar, cambiados, staging):
+    origen = os.path.join(raiz_plugin, relativo)
+    destino = os.path.join(estable, relativo)
+    if platform.is_dir_link(destino) or not os.path.isdir(destino):
         cambiados.append(relativo)
-        if aplicar:
-            escribir_atomico(destino, contenido, os.stat(origen).st_mode & 0o777)
+        if not aplicar:
+            return
+        try:
+            if platform.is_dir_link(destino):
+                platform.remove_dir_link(destino)
+            elif os.path.lexists(destino) and not os.path.isdir(destino):
+                os.unlink(destino)
+        except FileNotFoundError:
+            pass
+        os.makedirs(destino, exist_ok=True)
+    for nombre in sorted(nombres):
+        entrada = os.path.join(origen, nombre)
+        copia = os.path.join(destino, nombre)
+        ruta = os.path.join(relativo, nombre)
+        if os.path.isdir(entrada):
+            mirror_directory(raiz_plugin, estable, ruta, os.listdir(entrada), aplicar, cambiados, staging)
+        elif mirror_file(entrada, copia, aplicar, staging):
+            cambiados.append(ruta)
+    if os.path.isdir(destino):
+        expected = {os.path.normcase(nombre) for nombre in nombres}
+        for nombre in sorted(os.listdir(destino)):
+            if os.path.normcase(nombre) in expected:
+                continue
+            cambiados.append(os.path.join(relativo, nombre))
+            if aplicar:
+                remove_mirror_entry(os.path.join(destino, nombre))
+
+
+def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
+    estable = ruta_estable(cuenta)
+    metadata = os.path.join(estable, ".claude-plugin")
+    manifest = os.path.join(".claude-plugin", "plugin.json")
+    if platform.is_dir_link(estable) or platform.is_dir_link(metadata):
+        raise OSError(f"cannot update a linked stable copy at {estable}")
+    if platform.same_path(raiz_plugin, estable):
+        return []
+    cambiados = []
+    libraries = [
+        nombre for nombre in os.listdir(os.path.join(raiz_plugin, "lib"))
+        if nombre.endswith(".py") and os.path.isfile(os.path.join(raiz_plugin, "lib", nombre))
+    ]
+    shell = os.listdir(os.path.join(raiz_plugin, "shell"))
+    # An overlapping refresh may prune old files in bin, lib and shell.
+    if aplicar:
+        os.makedirs(metadata, exist_ok=True)
+    # Publish the launchers only after their libraries are in place.
+    for carpeta, nombres in (("lib", libraries), ("shell", shell), ("bin", STABLE_LAUNCHERS)):
+        mirror_directory(raiz_plugin, estable, carpeta, nombres, aplicar, cambiados, metadata)
+    if mirror_file(os.path.join(raiz_plugin, manifest), os.path.join(estable, manifest), aplicar, metadata):
+        cambiados.append(manifest)
     return cambiados
 
 
