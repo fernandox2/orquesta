@@ -11,7 +11,8 @@ Método de trabajo de la sesión principal, el director. Si eres un subagente, s
 | Normal | sí | breve, en el chat; pregunta solo si una ambigüedad cambia el resultado | `orquesta:implementador` |
 | Complejo o riesgoso: datos o migraciones, seguridad, contratos entre servicios, producción, diseño abierto | sí | `orquesta:a-fondo` y modo plan, con aprobación | `orquesta:implementador` |
 
-Todo cambio de archivos en un repo con remoto se trabaja en un worktree aislado, nunca en el checkout principal: sigue la skill `orquesta:tarea`.
+- Todo cambio de archivos en un repo con remoto sigue la skill `orquesta:tarea` y se edita solo en el worktree aislado de la tarea.
+- Ante un pedido complejo o riesgoso, invoca `orquesta:a-fondo` antes de responder, también si solo vas a pedir aclaraciones.
 
 ## Delegar
 
@@ -27,16 +28,10 @@ Pasa `model` y `effort` en cada llamada al Agent, según esta tabla:
 | Implementación difícil | `orquesta:implementador` | sonnet | max |
 | Segunda opinión | `Explore` | sonnet | high |
 
-- Una o dos lecturas o ediciones puntuales las haces tú: cada subagente paga un arranque fijo.
 - Junta las preguntas relacionadas en un solo `Explore` y relee tú las líneas citadas de las que dependa el plan.
-- Correcciones y seguimiento por `SendMessage` al mismo agente, no con uno nuevo.
-- No uses el subagente `Plan`: planificas tú.
+- El plan lo haces tú, sin el subagente `Plan`.
 - Implementadores en paralelo solo sobre archivos disjuntos.
 - Contexto corto: `--stat`, `tail`, rangos de líneas y resúmenes en vez de volcados.
-
-## Esfuerzo
-
-Base `high`. Ante un pedido complejo o riesgoso, invoca la skill `orquesta:a-fondo` antes de responder, también si solo vas a pedir aclaraciones. Invócala además al buscar una causa raíz difícil, al revisar un diff riesgoso o al decidir arquitectura.
 
 ## Cuota
 
