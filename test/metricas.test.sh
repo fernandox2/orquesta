@@ -409,6 +409,213 @@ comprobar "informe con --desde inválido es error de uso" "64" "$("$METRICAS" in
 comprobar "comando desconocido es error de uso" "64" "$("$METRICAS" nada >/dev/null 2>&1; echo $?)"
 comprobar "informe sin registro no falla" "0" "$(ORQUESTA_DATOS="$TMP/vacio" "$METRICAS" informe >/dev/null 2>&1; echo $?)"
 
+comprobar "informe: sin datos de formato desconocido no trae la clave formato" "False" "$(json_de '"formato" in d')"
+comprobar "informe de texto: sin datos de formato desconocido no trae avisos" "0" "$(printf '%s\n' "$texto" | grep -c '^Aviso')"
+
+DATOS_F="$TMP/datos-formato"
+CUENTA_F="$TMP/cuenta-f"
+PREPARAR_F="$TMP/preparar-formato.py"
+cat >"$PREPARAR_F" <<'PY'
+import datetime, json, os, sys, time
+
+datos, cuenta, base = sys.argv[1:4]
+cierre = int(time.time()) - 86400
+FALTA = {"estado": "desconocido", "falta": ["info.total_token_usage.input_tokens"]}
+
+
+def iso(epoca):
+    return datetime.datetime.fromtimestamp(epoca, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def tarea(nombre):
+    return os.path.join(base, nombre)
+
+
+def evento(nombre, quien, segundos_antes, **campos):
+    return {"v": 1, "ts": iso(cierre - segundos_antes), "evento": nombre, "repo": base, "tarea": tarea(quien),
+            "worktree": tarea(quien), "rama": "feat/" + quien, **campos}
+
+
+def corrida(quien, tokens, segundos_antes=7200, **extra):
+    return evento("codex", quien, segundos_antes, clase="normal", cuenta="codex", modelo="m", esfuerzo="high",
+                  sesion="s", ronda=1, segundos=60, salida="ok", codigo=0, tokens=tokens, cuota_antes=None,
+                  cuota_despues=None, archivos=[], informe="", **extra)
+
+
+def revision(quien, tokens, **extra):
+    return evento("revision", quien, 1800, cuenta="codex", modelo="m", esfuerzo="high", sesion="r", segundos=30,
+                  salida="ok", codigo=0, tokens=tokens, cuota_antes=None, cuota_despues=None, informe="", **extra)
+
+
+def cierre_de(quien, implementador, comparacion=None):
+    return evento("cierre", quien, 0, clase="normal", implementador=implementador, rondas=0, hallazgos=0,
+                  hallazgos_revisor=None, comparacion=comparacion, pr=None, ci_primer_intento=True)
+
+
+eventos = [
+    corrida("c1", {"entrada": 1000, "cache": 400, "salida": 200, "razonamiento": 0}),
+    corrida("c1", None, 3600, formato=FALTA),
+    revision("c1", None, formato=FALTA),
+    corrida("c2", None, formato=FALTA),
+    corrida("k1", {"entrada": 2000, "cache": 500, "salida": 300, "razonamiento": 0}, worktree=tarea("k1") + "--codex"),
+    cierre_de("s1", "sonnet"),
+    cierre_de("s2", "sonnet"),
+    cierre_de("s3", "sonnet"),
+    cierre_de("s4", "sonnet"),
+    cierre_de("c1", "codex"),
+    cierre_de("c2", "codex"),
+    cierre_de("k1", "codex", {"ganador": "codex", "hallazgos_sonnet": 1, "hallazgos_codex": 0}),
+]
+os.makedirs(datos, exist_ok=True)
+with open(os.path.join(datos, "metricas.jsonl"), "w") as archivo:
+    for e in eventos:
+        archivo.write(json.dumps(e) + "\n")
+
+
+def respuesta(pedido, cwd, antes, **uso):
+    completo = {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
+                "output_tokens": 40}
+    completo.update(uso)
+    return json.dumps({"type": "assistant", "timestamp": iso(cierre - antes), "requestId": pedido, "cwd": cwd,
+                       "message": {"id": "msg_" + pedido, "model": "modelo-x", "usage": completo}})
+
+
+def sin_entrada(pedido, cwd, antes):
+    texto = json.loads(respuesta(pedido, cwd, antes))
+    del texto["message"]["usage"]["input_tokens"]
+    return json.dumps(texto)
+
+
+proyecto = os.path.join(cuenta, "projects", "-base")
+subagentes = os.path.join(proyecto, "sesion", "subagents")
+os.makedirs(subagentes, exist_ok=True)
+with open(os.path.join(proyecto, "sesion.jsonl"), "w") as archivo:
+    archivo.write(respuesta("d1", tarea("c1"), 5000) + "\n")
+    archivo.write(sin_entrada("d2", tarea("c1"), 4900) + "\n")
+    for pedido, quien in (("d3", "s2"), ("d4", "s3"), ("d5", "k1"), ("d6", "s4")):
+        archivo.write(respuesta(pedido, tarea(quien), 5000) + "\n")
+
+
+def implementador(numero, lineas):
+    with open(os.path.join(subagentes, "agent-%d.jsonl" % numero), "w") as archivo:
+        archivo.write("\n".join(lineas) + "\n")
+    with open(os.path.join(subagentes, "agent-%d.meta.json" % numero), "w") as archivo:
+        json.dump({"agentType": "orquesta:implementador"}, archivo)
+
+
+implementador(1, [sin_entrada("i1", tarea("s1"), 6000)])
+implementador(2, [sin_entrada("i2", tarea("s2"), 6000)])
+implementador(3, [respuesta("i3", tarea("s3"), 6000, input_tokens=100, cache_creation_input_tokens=400,
+                            cache_read_input_tokens=2000, output_tokens=500)])
+implementador(4, [sin_entrada("i4", tarea("k1"), 6000)])
+implementador(5, [respuesta("i5", tarea("s4"), 6000, input_tokens=1, cache_creation_input_tokens=2,
+                            cache_read_input_tokens=0, output_tokens=3), sin_entrada("i6", tarea("s4"), 5900)])
+PY
+python3 "$PREPARAR_F" "$DATOS_F" "$CUENTA_F" "$TMP/trabajo-f"
+
+informe_json_f="$(ORQUESTA_DATOS="$DATOS_F" ORQUESTA_CUENTAS="$CUENTA_F" "$METRICAS" informe --json)"
+json_de_f() {
+  printf '%s' "$informe_json_f" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(eval(sys.argv[1], {"d": d}))' "$1"
+}
+tarea_de_f() {
+  json_de_f "[t for t in d['tareas'] if t['nombre'] == '$1'][0]$2"
+}
+comprobar "formato: la corrida con tokens null se descarta y no se suma como cero" "800" "$(tarea_de_f c1 '["codex"]["tarea"]["tokens_nuevos"]')"
+comprobar "formato: una tarea con todas sus corridas sin tokens no tiene tokens_nuevos, no un cero" "None" "$(tarea_de_f c2 '["codex"]["tarea"]["tokens_nuevos"]')"
+comprobar "formato: la mediana de Codex no cuenta la tarea sin tokens" "800" "$(json_de_f 'd["ahorro"]["codex"]["tokens_nuevos"]')"
+comprobar "formato: la mediana de las revisiones no cuenta la revisión sin tokens" "None" "$(json_de_f 'd["ahorro"]["revision"]["tokens_nuevos"]')"
+comprobar "formato: las corridas de Codex sin tokens se cuentan en el aviso" "3 ['info.total_token_usage.input_tokens']" \
+  "$(json_de_f 'str(d["formato"]["codex"]["corridas"]) + " " + str(d["formato"]["codex"]["falta"])')"
+comprobar "formato: la respuesta de Claude sin input_tokens no se cuenta como un pedido" "1" "$(tarea_de_f c1 '["claude"]["director"]["pedidos"]')"
+comprobar "formato: las respuestas desconocidas de Claude se cuentan en el aviso" "5 ['message.usage.input_tokens']" \
+  "$(json_de_f 'str(d["formato"]["claude"]["respuestas"]) + " " + str(d["formato"]["claude"]["falta"])')"
+comprobar "formato: un implementador con todas las respuestas desconocidas queda sin pedidos" "0" "$(tarea_de_f s1 '["claude"]["implementador"]["pedidos"]')"
+texto_f="$(ORQUESTA_DATOS="$DATOS_F" ORQUESTA_CUENTAS="$CUENTA_F" "$METRICAS" informe)"
+comprobar "formato: el informe avisa de las corridas de Codex sin tokens" \
+  "Aviso: 3 corridas de Codex sin contar en los tokens, con formato desconocido (falta info.total_token_usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(printf '%s\n' "$texto_f" | grep '^Aviso: .* de Codex')"
+comprobar "formato: el informe avisa de las respuestas de Claude de formato desconocido" \
+  "Aviso: 5 respuestas de Claude sin contar, con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(printf '%s\n' "$texto_f" | grep '^Aviso: .* de Claude')"
+comprobar "formato: el informe sigue saliendo con 0" "0" "$(ORQUESTA_DATOS="$DATOS_F" ORQUESTA_CUENTAS="$CUENTA_F" "$METRICAS" informe >/dev/null 2>&1; echo $?)"
+
+con_marca_de_claude() {
+  json_de_f "'formato' in [t for t in d['tareas'] if t['nombre'] == '$1'][0]['claude']"
+}
+comprobar "formato: las respuestas desconocidas se atribuyen a su tarea por cwd y momento" "True True True True True" \
+  "$(for quien in c1 s1 s2 s4 k1; do con_marca_de_claude "$quien"; done | tr '\n' ' ' | sed 's/ $//')"
+comprobar "formato: una tarea con todo legible no lleva la marca" "False" "$(con_marca_de_claude s3)"
+comprobar "formato: la cuenta de respuestas desconocidas de la tarea" "1 1" \
+  "$(tarea_de_f s2 '["claude"]["formato"]["respuestas"]') $(tarea_de_f s4 '["claude"]["formato"]["respuestas"]')"
+comprobar "formato: la mediana de Claude solo cuenta las tareas con uso legible" "1" "$(json_de_f 'd["ahorro"]["claude"]["sonnet"]["n"]')"
+comprobar "formato: una tarea con el implementador desconocido no aporta ceros a la mediana de Claude" "150|1000|1150" \
+  "$(json_de_f '"|".join(str(d["ahorro"]["claude"]["sonnet"][rol]) for rol in ("director", "implementador", "total"))')"
+comprobar "formato: la base de los tokens de Sonnet evitados excluye las tareas con uso desconocido" "1 2000" \
+  "$(json_de_f 'str(d["ahorro"]["sonnet_evitado"]["base_n"]) + " " + str(d["ahorro"]["sonnet_evitado"]["tokens"])')"
+comprobar "formato: en la comparación el brazo de Sonnet no tiene tokens" "None" "$(json_de_f 'd["comparaciones"]["tareas"][0]["sonnet"]["tokens_nuevos"]')"
+comprobar "formato: en la comparación el brazo de Codex conserva los suyos" "1800" "$(json_de_f 'd["comparaciones"]["tareas"][0]["codex"]["tokens_nuevos"]')"
+comprobar "formato: la tabla de comparaciones muestra — en los tokens de Sonnet y los de Codex" "— 1.800" \
+  "$(printf '%s\n' "$texto_f" | grep '^  k1 ' | awk '{print $6, $10}')"
+comprobar "formato: la razón de tokens no cuenta la comparación sin tokens de Sonnet" "None" \
+  "$(json_de_f 'd["comparaciones"]["razon_de_tokens_codex_sobre_sonnet"]["valor"]')"
+
+comprobar "formato: la mediana de tokens de Codex dice sobre cuántas tareas con tokens se calculó" "2 1" \
+  "$(json_de_f 'str(d["ahorro"]["codex"]["n"]) + " " + str(d["ahorro"]["codex"]["n_tokens"])')"
+comprobar "formato: la mediana de tokens de las revisiones dice sobre cuántas tareas con tokens se calculó" "1 0" \
+  "$(json_de_f 'str(d["ahorro"]["revision"]["n"]) + " " + str(d["ahorro"]["revision"]["n_tokens"])')"
+comprobar "formato: el texto de Codex nombra las tareas con tokens conocidos" \
+  "  Codex por tarea, mediana de 2 tareas: 800 * tokens nuevos (sobre 1 con tokens conocidos) · cuota —" \
+  "$(printf '%s\n' "$texto_f" | grep '^  Codex por tarea')"
+comprobar "formato: el texto de las revisiones nombra las tareas con tokens conocidos" \
+  "  Revisiones de Codex por tarea, mediana de 1 tareas: — tokens nuevos (sobre 0 con tokens conocidos) · cuota —" \
+  "$(printf '%s\n' "$texto_f" | grep '^  Revisiones de Codex por tarea')"
+
+DATOS_M="$TMP/datos-muestra"
+PREPARAR_M="$TMP/preparar-muestra.py"
+cat >"$PREPARAR_M" <<'PY'
+import datetime, json, os, sys, time
+
+datos, base = sys.argv[1:3]
+cierre = int(time.time()) - 86400
+FALTA = {"estado": "desconocido", "falta": ["info.total_token_usage.input_tokens"]}
+
+
+def iso(epoca):
+    return datetime.datetime.fromtimestamp(epoca, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def evento(nombre, quien, segundos_antes, **campos):
+    tarea = os.path.join(base, quien)
+    return {"v": 1, "ts": iso(cierre - segundos_antes), "evento": nombre, "repo": base, "tarea": tarea,
+            "worktree": tarea, "rama": "feat/" + quien, **campos}
+
+
+eventos = []
+for orden in range(1, 6):
+    quien = "m%d" % orden
+    tokens = {"entrada": 1000, "cache": 400, "salida": 200, "razonamiento": 0} if orden == 1 else None
+    eventos.append(evento("codex", quien, 7200, clase="normal", cuenta="codex", modelo="m", esfuerzo="high",
+                          sesion="s", ronda=1, segundos=60, salida="ok", codigo=0, tokens=tokens, cuota_antes=None,
+                          cuota_despues=None, archivos=[], informe="", **({} if tokens else {"formato": FALTA})))
+    eventos.append(evento("cierre", quien, 0, clase="normal", implementador="codex", rondas=0, hallazgos=0,
+                          hallazgos_revisor=None, comparacion=None, pr=None, ci_primer_intento=True))
+os.makedirs(datos, exist_ok=True)
+with open(os.path.join(datos, "metricas.jsonl"), "w") as archivo:
+    for e in eventos:
+        archivo.write(json.dumps(e) + "\n")
+PY
+python3 "$PREPARAR_M" "$DATOS_M" "$TMP/trabajo-m"
+muestra_json="$(ORQUESTA_DATOS="$DATOS_M" ORQUESTA_CUENTAS="$TMP/cuenta-m" "$METRICAS" informe --json)"
+muestra_texto="$(ORQUESTA_DATOS="$DATOS_M" ORQUESTA_CUENTAS="$TMP/cuenta-m" "$METRICAS" informe)"
+comprobar "muestra: con cinco tareas y una sola con tokens, n es 5 y n_tokens 1" "5 1" \
+  "$(printf '%s' "$muestra_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["ahorro"]["codex"]; print(d["n"], d["n_tokens"])')"
+comprobar "muestra: la marca de muestra chica usa las tareas con tokens, no el total" \
+  "  Codex por tarea, mediana de 5 tareas: 800 * tokens nuevos (sobre 1 con tokens conocidos) · cuota —" \
+  "$(printf '%s\n' "$muestra_texto" | grep '^  Codex por tarea')"
+
 if [ "$fallos" -ne 0 ]; then
   echo "$fallos prueba(s) fallaron"
   exit 1

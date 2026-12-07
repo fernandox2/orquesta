@@ -149,12 +149,32 @@ def escribir_registro(ruta_del_registro, lineas):
             archivo.write(json.dumps(linea) + "\n")
 
 
+def uso_visible(total):
+    visible = dict(total, total_tokens=total["input_tokens"] + total["output_tokens"])
+    if os.environ.get("FALSO_SIN_INPUT_TOKENS"):
+        del visible["input_tokens"]
+    return visible
+
+
+def conteo(info, limites):
+    payload = {"type": "token_count", "info": info, "rate_limits": limites}
+    if os.environ.get("FALSO_SIN_INFO"):
+        del payload["info"]
+    if os.environ.get("FALSO_INFO_NULO"):
+        payload["info"] = None
+    return payload
+
+
+def objeto_de_registro(momento, tipo, payload):
+    return {"timestamp": momento, "type": tipo, ("data" if os.environ.get("FALSO_SIN_PAYLOAD") else "payload"): payload}
+
+
 def lineas_de_uso(modelo, esfuerzo, total, gastado, usado, momento):
-    info = {"total_token_usage": dict(total, total_tokens=total["input_tokens"] + total["output_tokens"]), "last_token_usage": gastado}
+    info = {"total_token_usage": uso_visible(total), "last_token_usage": gastado}
     limites = {"primary": {"used_percent": usado, "window_minutes": 10080, "resets_at": int(os.environ["FALSO_REINICIA"])}, "secondary": None, "plan_type": "pro"}
     return [
-        {"timestamp": momento, "type": "turn_context", "payload": {"model": modelo, "effort": esfuerzo}},
-        {"timestamp": momento, "type": "event_msg", "payload": {"type": "token_count", "info": info, "rate_limits": limites}},
+        objeto_de_registro(momento, "turn_context", {"model": modelo, "effort": esfuerzo}),
+        objeto_de_registro(momento, "event_msg", conteo(info, limites)),
     ]
 
 
@@ -163,11 +183,13 @@ if argumentos[:2] == ["exec", "review"]:
     usado_en_revision = float(os.environ.get("FALSO_USADO_SIN_CUOTA", "100")) if sin_cuota else float(os.environ.get("FALSO_USADO", "31.0"))
     fecha_del_padre = os.environ.get("FALSO_DIA_DEL_PADRE", "2026-01-02")
     fecha_del_hijo = os.environ.get("FALSO_DIA_DEL_HIJO", fecha_del_padre)
-    escribir_registro(
-        os.path.join(home, "sessions", *fecha_del_padre.split("-"), "rollout-%sT00-00-00-%s.jsonl" % (fecha_del_padre, sesion)),
-        [{"timestamp": "%sT00:00:00.000Z" % fecha_del_padre, "type": "session_meta", "payload": {"id": sesion}}],
-    )
-    for orden in range(1, int(os.environ.get("FALSO_REVISION_HIJOS", "1")) + 1):
+    sin_registro = bool(os.environ.get("FALSO_REVISION_SIN_REGISTRO"))
+    if not sin_registro:
+        escribir_registro(
+            os.path.join(home, "sessions", *fecha_del_padre.split("-"), "rollout-%sT00-00-00-%s.jsonl" % (fecha_del_padre, sesion)),
+            [{"timestamp": "%sT00:00:00.000Z" % fecha_del_padre, "type": "session_meta", "payload": {"id": sesion}}],
+        )
+    for orden in range(1, (0 if sin_registro else int(os.environ.get("FALSO_REVISION_HIJOS", "1"))) + 1):
         hijo = "019a0000-0000-7000-9000-%012d" % (numero * 10 + orden)
         momento = "%sT00:00:0%d.000Z" % (fecha_del_hijo, orden)
         escribir_registro(
@@ -180,7 +202,7 @@ if argumentos[:2] == ["exec", "review"]:
         emitir({"type": "error", "message": mensaje_de_cuota})
         emitir({"type": "turn.failed", "error": {"message": mensaje_de_cuota}})
         sys.exit(1)
-    emitir({"type": "turn.completed", "usage": dict.fromkeys(CAMPOS_DE_USO, 0)})
+    emitir({"type": "turn.completed", "usage": gastado_en_revision if sin_registro else dict.fromkeys(CAMPOS_DE_USO, 0)})
     informe = valor_de("-o")
     if informe:
         with open(informe, "w") as archivo:
@@ -224,17 +246,17 @@ limites = {
     "plan_type": "pro",
 }
 info = {
-    "total_token_usage": dict(total, total_tokens=total["input_tokens"] + total["output_tokens"]),
+    "total_token_usage": uso_visible(total),
     "last_token_usage": gastado,
 }
 registros = [
     ("turn_context", {"model": modelo, "effort": esfuerzo}),
-    ("event_msg", {"type": "token_count", "info": info, "rate_limits": limites}),
+    ("event_msg", conteo(info, limites)),
     ("event_msg", {"type": "token_count", "info": None, "rate_limits": None}),
 ]
 with open(ruta, "a") as archivo:
     for tipo, payload in registros:
-        archivo.write(json.dumps({"timestamp": "2026-01-02T00:00:00.000Z", "type": tipo, "payload": payload}) + "\n")
+        archivo.write(json.dumps(objeto_de_registro("2026-01-02T00:00:00.000Z", tipo, payload)) + "\n")
 
 if os.environ.get("FALSO_HIJO_DE_CORRIDA"):
     hijo = "019a0000-0000-7000-9000-%012d" % numero
@@ -409,6 +431,7 @@ comprobar "evento codex: archivos con cambios" "['codex.bin', 'existente.txt', '
 comprobar "evento codex: ruta del informe" "$INFORME1" "$(campo "$EVENTO" 'd["informe"]')"
 comprobar "evento codex: identidad de la tarea" "$REPO $WT1 $WT1 feat/uno" "$(campo "$EVENTO" 'd["repo"] + " " + d["tarea"] + " " + d["worktree"] + " " + d["rama"]')"
 comprobar "evento codex: versión" "1" "$(campo "$EVENTO" 'd["v"]')"
+comprobar "evento codex: con datos no lleva la marca de formato" "False" "$(campo "$EVENTO" '"formato" in d')"
 comprobar "evento codex: segundos es un entero" "True" "$(campo "$EVENTO" 'isinstance(d["segundos"], int)')"
 comprobar "queda el informe de Codex" "informe de codex, llamada 1" "$(cat "$INFORME1")"
 contiene "queda el stdout crudo" "$(cat "$ESTADO1/codex-1.jsonl")" '"type": "thread.started"'
@@ -1023,6 +1046,7 @@ comprobar "evento revision: sesión de thread.started" "$(sesion_de_la_llamada $
 comprobar "evento revision: tokens del registro hijo aunque turn.completed venga en cero" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$EVENTO" 'd["tokens"]')"
 comprobar "evento revision: cuota antes y después" "30.0 31.0" "$(campo "$EVENTO" 'str(d["cuota_antes"][0]["usado"]) + " " + str(d["cuota_despues"][0]["usado"])')"
 comprobar "evento revision: sin ronda ni archivos" "False False" "$(campo "$EVENTO" 'str("ronda" in d) + " " + str("archivos" in d)')"
+comprobar "evento revision: con datos no lleva la marca de formato" "False" "$(campo "$EVENTO" '"formato" in d')"
 comprobar "evento revision: ruta del informe" "$ESTADO_V/revision-1.md" "$(campo "$EVENTO" 'd["informe"]')"
 comprobar "evento revision: identidad de la tarea" "$REPO $WT_V $WT_V feat/revision" "$(campo "$EVENTO" 'd["repo"] + " " + d["tarea"] + " " + d["worktree"] + " " + d["rama"]')"
 comprobar "--revisar no registra eventos codex" "$EVENTOS_CODEX_ANTES" "$(cantidad_de_eventos codex)"
@@ -1210,6 +1234,142 @@ comprobar "la ronda siguiente suma solo lo nuevo de la sesión y de sus hijos" "
 comprobar "el acumulado guardado sigue sumando hijos" "{'entrada': 6200, 'cache': 3800, 'salida': 720, 'razonamiento': 160}" "$(campo "$(cat "$ESTADO_H/codex.json")" 'd["acumulado"]')"
 correr "$WT_H" --continuar "ajusta otra vez" >/dev/null 2>&1
 comprobar "una ronda sin hijos nuevos no cuenta los viejos" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" "$(campo "$(ultimo_evento codex)" 'd["tokens"]')"
+
+FALTA_DE_ENTRADA="info.total_token_usage.input_tokens"
+AVISO_DE_ENTRADA="Tokens: formato desconocido (falta $FALTA_DE_ENTRADA) · revisa con orquesta-formatos"
+
+reiniciar_cuentas
+WT_F="$(nuevo_worktree formato-desconocido)"
+ESTADO_F="$(estado_de "$WT_F")"
+salida="$(FALSO_SIN_INPUT_TOKENS=1 correr "$WT_F" --encargo - <<<"x" 2>"$TMP/error")"
+codigo=$?
+comprobar "con un rollout sin input_tokens la corrida termina bien" "0" "$codigo"
+comprobar "con un rollout sin input_tokens no escribe por stderr" "" "$(cat "$TMP/error")"
+contiene "el resumen dice formato desconocido y qué falta, no ceros" "$salida" "$AVISO_DE_ENTRADA"
+no_contiene "el resumen no muestra tokens en cero" "$salida" "de entrada"
+EVENTO="$(ultimo_evento codex)"
+comprobar "el evento guarda tokens en null" "None" "$(campo "$EVENTO" 'd["tokens"]')"
+comprobar "el evento guarda la marca de formato con lo que falta" "{'estado': 'desconocido', 'falta': ['$FALTA_DE_ENTRADA']}" "$(campo "$EVENTO" 'd["formato"]')"
+comprobar "el evento sigue trayendo la cuota y el resto de los datos" "ok codex-2" "$(campo "$EVENTO" 'd["salida"] + " " + d["cuenta"]')"
+comprobar "no se inventa un acumulado en codex.json" "None" "$(campo "$(cat "$ESTADO_F/codex.json")" 'd["acumulado"]')"
+
+reiniciar_cuentas
+WT_FR="$(nuevo_worktree formato-desconocido-revision)"
+salida="$(FALSO_SIN_INPUT_TOKENS=1 correr "$WT_FR" --revisar 2>"$TMP/error")"
+codigo=$?
+comprobar "con una hija sin input_tokens la revisión termina bien" "0" "$codigo"
+contiene "la revisión dice formato desconocido y qué falta, no ceros" "$salida" "$AVISO_DE_ENTRADA"
+EVENTO="$(ultimo_evento revision)"
+comprobar "el evento revision guarda tokens en null y la marca" "None {'estado': 'desconocido', 'falta': ['$FALTA_DE_ENTRADA']}" \
+  "$(campo "$EVENTO" 'str(d["tokens"]) + " " + str(d["formato"])')"
+
+reiniciar_cuentas
+WT_FS="$(nuevo_worktree revision-sin-hija)"
+salida="$(FALSO_REVISION_HIJOS=0 correr "$WT_FS" --revisar 2>"$TMP/error")"
+codigo=$?
+comprobar "una revisión sin sesión hija termina con el código de Codex" "0" "$codigo"
+contiene "una revisión sin sesión hija no da ceros: falta session_meta.parent_thread_id" "$salida" \
+  "Tokens: formato desconocido (falta session_meta.parent_thread_id) · revisa con orquesta-formatos"
+comprobar "el evento de la revisión sin hija guarda tokens en null y la marca" "None ['session_meta.parent_thread_id']" \
+  "$(campo "$(ultimo_evento revision)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
+
+reiniciar_cuentas
+WT_FN="$(nuevo_worktree revision-sin-registro)"
+salida="$(FALSO_REVISION_SIN_REGISTRO=1 correr "$WT_FN" --revisar 2>"$TMP/error")"
+contiene "sin registro la revisión usa la suma de los eventos del stream" "$salida" "Tokens: 3.000 de entrada (1.900 en caché) · 350 de salida"
+EVENTO="$(ultimo_evento revision)"
+comprobar "sin registro el evento guarda la suma del stream y ninguna marca" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80} False" \
+  "$(campo "$EVENTO" 'str(d["tokens"]) + " " + str("formato" in d)')"
+
+reiniciar_cuentas
+WT_SI="$(nuevo_worktree sin-info)"
+salida="$(FALSO_SIN_INFO=1 correr "$WT_SI" --encargo - <<<"x" 2>"$TMP/error")"
+codigo=$?
+comprobar "con un token_count sin la clave info la corrida termina bien" "0" "$codigo"
+contiene "sin la clave info el resumen dice formato desconocido y no cae al respaldo del stream" "$salida" \
+  "Tokens: formato desconocido (falta info) · revisa con orquesta-formatos"
+comprobar "sin la clave info el evento guarda tokens en null y la marca con la clave" "None ['info']" \
+  "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
+WT_IN="$(nuevo_worktree info-nulo)"
+FALSO_INFO_NULO=1 correr "$WT_IN" --encargo - <<<"x" >/dev/null 2>&1
+comprobar "un info null explícito sigue siendo sin datos: usa el respaldo del stream, sin marca" \
+  "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80} False" \
+  "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str("formato" in d)')"
+
+reiniciar_cuentas
+WT_SIR="$(nuevo_worktree sin-info-revision)"
+salida="$(FALSO_SIN_INFO=1 correr "$WT_SIR" --revisar 2>"$TMP/error")"
+contiene "sin la clave info la revisión dice formato desconocido y no da ceros" "$salida" \
+  "Tokens: formato desconocido (falta info) · revisa con orquesta-formatos"
+comprobar "sin la clave info el evento de la revisión guarda tokens en null y la marca" "None ['info']" \
+  "$(campo "$(ultimo_evento revision)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
+
+reiniciar_cuentas
+WT_SP="$(nuevo_worktree sin-payload)"
+salida="$(FALSO_SIN_PAYLOAD=1 correr "$WT_SP" --encargo - <<<"x" 2>"$TMP/error")"
+contiene "con eventos sin payload los tokens son formato desconocido y dicen qué falta" "$salida" \
+  "Tokens: formato desconocido (falta payload) · revisa con orquesta-formatos"
+comprobar "con eventos sin payload el evento guarda tokens en null y la marca" "None ['payload']" \
+  "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"])')"
+
+reiniciar_cuentas
+WT_CP="$(nuevo_worktree continuar-sin-payload)"
+ESTADO_CP="$(estado_de "$WT_CP")"
+correr "$WT_CP" --encargo - <<<"x" >/dev/null 2>&1
+comprobar "la primera ronda deja el acumulado de la sesión" "{'entrada': 3000, 'cache': 1900, 'salida': 350, 'razonamiento': 80}" \
+  "$(campo "$(cat "$ESTADO_CP/codex.json")" 'd["acumulado"]')"
+salida="$(FALSO_SIN_PAYLOAD=1 correr "$WT_CP" --continuar "ajusta" 2>"$TMP/error")"
+codigo=$?
+comprobar "--continuar con un conteo sin payload termina bien" "0" "$codigo"
+contiene "un conteo sin payload no reusa el anterior: los tokens son formato desconocido, no cero" "$salida" \
+  "Tokens: formato desconocido (falta payload) · revisa con orquesta-formatos"
+no_contiene "el resumen de esa ronda no publica tokens en cero" "$salida" "de entrada"
+comprobar "la métrica de esa ronda guarda tokens en null y la marca" "None ['payload'] 2" \
+  "$(campo "$(ultimo_evento codex)" 'str(d["tokens"]) + " " + str(d["formato"]["falta"]) + " " + str(d["ronda"])')"
+comprobar "esa ronda no deja un acumulado inventado en codex.json" "None" "$(campo "$(cat "$ESTADO_CP/codex.json")" 'd["acumulado"]')"
+
+escribir_cuenta_desconocida() {
+  local home="$1" id="$2"
+  mkdir -p "$home/sessions/2026/01/01"
+  echo '{}' >"$home/auth.json"
+  printf '%s\n' \
+    '{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"previa"}}' \
+    '{"timestamp":"2026-01-01T00:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"usado":5,"window_minutes":10080},"secondary":null,"plan_type":"pro"}}}' \
+    >"$home/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$id.jsonl"
+}
+
+reiniciar_cuentas
+rm -rf "$CODEX2/sessions"
+escribir_cuenta_desconocida "$CODEX2" previa-dos
+WT_E1="$(nuevo_worktree cuenta-desconocida)"
+n0="$(llamadas)"
+correr "$WT_E1" --encargo - <<<"x" >/dev/null 2>&1
+comprobar "una cuenta con formato desconocido no se elige aunque la otra tenga menos cuota libre" "$CODEX1" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).home")"
+WT_E2="$(nuevo_worktree cuenta-desconocida-pedida)"
+n0="$(llamadas)"
+correr "$WT_E2" --cuenta codex-2 --encargo - <<<"x" >/dev/null 2>&1
+comprobar "con --cuenta se respeta la pedida aunque tenga formato desconocido" "$CODEX2" "$(cat "$FALSO_REGISTRO/llamada-$((n0 + 1)).home")"
+rm -rf "$CODEX1/sessions" "$CODEX2/sessions"
+escribir_cuenta_desconocida "$CODEX1" previa-uno
+escribir_cuenta_desconocida "$CODEX2" previa-dos
+WT_E3="$(nuevo_worktree todas-desconocidas)"
+n0="$(llamadas)"
+salida="$(correr "$WT_E3" --encargo - <<<"x" 2>&1)"
+codigo=$?
+comprobar "con todas las cuentas en formato desconocido y sin --cuenta se rechaza con 2" "2" "$codigo"
+contiene "el rechazo manda a revisar con orquesta-formatos" "$salida" "revisa con orquesta-formatos"
+comprobar "el rechazo no lanza a Codex" "$n0" "$(llamadas)"
+
+reiniciar_cuentas
+rm -rf "$CODEX2/sessions"
+escribir_cuenta_desconocida "$CODEX2" previa-dos
+WT_E4="$(nuevo_worktree relevo-sin-cuenta-legible)"
+n0="$(llamadas)"
+salida="$(FALSO_SIN_CUOTA_EN="$CODEX1" correr "$WT_E4" --cuenta codex --encargo - <<<"x" 2>"$TMP/error")"
+codigo=$?
+comprobar "el relevo no pasa a una cuenta con formato desconocido y sale con 3" "3" "$codigo"
+comprobar "el relevo no lanza a la cuenta con formato desconocido" "$((n0 + 1))" "$(llamadas)"
+contiene "se dice que no queda cuota en las cuentas legibles" "$salida" "Codex sin cuota en todas las cuentas"
 
 reiniciar_cuentas
 

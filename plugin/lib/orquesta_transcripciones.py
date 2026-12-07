@@ -11,6 +11,7 @@ USO_DE_CAMPOS = (
 )
 TIPO_SIN_NOMBRE = "subagente"
 MODELO_SINTETICO = "<synthetic>"
+CLAVES_DE_TIPO = ("agentType", "subagent_type")
 
 
 def cuentas_claude():
@@ -33,6 +34,18 @@ def marca_de_tiempo(texto):
         return None
 
 
+def tipo_de_meta(contenido):
+    for clave in CLAVES_DE_TIPO:
+        valor = contenido.get(clave) if isinstance(contenido, dict) else None
+        if isinstance(valor, str) and valor:
+            return valor
+    return None
+
+
+def faltas_de_meta(contenido):
+    return [] if tipo_de_meta(contenido) else [CLAVES_DE_TIPO[0]]
+
+
 def tipo_de_subagente(ruta):
     meta = ruta[: -len(".jsonl")] + ".meta.json"
     try:
@@ -40,11 +53,7 @@ def tipo_de_subagente(ruta):
             contenido = json.load(archivo)
     except Exception:
         return TIPO_SIN_NOMBRE
-    for clave in ("agentType", "subagent_type"):
-        valor = contenido.get(clave) if isinstance(contenido, dict) else None
-        if isinstance(valor, str) and valor:
-            return valor
-    return TIPO_SIN_NOMBRE
+    return tipo_de_meta(contenido) or TIPO_SIN_NOMBRE
 
 
 def listar_conversaciones(cuenta, filtro_proyecto, desde):
@@ -76,11 +85,45 @@ def listar_conversaciones(cuenta, filtro_proyecto, desde):
                     yield ruta, tipo_de_subagente(ruta)
 
 
-def numero(valor):
-    return valor if isinstance(valor, int) and not isinstance(valor, bool) else 0
+def es_entero(valor):
+    return isinstance(valor, int) and not isinstance(valor, bool)
 
 
-def leer_respuestas(ruta, rol, desde, registros):
+def faltas_de_uso(evento):
+    mensaje = evento.get("message")
+    uso = mensaje.get("usage") if isinstance(mensaje, dict) else None
+    if not isinstance(uso, dict):
+        return ["message.usage"]
+    return [f"message.usage.{campo}" for campo in USO_DE_CAMPOS if not es_entero(uso.get(campo))]
+
+
+def faltas_de_evento(evento):
+    mensaje = evento.get("message")
+    faltas = []
+    if marca_de_tiempo(evento.get("timestamp")) is None:
+        faltas.append("timestamp")
+    if not (evento.get("requestId") or (isinstance(mensaje, dict) and mensaje.get("id"))):
+        faltas.append("requestId|message.id")
+    modelo = mensaje.get("model") if isinstance(mensaje, dict) else None
+    if not (isinstance(modelo, str) and modelo):
+        faltas.append("message.model")
+    return faltas + faltas_de_uso(evento)
+
+
+def anotar_desconocida(diagnostico, clave, rol, falta, cwd, momento):
+    anotada = diagnostico.setdefault(clave, {"rol": rol, "falta": [], "cwd": cwd, "momento": momento})
+    anotada["falta"] += [campo for campo in falta if campo not in anotada["falta"]]
+
+
+def desconocidas_de(diagnostico, rol=None):
+    elegidas = [anotada for anotada in diagnostico.values() if rol is None or anotada["rol"] == rol]
+    falta = []
+    for anotada in elegidas:
+        falta += [campo for campo in anotada["falta"] if campo not in falta]
+    return {"respuestas": len(elegidas), "falta": falta}
+
+
+def leer_respuestas(ruta, rol, desde, registros, diagnostico):
     try:
         archivo = open(ruta, encoding="utf-8", errors="replace")
     except OSError:
@@ -96,16 +139,19 @@ def leer_respuestas(ruta, rol, desde, registros):
             if not isinstance(evento, dict) or evento.get("type") != "assistant":
                 continue
             mensaje = evento.get("message")
-            uso = mensaje.get("usage") if isinstance(mensaje, dict) else None
             momento = marca_de_tiempo(evento.get("timestamp"))
-            if not isinstance(uso, dict) or momento is None or momento < desde:
-                continue
-            modelo = mensaje.get("model")
-            if not isinstance(modelo, str) or modelo == MODELO_SINTETICO:
+            modelo = mensaje.get("model") if isinstance(mensaje, dict) else None
+            if momento is None or momento < desde or not isinstance(modelo, str) or modelo == MODELO_SINTETICO:
                 continue
             identificador = evento.get("requestId") or mensaje.get("id")
+            cwd = evento.get("cwd") if isinstance(evento.get("cwd"), str) else None
+            falta = faltas_de_uso(evento)
+            if falta:
+                anotar_desconocida(diagnostico, identificador or (ruta, len(diagnostico)), rol, falta, cwd, momento)
+                continue
             clave = identificador if identificador else (ruta, len(registros))
-            valores = [numero(uso.get(campo)) for campo in USO_DE_CAMPOS]
+            uso = mensaje["usage"]
+            valores = [uso[campo] for campo in USO_DE_CAMPOS]
             previo = registros.get(clave)
             if previo:
                 previo["valores"] = [max(a, b) for a, b in zip(previo["valores"], valores)]
@@ -114,6 +160,6 @@ def leer_respuestas(ruta, rol, desde, registros):
                     "rol": rol,
                     "modelo": modelo,
                     "valores": valores,
-                    "cwd": evento.get("cwd") if isinstance(evento.get("cwd"), str) else None,
+                    "cwd": cwd,
                     "momento": momento,
                 }

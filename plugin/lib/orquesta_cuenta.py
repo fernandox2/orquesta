@@ -4,15 +4,18 @@ import os
 import shutil
 import tempfile
 
+import orquesta_registro as registro
+
 ARCHIVOS_ESTABLES = (
     # lib antes que bin: un comando que se copia nunca queda sin las bibliotecas que importa
-    "lib/orquesta_codex.py",
-    "lib/orquesta_cuenta.py",
     "lib/orquesta_registro.py",
+    "lib/orquesta_cuenta.py",
+    "lib/orquesta_codex.py",
     "lib/orquesta_transcripciones.py",
     "bin/orquesta-barra",
     "bin/orquesta-cuota",
     "bin/orquesta-espera-ci",
+    "bin/orquesta-formatos",
     "bin/orquesta-gasto",
     "bin/orquesta-limpiar",
     "bin/orquesta-memoria",
@@ -25,6 +28,11 @@ EXPLORE_RELATIVO = "extras/Explore.md"
 CLAVE_SHA_EXPLORE = "explore_sha256"
 LIMITE_CINCO_HORAS = 85
 LIMITE_SIETE_DIAS = 80
+CINCO_HORAS = "five_hour"
+SIETE_DIAS = "seven_day"
+VENTANAS_DE_CLAUDE = (CINCO_HORAS, SIETE_DIAS)
+CLAVE_DE_USO = "used_percentage"
+CLAVE_DE_REINICIO = "resets_at"
 
 
 def cuenta_actual():
@@ -49,23 +57,81 @@ def leer_cuota(ruta):
     return contenido if isinstance(contenido, dict) else None
 
 
+def es_numero(valor):
+    return isinstance(valor, (int, float)) and not isinstance(valor, bool)
+
+
+def ruta_de(raiz, *partes):
+    return ".".join(parte for parte in (raiz, *partes) if parte)
+
+
+def ventanas_de_claude(limites, raiz=""):
+    if limites is None:
+        return {"estado": registro.SIN_DATOS, "ventanas": {}, "desconocidas": [], "falta": [], "marca": {}}
+    ventanas = {}
+    desconocidas = []
+    falta = []
+    if not isinstance(limites, dict):
+        falta.append(ruta_de(raiz))
+    else:
+        presentes = [nombre for nombre in VENTANAS_DE_CLAUDE if nombre in limites]
+        for nombre in presentes:
+            ventana = limites[nombre]
+            if ventana is None:
+                continue
+            if isinstance(ventana, dict) and es_numero(ventana.get(CLAVE_DE_USO)):
+                ventanas[nombre] = ventana
+            else:
+                desconocidas.append(nombre)
+                falta.append(ruta_de(raiz, nombre, CLAVE_DE_USO))
+        if not presentes:
+            falta = [ruta_de(raiz, nombre) for nombre in VENTANAS_DE_CLAUDE]
+    if falta:
+        estado = registro.DESCONOCIDO
+    else:
+        estado = registro.DATOS if ventanas else registro.SIN_DATOS
+    return {
+        "estado": estado,
+        "ventanas": ventanas,
+        "desconocidas": desconocidas,
+        "falta": falta,
+        "marca": {"formato": registro.DESCONOCIDO, "falta": falta} if falta else {},
+    }
+
+
+def formato_de_cuota(cuota):
+    if cuota is None:
+        return {"estado": registro.SIN_DATOS, "falta": []}
+    lectura = ventanas_de_claude(cuota)
+    if cuota.get("formato") == registro.DESCONOCIDO:
+        marcada = cuota.get("falta")
+        marcada = [falta for falta in marcada if isinstance(falta, str)] if isinstance(marcada, list) else []
+        return registro.formato_desconocido(marcada or lectura["falta"])
+    if lectura["falta"]:
+        return registro.formato_desconocido(lectura["falta"])
+    return {"estado": lectura["estado"], "falta": []}
+
+
 def uso_efectivo(ventana, ahora):
     if not isinstance(ventana, dict):
         return 0
-    reinicio = ventana.get("resets_at")
-    if isinstance(reinicio, (int, float)) and reinicio <= ahora:
+    reinicio = ventana.get(CLAVE_DE_REINICIO)
+    if es_numero(reinicio) and reinicio <= ahora:
         return 0
-    porcentaje = ventana.get("used_percentage")
-    return porcentaje if isinstance(porcentaje, (int, float)) else 0
+    porcentaje = ventana.get(CLAVE_DE_USO)
+    return porcentaje if es_numero(porcentaje) else None
+
+
+def al_limite(uso, limite):
+    return uso is not None and uso >= limite
 
 
 def claude_al_limite(ahora):
     cuota = leer_cuota(cuenta_actual())
     if cuota is None:
         return False
-    return (
-        uso_efectivo(cuota.get("five_hour"), ahora) >= LIMITE_CINCO_HORAS
-        or uso_efectivo(cuota.get("seven_day"), ahora) >= LIMITE_SIETE_DIAS
+    return al_limite(uso_efectivo(cuota.get(CINCO_HORAS), ahora), LIMITE_CINCO_HORAS) or al_limite(
+        uso_efectivo(cuota.get(SIETE_DIAS), ahora), LIMITE_SIETE_DIAS
     )
 
 

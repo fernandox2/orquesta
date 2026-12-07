@@ -21,6 +21,22 @@ CAMPOS_DE_USO = {
     "salida": "output_tokens",
     "razonamiento": "reasoning_output_tokens",
 }
+CAMPO_OPCIONAL_DE_USO = "razonamiento"
+CLAVES_DE_VENTANA = ("used_percent", "window_minutes")
+VENTANAS_DE_CODEX = ("primary", "secondary")
+EVENTO_DE_MENSAJE = "event_msg"
+MENSAJE_DE_CONTEO = "token_count"
+EVENTO_DE_CONTEXTO = "turn_context"
+EVENTO_DE_SESION = "session_meta"
+CLAVE_DE_SESION = "id"
+CLAVE_DE_PADRE = "parent_thread_id"
+CLAVE_DE_LIMITES = "rate_limits"
+CLAVE_DE_INFO = "info"
+CLAVE_DE_TOTAL = "total_token_usage"
+MARCA_DE_PAYLOAD_ILEGIBLE = "payload_ilegible"
+FALTA_DE_PAYLOAD = "payload"
+FALTA_DE_CONTEO = f"{EVENTO_DE_MENSAJE}.{MENSAJE_DE_CONTEO}"
+FALTA_DE_PADRE = f"{EVENTO_DE_SESION}.{CLAVE_DE_PADRE}"
 PISTAS_DE_REGISTRO = (b"turn_context", b"token_count")
 
 
@@ -92,8 +108,11 @@ def objetos_desde_el_final(ruta):
                 objeto = json.loads(linea)
             except ValueError:
                 continue
-            if isinstance(objeto, dict) and isinstance(objeto.get("payload"), dict):
-                yield objeto
+            if not isinstance(objeto, dict):
+                continue
+            if not isinstance(objeto.get("payload"), dict):
+                objeto = {**objeto, "payload": {}, MARCA_DE_PAYLOAD_ILEGIBLE: True}
+            yield objeto
     except OSError:
         return
 
@@ -107,14 +126,22 @@ def epoch_de(marca):
         return None
 
 
+def es_conteo(objeto):
+    return objeto.get("type") == EVENTO_DE_MENSAJE and objeto["payload"].get("type") == MENSAJE_DE_CONTEO
+
+
+def ventana_valida(ventana):
+    return isinstance(ventana, dict) and all(es_numero(ventana.get(clave)) for clave in CLAVES_DE_VENTANA)
+
+
 def ventanas_de(limites):
     ventanas = []
-    for clave in ("primary", "secondary"):
+    for clave in VENTANAS_DE_CODEX:
         ventana = limites.get(clave)
-        if isinstance(ventana, dict) and es_numero(ventana.get("used_percent")):
+        if ventana_valida(ventana):
             ventanas.append(
                 {
-                    "minutos": ventana.get("window_minutes"),
+                    "minutos": ventana["window_minutes"],
                     "usado": ventana["used_percent"],
                     "reinicia": ventana.get("resets_at"),
                 }
@@ -122,45 +149,95 @@ def ventanas_de(limites):
     return ventanas
 
 
+def faltas_de_limites(limites):
+    presentes = [clave for clave in VENTANAS_DE_CODEX if isinstance(limites.get(clave), dict)]
+    if not presentes:
+        return [f"{CLAVE_DE_LIMITES}.{clave}" for clave in VENTANAS_DE_CODEX]
+    return [
+        f"{CLAVE_DE_LIMITES}.{clave}.{campo}"
+        for clave in presentes
+        for campo in CLAVES_DE_VENTANA
+        if not es_numero(limites[clave].get(campo))
+    ]
+
+
 def cuota_de_objeto(objeto):
     payload = objeto["payload"]
-    if objeto.get("type") != "event_msg" or payload.get("type") != "token_count":
+    if not es_conteo(objeto):
         return None
-    limites = payload.get("rate_limits")
-    ventanas = ventanas_de(limites) if isinstance(limites, dict) else []
+    if CLAVE_DE_LIMITES not in payload:
+        return registro.formato_desconocido([CLAVE_DE_LIMITES])
+    limites = payload[CLAVE_DE_LIMITES]
+    if limites is None:
+        return {"estado": registro.SIN_DATOS}
+    if not isinstance(limites, dict):
+        return registro.formato_desconocido([CLAVE_DE_LIMITES])
+    ventanas = ventanas_de(limites)
     if not ventanas:
-        return None
+        return registro.formato_desconocido(faltas_de_limites(limites))
     return {
+        "estado": registro.DATOS,
         "ventanas": ventanas,
         "plan": limites.get("plan_type"),
         "actualizado": epoch_de(objeto.get("timestamp")),
     }
 
 
+def cuota_valida_de_objeto(objeto):
+    cuota = cuota_de_objeto(objeto)
+    return cuota if cuota and cuota["estado"] == registro.DATOS else None
+
+
 def uso_en_cero():
     return dict.fromkeys(CAMPOS_DE_USO, 0)
 
 
+def claves_obligatorias_de_uso():
+    return [clave for campo, clave in CAMPOS_DE_USO.items() if campo != CAMPO_OPCIONAL_DE_USO]
+
+
 def uso_total_de_objeto(objeto):
     payload = objeto["payload"]
-    if objeto.get("type") != "event_msg" or payload.get("type") != "token_count":
+    if not es_conteo(objeto):
         return None
-    info = payload.get("info")
-    total = info.get("total_token_usage") if isinstance(info, dict) else None
+    if CLAVE_DE_INFO not in payload:
+        return registro.formato_desconocido([CLAVE_DE_INFO])
+    info = payload[CLAVE_DE_INFO]
+    if info is None:
+        return None
+    total = info.get(CLAVE_DE_TOTAL) if isinstance(info, dict) else None
     if not isinstance(total, dict):
-        return None
+        return registro.formato_desconocido([f"{CLAVE_DE_INFO}.{CLAVE_DE_TOTAL}"])
+    falta = [
+        f"{CLAVE_DE_INFO}.{CLAVE_DE_TOTAL}.{clave}"
+        for clave in claves_obligatorias_de_uso()
+        if not es_numero(total.get(clave))
+    ]
+    if falta:
+        return registro.formato_desconocido(falta)
     return {
-        campo: int(total[clave]) if es_numero(total.get(clave)) else 0
-        for campo, clave in CAMPOS_DE_USO.items()
+        "estado": registro.DATOS,
+        "uso": {
+            campo: int(total[clave]) if es_numero(total.get(clave)) else 0
+            for campo, clave in CAMPOS_DE_USO.items()
+        },
     }
 
 
 def uso_acumulado_de(ruta):
+    vio_contexto = False
+    vio_conteo = False
     for objeto in objetos_desde_el_final(ruta):
+        if objeto.get(MARCA_DE_PAYLOAD_ILEGIBLE):
+            return registro.formato_desconocido([FALTA_DE_PAYLOAD])
+        vio_contexto = vio_contexto or objeto.get("type") == EVENTO_DE_CONTEXTO
+        vio_conteo = vio_conteo or es_conteo(objeto)
         uso = uso_total_de_objeto(objeto)
         if uso is not None:
             return uso
-    return None
+    if vio_contexto and not vio_conteo:
+        return registro.formato_desconocido([FALTA_DE_CONTEO])
+    return {"estado": registro.SIN_DATOS}
 
 
 def restar_uso(total, base):
@@ -171,14 +248,44 @@ def sumar_usos(primero, segundo):
     return {campo: primero[campo] + segundo[campo] for campo in CAMPOS_DE_USO}
 
 
-def sesion_padre_de(ruta):
+def apertura_de(ruta):
     try:
         with open(ruta, "rb") as archivo:
             apertura = json.loads(archivo.readline())
     except (OSError, ValueError):
         return None
-    payload = apertura.get("payload") if isinstance(apertura, dict) else None
-    return payload.get("parent_thread_id") if isinstance(payload, dict) else None
+    return apertura if isinstance(apertura, dict) else None
+
+
+def claves_de_apertura(apertura):
+    payload = apertura.get("payload") if apertura else None
+    if not isinstance(payload, dict):
+        return None, None
+    return tuple(
+        valor if isinstance(valor, str) and valor else None
+        for valor in (payload.get(CLAVE_DE_SESION), payload.get(CLAVE_DE_PADRE))
+    )
+
+
+def sesion_padre_de(ruta):
+    return claves_de_apertura(apertura_de(ruta))[1]
+
+
+def faltas_de_apertura(apertura, con_padre=False):
+    if not isinstance(apertura, dict) or apertura.get("type") != EVENTO_DE_SESION:
+        return [EVENTO_DE_SESION]
+    payload = apertura.get("payload")
+    claves = (CLAVE_DE_SESION, CLAVE_DE_PADRE) if con_padre else (CLAVE_DE_SESION,)
+    return [
+        f"{EVENTO_DE_SESION}.{clave}"
+        for clave in claves
+        if not (isinstance(payload, dict) and isinstance(payload.get(clave), str) and payload[clave])
+    ]
+
+
+def faltas_de_contexto(contexto):
+    modelo = contexto.get("model")
+    return [] if isinstance(modelo, str) and modelo else [f"{EVENTO_DE_CONTEXTO}.model"]
 
 
 def carpetas_de_dia_hasta_hoy(carpeta):
@@ -209,35 +316,54 @@ def registros_hijos(ruta, sesion):
     return [candidato for candidato in candidatos if sesion_padre_de(candidato) == sesion]
 
 
-def uso_con_hijos(ruta, sesion):
+def uso_con_hijos(ruta, sesion, exigir_hijos=False):
     if not ruta:
-        return None
-    usos = [uso_acumulado_de(registro_hijo) for registro_hijo in [ruta, *registros_hijos(ruta, sesion)]]
-    presentes = [uso for uso in usos if uso is not None]
+        return {"estado": registro.SIN_DATOS}
+    hijos = registros_hijos(ruta, sesion)
+    if exigir_hijos and not hijos:
+        return registro.formato_desconocido([FALTA_DE_PADRE])
+    lecturas = [uso_acumulado_de(registro_hijo) for registro_hijo in [ruta, *hijos]]
+    falta = registro.unir_faltas(
+        *(lectura["falta"] for lectura in lecturas if lectura["estado"] == registro.DESCONOCIDO)
+    )
+    if falta:
+        return registro.formato_desconocido(falta)
+    presentes = [lectura["uso"] for lectura in lecturas if lectura["estado"] == registro.DATOS]
     if not presentes:
-        return None
+        return {"estado": registro.SIN_DATOS}
     total = uso_en_cero()
     for uso in presentes:
         total = sumar_usos(total, uso)
-    return total
+    return {"estado": registro.DATOS, "uso": total}
 
 
-def ultima_cuota_de(ruta):
+def leer_cuota_de_registro(ruta):
+    falta = []
+    vio_contexto = False
+    vio_conteo = False
     for objeto in objetos_desde_el_final(ruta):
+        vio_contexto = vio_contexto or objeto.get("type") == EVENTO_DE_CONTEXTO
+        if objeto.get(MARCA_DE_PAYLOAD_ILEGIBLE):
+            falta = registro.unir_faltas(falta, [FALTA_DE_PAYLOAD])
+            return {"cuota": None, "falta": falta, "contexto": vio_contexto, "conteo": vio_conteo}
         cuota = cuota_de_objeto(objeto)
-        if cuota:
-            return cuota
-    return None
+        if cuota is None:
+            continue
+        vio_conteo = True
+        if cuota["estado"] == registro.DATOS:
+            return {"cuota": cuota, "falta": [], "contexto": vio_contexto, "conteo": True}
+        falta = registro.unir_faltas(falta, cuota.get("falta", []))
+    return {"cuota": None, "falta": falta, "contexto": vio_contexto, "conteo": vio_conteo}
 
 
 def leer_registro(ruta):
     contexto = None
     cuota = None
     for objeto in objetos_desde_el_final(ruta):
-        if contexto is None and objeto.get("type") == "turn_context":
+        if contexto is None and objeto.get("type") == EVENTO_DE_CONTEXTO:
             contexto = objeto["payload"]
         if cuota is None:
-            cuota = cuota_de_objeto(objeto)
+            cuota = cuota_valida_de_objeto(objeto)
         if contexto is not None and cuota is not None:
             break
     contexto = contexto or {}
@@ -279,16 +405,30 @@ def libre_de(ventanas, ahora):
 
 
 def cuota_de(home, ahora):
+    falta = []
+    vio_contexto = False
+    vio_conteo = False
     for ruta in registros_recientes(home, REGISTROS_PARA_CUOTA):
-        cuota = ultima_cuota_de(ruta)
+        lectura = leer_cuota_de_registro(ruta)
+        cuota = lectura["cuota"]
         if cuota:
             return {
                 "ventanas": cuota["ventanas"],
                 "libre": libre_de(cuota["ventanas"], ahora),
                 "actualizado": cuota["actualizado"],
                 "plan": cuota["plan"],
+                "estado": registro.DATOS,
+                "falta": [],
             }
-    return {"ventanas": [], "libre": 100, "actualizado": None, "plan": None}
+        falta = registro.unir_faltas(falta, lectura["falta"])
+        vio_contexto = vio_contexto or lectura["contexto"]
+        vio_conteo = vio_conteo or lectura["conteo"]
+    sin_ventanas = {"ventanas": [], "actualizado": None, "plan": None}
+    if not falta and vio_contexto and not vio_conteo:
+        falta = [FALTA_DE_CONTEO]
+    if falta:
+        return {**sin_ventanas, "libre": None, **registro.formato_desconocido(falta)}
+    return {**sin_ventanas, "libre": 100, "estado": registro.SIN_DATOS, "falta": []}
 
 
 def modelo_de(home, directorio=None):
@@ -383,6 +523,10 @@ def cuentas_con_cuota(directorio, ahora):
     return cuentas
 
 
+def con_formato_conocido(cuentas):
+    return [cuenta for cuenta in cuentas if cuenta["cuota"]["estado"] != registro.DESCONOCIDO]
+
+
 def clave_de_eleccion(posicion, cuenta):
     reinicio = cuenta["reinicio"] if cuenta["reinicio"] is not None else float("inf")
     return (-cuenta["libre"], reinicio, posicion)
@@ -397,7 +541,7 @@ def elegir_cuenta(cuentas):
 def cuenta_de_relevo(directorio, ahora, agotadas):
     candidatas = [
         cuenta
-        for cuenta in cuentas_con_cuota(directorio, ahora)
+        for cuenta in con_formato_conocido(cuentas_con_cuota(directorio, ahora))
         if os.path.realpath(cuenta["home"]) not in agotadas and cuenta["libre"] > 0
     ]
     return elegir_cuenta(candidatas)
@@ -435,6 +579,9 @@ def recomendar(clase, directorio, ahora):
     cuentas = cuentas_con_cuota(directorio, ahora)
     if not cuentas:
         return recomendacion_claude("no hay cuentas de Codex con sesión iniciada")
+    cuentas = con_formato_conocido(cuentas)
+    if not cuentas:
+        return recomendacion_claude("formato desconocido en la cuota de Codex")
     reserva = reserva_de(directorio)
     sobre_la_reserva = [cuenta for cuenta in cuentas if cuenta["libre"] > reserva]
     if sobre_la_reserva:

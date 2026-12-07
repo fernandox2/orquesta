@@ -11,7 +11,8 @@ from datetime import datetime
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
-from orquesta_transcripciones import leer_respuestas, listar_conversaciones  # noqa: E402
+import orquesta_registro as registro_lib  # noqa: E402
+from orquesta_transcripciones import desconocidas_de, leer_respuestas, listar_conversaciones  # noqa: E402
 
 USO = "uso: orquesta-gasto [--desde 7d|AAAA-MM-DD] [--proyecto <texto>] [--todas] [--json]"
 SALIDA_USO = 64
@@ -100,8 +101,28 @@ def tabla(grupo):
     return lineas
 
 
-def seccion(titulo, grupo):
-    return [titulo, *tabla(grupo), ""] if grupo["modelos"] else [titulo, "  sin uso", ""]
+def seccion(titulo, grupo, desconocidas=None):
+    if grupo["modelos"]:
+        return [titulo, *tabla(grupo), ""]
+    if desconocidas:
+        return [titulo, f"  {registro_lib.texto_de_formato_desconocido(desconocidas['falta'])}", ""]
+    return [titulo, "  sin uso", ""]
+
+
+def desconocidas_del_grupo(resultado, rol=None):
+    formato = resultado.get("formato")
+    if not formato:
+        return None
+    return formato["total"] if rol is None else formato["por_rol"].get(rol)
+
+
+def aviso_de_formato(resultado):
+    formato = resultado.get("formato")
+    if not formato:
+        return []
+    respuestas = formato["total"]["respuestas"]
+    texto = registro_lib.texto_de_formato_desconocido(formato["total"]["falta"])
+    return [f"Aviso: {respuestas} {'respuesta' if respuestas == 1 else 'respuestas'} con {texto}"]
 
 
 def describir(resultado):
@@ -109,10 +130,11 @@ def describir(resultado):
     if resultado["proyecto"]:
         cabecera += f" · proyecto «{resultado['proyecto']}»"
     lineas = [cabecera, ""]
-    lineas += seccion("director", resultado["director"])
+    lineas += seccion("director", resultado["director"], desconocidas_del_grupo(resultado, "director"))
     for tipo, grupo in resultado["subagentes"].items():
-        lineas += seccion(f"subagentes · {tipo}", grupo)
-    lineas += seccion("total", resultado["total"])
+        lineas += seccion(f"subagentes · {tipo}", grupo, desconocidas_del_grupo(resultado, tipo))
+    lineas += seccion("total", resultado["total"], desconocidas_del_grupo(resultado))
+    lineas += aviso_de_formato(resultado)
     return "\n".join(lineas).rstrip("\n") + "\n"
 
 
@@ -129,18 +151,27 @@ def main(argumentos):
     else:
         cuentas = [os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")]
     registros = {}
+    diagnostico = {}
     for cuenta in cuentas:
         for ruta, rol in listar_conversaciones(cuenta, opciones["proyecto"], desde):
-            leer_respuestas(ruta, rol, desde, registros)
+            leer_respuestas(ruta, rol, desde, registros, diagnostico)
     director, subagentes, total = agrupar(registros)
+    for rol in {anotada["rol"] for anotada in diagnostico.values()} - {"director"}:
+        subagentes.setdefault(rol, {"modelos": {}, "total": vacio()})
     resultado = {
         "desde": datetime.fromtimestamp(desde).strftime("%Y-%m-%d"),
         "cuentas": [cuota.etiqueta_de(cuenta) for cuenta in cuentas],
         "proyecto": opciones["proyecto"],
         "director": director,
-        "subagentes": subagentes,
+        "subagentes": dict(sorted(subagentes.items())),
         "total": total,
     }
+    if diagnostico:
+        roles = {anotada["rol"] for anotada in diagnostico.values()}
+        resultado["formato"] = {
+            "total": desconocidas_de(diagnostico),
+            "por_rol": {rol: desconocidas_de(diagnostico, rol) for rol in sorted(roles)},
+        }
     if opciones["json"]:
         print(json.dumps(resultado, ensure_ascii=False, indent=2))
     else:

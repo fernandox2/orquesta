@@ -8,6 +8,28 @@ SUFIJO_APARTE = "--codex"
 RAZON_DE_BLOQUEO = "orquesta-comparacion"
 METRICAS = "metricas.jsonl"
 CUOTA = "cuota.jsonl"
+DATOS = "datos"
+SIN_DATOS = "sin_datos"
+DESCONOCIDO = "desconocido"
+REVISAR_FORMATOS = "revisa con orquesta-formatos"
+
+
+def unir_faltas(*listas):
+    unidas = []
+    for lista in listas:
+        for falta in lista:
+            if falta not in unidas:
+                unidas.append(falta)
+    return unidas
+
+
+def formato_desconocido(falta):
+    return {"estado": DESCONOCIDO, "falta": unir_faltas(falta)}
+
+
+def texto_de_formato_desconocido(falta):
+    detalle = f" (falta {', '.join(falta)})" if falta else ""
+    return f"formato desconocido{detalle} · {REVISAR_FORMATOS}"
 
 
 def directorio_de_datos():

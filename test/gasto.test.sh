@@ -149,6 +149,65 @@ comprobar "opción desconocida es error de uso" 64 $?
 CLAUDE_CONFIG_DIR="$TMP/vacia" "$GASTO" --desde 7d >/dev/null 2>&1
 comprobar "cuenta sin conversaciones no falla" 0 $?
 
+comprobar "sin respuestas desconocidas el JSON no trae la clave formato" "False" \
+  "$("$GASTO" --desde 7d --json | json_de "'formato' in d")"
+comprobar "sin respuestas desconocidas el texto no trae aviso" "0" "$("$GASTO" --desde 7d | grep -c '^Aviso')"
+
+linea_sin_entrada() {
+  local fecha="$1" pedido="$2" bloque="${3:-0}"
+  printf '{"type":"assistant","timestamp":"%s","requestId":"%s","apiBlockIndex":%s,"message":{"id":"msg_%s","model":"modelo-grande","usage":{"cache_creation_input_tokens":7,"cache_read_input_tokens":0,"output_tokens":5}}}\n' \
+    "$fecha" "$pedido" "$bloque" "$pedido"
+}
+
+PARCIAL="$TMP/formato-parcial"
+mkdir -p "$PARCIAL/projects/-work-gamma/sesion/subagents"
+{
+  linea "$HOY" bueno modelo-grande 5 50 500 9 0
+  linea_sin_entrada "$HOY" malo 0
+  linea_sin_entrada "$HOY" malo 1
+} >"$PARCIAL/projects/-work-gamma/sesion1.jsonl"
+linea_sin_entrada "$HOY" sub-malo >"$PARCIAL/projects/-work-gamma/sesion/subagents/agent-g1.jsonl"
+echo '{"agentType":"Explore"}' >"$PARCIAL/projects/-work-gamma/sesion/subagents/agent-g1.meta.json"
+
+salida="$(CLAUDE_CONFIG_DIR="$PARCIAL" "$GASTO" --desde 7d --json)"
+comprobar "las respuestas sin input_tokens no se suman como si fueran cero: el director cuenta solo la buena" 1 \
+  "$(echo "$salida" | json_de "d['director']['total']['pedidos']")"
+comprobar "las respuestas sin input_tokens no suman sus otros tokens" 64 \
+  "$(echo "$salida" | json_de "d['director']['total']['cache_escrita'] + d['director']['total']['entrada'] + d['director']['total']['salida']")"
+comprobar "el JSON cuenta las respuestas desconocidas sin repetir los bloques de una misma" 2 \
+  "$(echo "$salida" | json_de "d['formato']['total']['respuestas']")"
+comprobar "el JSON dice qué clave falta" "['message.usage.input_tokens']" \
+  "$(echo "$salida" | json_de "d['formato']['total']['falta']")"
+comprobar "el JSON separa lo desconocido por rol" "1 1" \
+  "$(echo "$salida" | json_de "str(d['formato']['por_rol']['director']['respuestas']) + ' ' + str(d['formato']['por_rol']['Explore']['respuestas'])")"
+comprobar "un tipo de subagente con solo respuestas desconocidas aparece con cero pedidos" 0 \
+  "$(echo "$salida" | json_de "d['subagentes']['Explore']['total']['pedidos']")"
+texto="$(CLAUDE_CONFIG_DIR="$PARCIAL" "$GASTO" --desde 7d)"
+comprobar "el texto avisa cuántas respuestas tienen formato desconocido y qué falta" \
+  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(echo "$texto" | grep '^Aviso')"
+comprobar "el grupo con solo respuestas desconocidas no dice sin uso" \
+  "formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(echo "$texto" | grep -A1 -x 'subagentes · Explore' | tail -n 1 | sed 's/^ *//')"
+comprobar "el grupo con respuestas buenas y desconocidas sigue mostrando su tabla" "1" \
+  "$(echo "$texto" | grep -A3 -x director | grep modelo-grande | head -1 | awk '{print $2}')"
+
+TOTAL="$TMP/formato-total"
+mkdir -p "$TOTAL/projects/-work-delta"
+linea_sin_entrada "$HOY" solo-malo >"$TOTAL/projects/-work-delta/sesion1.jsonl"
+texto="$(CLAUDE_CONFIG_DIR="$TOTAL" "$GASTO" --desde 7d)"
+comprobar "si todas las respuestas del director son desconocidas no dice sin uso" \
+  "formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(echo "$texto" | grep -A1 -x director | tail -n 1 | sed 's/^ *//')"
+comprobar "el total tampoco dice sin uso" "0" "$(echo "$texto" | grep -c 'sin uso')"
+comprobar "con una sola respuesta el aviso va en singular" \
+  "Aviso: 1 respuesta con formato desconocido (falta message.usage.input_tokens) · revisa con orquesta-formatos" \
+  "$(echo "$texto" | grep '^Aviso')"
+printf '{"type":"assistant","timestamp":"%s","requestId":"sin-usage","message":{"id":"msg_x","model":"modelo-grande"}}\n' "$HOY" >>"$TOTAL/projects/-work-delta/sesion1.jsonl"
+comprobar "una respuesta sin message.usage también es formato desconocido y lo dice" \
+  "Aviso: 2 respuestas con formato desconocido (falta message.usage.input_tokens, message.usage) · revisa con orquesta-formatos" \
+  "$(CLAUDE_CONFIG_DIR="$TOTAL" "$GASTO" --desde 7d | grep '^Aviso')"
+
 if [ "$fallos" -ne 0 ]; then
   echo "$fallos prueba(s) fallaron"
   exit 1
