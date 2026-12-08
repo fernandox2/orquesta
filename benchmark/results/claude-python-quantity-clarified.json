@@ -1,0 +1,313 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "trial": "5303343f-f7e7-4880-98f5-8788549e0746",
+      "provider": "claude",
+      "case": "python-quantity",
+      "split": "holdout",
+      "kind": "logic",
+      "budget_seconds": 100,
+      "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+      "brief_hash": "1014cbc4e09b5188ab7c967b8a26693b7c1c861d05a9c0136855ef58d96519be",
+      "order": [
+        "baseline",
+        "workflow",
+        "variant"
+      ],
+      "max_retries": 1,
+      "revision": "571b5c68489d8aa12d0e7dd3d9f0aa9f90ebed47",
+      "cli_version": "2.1.339 (Claude Code)",
+      "settings": {
+        "implement": {
+          "model": "claude-sonnet-5-5",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 41902,
+        "seconds": 14.979,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 14.664,
+            "session": "f68517ab-9965-4e2a-b29f-58b65317f341",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "native_turns": 6,
+            "usage": {
+              "input": 8,
+              "cached": 32731,
+              "output": 1640,
+              "cache_write": 7523
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.036
+        },
+        "change": {
+          "tree": "a1ff69960402c1ef69639e24ea51957e70fd5447",
+          "patch_sha256": "1a8c12903938009201253b457c48c51c07739abf9b65c98bfcf7475452565c09",
+          "patch": "diff --git a/quantity.py b/quantity.py\nindex ea92d27..df9ed68 100644\n--- a/quantity.py\n+++ b/quantity.py\n@@ -1,2 +1,8 @@\n def parse_quantity(value):\n-    return int(value)\n+    if isinstance(value, str):\n+        digits = value.strip()\n+        if digits.isascii() and digits.isdigit():\n+            value = int(digits)\n+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:\n+        return value\n+    raise ValueError(f\"invalid quantity: {value!r}\")\ndiff --git a/test_quantity.py b/test_quantity.py\nindex f8b53b3..1070cab 100644\n--- a/test_quantity.py\n+++ b/test_quantity.py\n@@ -6,3 +6,19 @@ from quantity import parse_quantity\n class QuantityTests(unittest.TestCase):\n     def test_decimal(self):\n         self.assertEqual(parse_quantity(\" 12 \"), 12)\n+\n+    def test_valid(self):\n+        for value, expected in [(1, 1), (\"007\", 7), (\"\\t\\n5\\r \", 5)]:\n+            with self.subTest(value=value):\n+                self.assertEqual(parse_quantity(value), expected)\n+\n+    def test_invalid(self):\n+        values = [\n+            0, -1, True, False, 1.5, 2.0, None, b\"1\", [1],\n+            \"\", \"   \", \"0\", \"000\", \"-1\", \"+1\", \"1.0\", \"1_000\", \"1 2\", \"1e3\",\n+            \"abc\", \"\u00b2\", \"\u0661\u0662\", \"\uff11\uff12\",\n+        ]\n+        for value in values:\n+            with self.subTest(value=value):\n+                with self.assertRaises(ValueError):\n+                    parse_quantity(value)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "fingerprint": "cad3ed71ba38312b98b7d574e683aea428237c3cba03a24286b016e593e5f5c4",
+            "paths": [
+              "quantity.py",
+              "test_quantity.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.034,
+                "status": "pass"
+              }
+            ],
+            "status": "pass"
+          }
+        },
+        "settings_match": true
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 79627,
+        "seconds": 23.371,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.85,
+            "session": "1fda5625-7fe5-44ff-996f-5e245ee5de2c",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "native_turns": 6,
+            "usage": {
+              "input": 8,
+              "cached": 32938,
+              "output": 1551,
+              "cache_write": 7556
+            }
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 10.166,
+            "session": "d40fcd00-4c3f-4e11-ac22-9517d56e5e75",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 3,
+            "native_turns": 4,
+            "usage": {
+              "input": 6,
+              "cached": 27140,
+              "output": 732,
+              "cache_write": 9696
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.047
+        },
+        "change": {
+          "tree": "61a9a3670f7057332dd40f820b4bd7055b94750e",
+          "patch_sha256": "7d5e685c77a5fe544acb160cb7c915d4b9e4e2fdbcf17f257b6716b143b17303",
+          "patch": "diff --git a/quantity.py b/quantity.py\nindex ea92d27..9edeed4 100644\n--- a/quantity.py\n+++ b/quantity.py\n@@ -1,2 +1,8 @@\n def parse_quantity(value):\n-    return int(value)\n+    if isinstance(value, str):\n+        value = value.strip()\n+        if value.isascii() and value.isdigit():\n+            value = int(value)\n+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:\n+        return value\n+    raise ValueError(\"quantity must be a positive integer\")\ndiff --git a/test_quantity.py b/test_quantity.py\nindex f8b53b3..482ae68 100644\n--- a/test_quantity.py\n+++ b/test_quantity.py\n@@ -6,3 +6,19 @@ from quantity import parse_quantity\n class QuantityTests(unittest.TestCase):\n     def test_decimal(self):\n         self.assertEqual(parse_quantity(\" 12 \"), 12)\n+\n+    def test_accepted(self):\n+        for value, expected in ((1, 1), (\"007\", 7), (\"\\t12\\n\", 12)):\n+            with self.subTest(value=value):\n+                self.assertEqual(parse_quantity(value), expected)\n+\n+    def test_rejected(self):\n+        values = (\n+            0, -1, True, False, 1.0, 1.5, None, b\"12\", [],\n+            \"\", \"   \", \"0\", \"000\", \"-1\", \"+1\", \"1_000\", \"1.0\", \"1e3\",\n+            \"1 2\", \"abc\", \"\u0661\u0662\", \"\uff11\uff12\", \"\u00b2\",\n+        )\n+        for value in values:\n+            with self.subTest(value=value):\n+                with self.assertRaises(ValueError):\n+                    parse_quantity(value)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "fingerprint": "20d6e9dce9e8b82ddbc7dc7e6c71c3cfd1090d49837554485282cde4e7657347",
+            "paths": [
+              "quantity.py",
+              "test_quantity.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.033,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "20d6e9dce9e8b82ddbc7dc7e6c71c3cfd1090d49837554485282cde4e7657347",
+              "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+              "risk": "logic",
+              "head": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+              "provider": "claude",
+              "session": "d40fcd00-4c3f-4e11-ac22-9517d56e5e75",
+              "task": "76fe4351-09dc-447d-8a2a-7731bf5325a3",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "variant": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 49081,
+        "seconds": 22.075,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 14.339,
+            "session": "491460cd-58bf-4bae-91b4-831047eda561",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "native_turns": 6,
+            "usage": {
+              "input": 8,
+              "cached": 32930,
+              "output": 1736,
+              "cache_write": 7697
+            }
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 7.18,
+            "session": "d265cae8-a4ad-494a-b6c5-73d45cb346b9",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "native_turns": 1,
+            "usage": {
+              "input": 2,
+              "cached": 0,
+              "output": 530,
+              "cache_write": 6178
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.053
+        },
+        "change": {
+          "tree": "65e04f01249e4041b42654405c26b835184d3099",
+          "patch_sha256": "4d88c7b60c802844b77184b0d9e9cc146d21dfc8ec4d38a5806e9f818b968cfc",
+          "patch": "diff --git a/quantity.py b/quantity.py\nindex ea92d27..8688245 100644\n--- a/quantity.py\n+++ b/quantity.py\n@@ -1,2 +1,9 @@\n def parse_quantity(value):\n-    return int(value)\n+    if isinstance(value, str):\n+        digits = value.strip()\n+        if digits.isascii() and digits.isdigit():\n+            # CPython's int() digit limit also counts leading zeros.\n+            value = int(digits.lstrip(\"0\") or \"0\")\n+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:\n+        return int(value)\n+    raise ValueError(\"quantity must be a positive integer\")\ndiff --git a/test_quantity.py b/test_quantity.py\nindex f8b53b3..a098d34 100644\n--- a/test_quantity.py\n+++ b/test_quantity.py\n@@ -6,3 +6,20 @@ from quantity import parse_quantity\n class QuantityTests(unittest.TestCase):\n     def test_decimal(self):\n         self.assertEqual(parse_quantity(\" 12 \"), 12)\n+\n+    def test_accepted(self):\n+        cases = [(1, 1), (12, 12), (\"007\", 7), (\"\\t12\\n\", 12), (\"0\" * 5000 + \"1\", 1)]\n+        for value, expected in cases:\n+            with self.subTest(value=value):\n+                self.assertEqual(parse_quantity(value), expected)\n+\n+    def test_rejected(self):\n+        cases = [\n+            0, -1, True, False, 1.0, 1.5, None, b\"12\", [1],\n+            \"\", \"   \", \"0\", \"000\", \"-1\", \"+1\", \"1.0\", \"1e3\", \"1_000\",\n+            \"1 2\", \"0x10\", \"abc\", \"\uff11\uff12\", \"\u0661\u0662\", \"\u00b2\",\n+        ]\n+        for value in cases:\n+            with self.subTest(value=value):\n+                with self.assertRaises(ValueError):\n+                    parse_quantity(value)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+            "fingerprint": "c0a54ed47b2c344e17d93adb49c12306266588e9c9bdaf71a7b7cd96462230af",
+            "paths": [
+              "quantity.py",
+              "test_quantity.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.104,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "c0a54ed47b2c344e17d93adb49c12306266588e9c9bdaf71a7b7cd96462230af",
+              "base": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+              "risk": "logic",
+              "head": "f2f28fcf18d6507acab5c4116ee57856737e7a26",
+              "provider": "claude",
+              "session": "d265cae8-a4ad-494a-b6c5-73d45cb346b9",
+              "task": "f35b0f54-f1ef-4926-bb3b-10295c8d8d87",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "compact"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "experiment": "compact",
+      "fixture_tree": "fcfa478479982358e6c94c611b5237626a36f82c"
+    }
+  ]
+}

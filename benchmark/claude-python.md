@@ -88,6 +88,12 @@ had a lower median duration. The existing release gate did not qualify the
 variant, so `--variant compact` remains opt-in.
 [Saved holdout trials](results/claude-python-holdout.json) · [Regrade and paired intervals](results/claude-python-holdout-regrade.json)
 
+One additional trial used the clarified quantity brief at `571b5c6`.
+All three arms passed its grader. Direct used 41,902 tokens, full used 79,627,
+and compact used 49,081. Run the reserved-case command with `--case
+python-quantity --runs 1` at that revision to reproduce the check.
+[Clarified quantity trial](results/claude-python-quantity-clarified.json)
+
 ## Provider independence
 
 The Codex package ran the pagination smoke task with Luna for exploration,
