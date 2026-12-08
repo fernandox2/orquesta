@@ -2,7 +2,9 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
-## 3.0.0 · 2026-12-08
+## 3.0.0-rc.1 · 2026-12-08
+
+Release candidate for Claude Code. The standalone Codex package is available as a local preview. Held-out evaluations govern promotion to the stable channel.
 
 - Orquesta for Claude routes between Claude models. The former Claude–Codex mode and comparison commands have been retired. Use the standalone Codex package for Codex tasks.
 - Small changes can stay in the current session. Model assignments, effort and concurrency are explained by `orquesta route`.

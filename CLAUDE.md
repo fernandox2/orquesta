@@ -64,6 +64,8 @@ Unit tests run in temporary directories with fake provider executables and accou
 
 GitHub installs receive changes on main after a version bump. Evaluate and publish provider-level results before advancing the stable release. See the [benchmark protocol](benchmark/README.md).
 
+Use a SemVer prerelease version and a GitHub prerelease for a release candidate. Promote `estable` after the stable release passes the benchmark gate.
+
 ## Release Codex
 
 Build the local marketplace with `python3 scripts/build_codex.py`. Update
