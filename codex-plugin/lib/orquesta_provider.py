@@ -5,13 +5,18 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
-from orquesta_platform import native_path, which
+from orquesta_platform import exec_child, native_path, which
 from orquesta_policy import WorkflowError
 from orquesta_registro import config_value
 from orquesta_usage import account_key, events, json_object, lines_from_end, object_or_empty, process_output, token, valid_window
 
 NAME = "codex"
 PIN_KEY = "orquesta.codexModel"
+REVIEW_VARIANTS = ("full",)
+# Defaults for an installation where the CLI has yet to populate its catalog.
+INITIAL_MODELS = {
+    "astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna", "terra": "gpt-6.1-terra",
+}
 
 
 def home():
@@ -32,24 +37,34 @@ def catalog():
             and isinstance(item.get("slug"), str) and valid_model(item["slug"])] if isinstance(cached, list) else []
 
 
-def models(root, kind, role):
+def model_for(root, kind, role, visual=False):
+    tier = (
+        "astra" if role in ("director", "review") else
+        ("terra" if visual else "luna") if role == "explore" or kind == "query" else "sol"
+    )
     configured = config_value("orquesta.codexModels", root)
     if configured:
         available = configured.split()
-        if not available or not all(valid_model(model) for model in available):
+        if not all(valid_model(model) for model in available):
             raise WorkflowError("orquesta.codexModels must list enabled Codex models")
     else:
-        available = [item["slug"] for item in catalog()]
-    tier = "luna" if role == "explore" or kind in ("query", "mechanical") else ("astra" if kind == "critical" else "sol")
-    if role == "review" or kind in ("logic", "critical") and role != "explore":
-        available = [model for model in available if not model.endswith(("-luna", "-mini", "-nano"))]
-    return sorted(dict.fromkeys(available), key=lambda model: not model.endswith("-" + tier))
+        available = [item["slug"] for item in catalog()] or list(INITIAL_MODELS.values())
+    versions = []
+    for model in available:
+        match = re.fullmatch(rf"gpt-(\d+(?:\.\d+)*)-{tier}", model)
+        if match:
+            versions.append((tuple(map(int, match[1].split("."))), model))
+    if not versions:
+        raise WorkflowError(f"Enable a Codex {tier} model for {role} or use a model pin")
+    return max(versions)[1]
 
 
 def effort(kind, role):
+    if role in ("director", "review"):
+        return "high"
     if role == "explore" or kind in ("query", "mechanical"):
         return "low"
-    return "high" if role == "review" or kind == "critical" else "medium"
+    return "high" if kind == "critical" else "medium"
 
 
 def supported_effort(model, requested):
@@ -64,6 +79,16 @@ def supported_effort(model, requested):
                 return default
         break
     return requested
+
+
+def start_director(root, prompt):
+    executable = which("codex")
+    if not executable:
+        raise WorkflowError("Codex CLI is not installed")
+    model = model_for(root, "logic", "director")
+    level = supported_effort(model, effort("logic", "director"))
+    command = [executable, "--model", model, "-c", f'model_reasoning_effort="{level}"']
+    return exec_child(command + (["--", prompt] if prompt else []), cwd=root)
 
 
 def account():
@@ -164,7 +189,8 @@ def session_usage(path, cursor, started):
         except OSError:
             return {}
     latest = {}
-    model = None
+    model = effort_level = None
+    rounds = 0
     for event in events(path, cursor):
         payload = object_or_empty(event.get("payload"))
         if payload.get("type") == "function_call" and str(payload.get("name", "")).endswith("spawn_agent"):
@@ -172,12 +198,14 @@ def session_usage(path, cursor, started):
             return {}
         if event.get("type") == "turn_context":
             model = payload.get("model") or model
+            effort_level = payload.get("effort") or effort_level
+            rounds += 1
         latest = event_usage(event) or latest
     if latest and before:
         latest = {key: latest[key] - before[key] for key in latest}
         if not all(token(value) for value in latest.values()):
             latest = {}
-    return {"usage": latest, "model": model}
+    return {"usage": latest, "model": model, "observed_effort": effort_level, "rounds": rounds or None}
 
 
 def run(root, role, assignment, instructions, brief, timeout):
@@ -222,5 +250,10 @@ def run(root, role, assignment, instructions, brief, timeout):
     model_unavailable = "model_not_found" in message or bool(
         model and model in message and "model is not supported" in message
     )
-    return {"code": code or (0 if completed else 1), "session": session, "usage": usage,
-            "model": model, "text": answer, "error": message, "model_unavailable": model_unavailable}
+    rollout = next((path for path in islice(recent_sessions(home()), 64)
+                    if session and path.stem.endswith("-" + session)), None) if isinstance(session, str) else None
+    observed = session_usage(rollout, 0, 0)
+    return {"code": code or (0 if completed else 1), "session": session, "usage": usage or observed.get("usage", {}),
+            "model": observed.get("model") or model, "observed_model": observed.get("model"),
+            "observed_effort": observed.get("observed_effort"), "rounds": observed.get("rounds") or (1 if completed else None),
+            "text": answer, "error": message, "model_unavailable": model_unavailable}

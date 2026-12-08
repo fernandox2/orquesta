@@ -40,12 +40,8 @@ def pinned_model(root, override=None):
     return model
 
 
-def choices(root, kind, role, pin):
-    return [pin] if pin else (provider.models(root, kind, role) or [None])
-
-
 def signature(candidate):
-    fields = ("strategy", "implement", "review", "explore", "parallel")
+    fields = ("strategy", "implement", "review", "explore", "parallel", "variant")
     return hashlib.sha256(json.dumps([candidate.get(key) for key in fields], sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -80,65 +76,42 @@ def pick(candidates, profile, margin):
                                             item["estimate"]["seconds_per_acceptance"]))
 
 
-def plan(root, repo, kind, policy, profile, model, current_model, native, explorations, baseline=False):
+def plan(root, repo, kind, policy, profile, model, current_model, native, explorations, baseline=False, visual=False):
     pin = pinned_model(root, model)
     if current_model and not provider.valid_model(current_model):
         raise WorkflowError(f"{current_model} is not a {provider.NAME} model")
     windows = provider.quota()
     slots = capacity(windows)
     free = max(0, slots - ledger.active_slots(provider.account()))
-    review_kind = "logic" if kind == "mechanical" else kind
-    reviewers = choices(root, review_kind, "review", pin)
-    reviews = reviewers[:1] if kind in ("logic", "critical") else [None]
-    direct_model = pin or current_model
-    candidates = []
-
-    def add(strategy, implement, review, explore=None, parallel=False):
-        candidate = {
-            "strategy": strategy, "implement": assignment(implement, kind, "implement"),
-            "review": assignment(review, kind, "review") if kind in ("logic", "critical") else None,
-            "explore": assignment(explore, kind, "explore") if explorations else None,
-            "explorations": explorations, "parallel": parallel,
-        }
-        candidate["signature"] = signature(candidate)
-        candidates.append(candidate)
-
-    # A model pinned to another version requires an isolated invocation.
-    must_launch = bool(native and pin and pin != current_model)
-    solo_model = choices(root, kind, "implement", pin)[0] if not native and not baseline else None
-    add("delegate" if must_launch else "direct", direct_model or solo_model,
-        reviews[0], choices(root, kind, "explore", pin)[0] if explorations else None)
-    if baseline:
-        candidates[0]["implement"]["effort"] = None
-        candidates[0]["signature"] = signature(candidates[0])
-    if not baseline and kind in ("logic", "critical") and free >= 2 and not must_launch:
-        scout = choices(root, kind, "explore", pin)[0] if explorations else None
-        for model_choice in choices(root, kind, "implement", pin)[:3]:
-            for reviewer in reviewers[:2]:
-                if native or model_choice != candidates[0]["implement"]["model"] or reviewer != reviews[0]:
-                    add("delegate", model_choice, reviewer, scout)
-                if explorations >= 2:
-                    add("delegate", model_choice, reviewer, scout, parallel=True)
+    implementer = (pin or current_model) if baseline else (pin or provider.model_for(root, kind, "implement", visual))
+    implement = assignment(implementer, kind, "implement")
+    if baseline and not pin:
+        implement["effort"] = None
+    director = None if baseline else assignment(pin or provider.model_for(root, kind, "director"), kind, "director")
+    review = None
+    if not baseline and kind != "query":
+        review_kind = "logic" if kind == "mechanical" else kind
+        review = assignment(pin or provider.model_for(root, review_kind, "review"), review_kind, "review")
+    explore = assignment(pin or provider.model_for(root, kind, "explore", visual), kind, "explore") if explorations else None
+    initial = {
+        "strategy": "delegate" if native and (explorations or implementer != current_model) else "direct",
+        "implement": implement, "review": review if kind in ("logic", "critical") else None,
+        "explore": explore, "explorations": explorations, "parallel": False,
+    }
+    candidates = [initial]
+    if explore and explorations >= 2 and free >= 2:
+        candidates.append({**initial, "parallel": True})
     previous = history(repo, kind)
     for candidate in candidates:
+        candidate["signature"] = signature(candidate)
         candidate["estimate"] = summarize(candidate, previous)
 
-    initial = candidates[0]
-    reason = "Direct execution keeps coordination out of this task."
-    if kind in ("logic", "critical"):
-        reason = "Limited or unobserved quota favors the current model and a separate review."
-        if len(candidates) > 1 and native:
-            initial = candidates[1]
-            reason = "Fresh quota supports a scoped implementer and a separate reviewer."
-        if not native:
-            reason = "A scoped implementation followed by a separate review."
-        if profile == "time" and explorations >= 2 and any(c["parallel"] for c in candidates):
-            initial = next(c for c in candidates if c["parallel"])
-            reason = "Independent exploration can run concurrently with fresh quota."
+    reason = "The provider assigns a model to each role."
+    if profile == "time" and len(candidates) > 1:
+        initial = candidates[1]
+        reason = "Independent exploration can run concurrently with fresh quota."
     if baseline:
         reason = "Direct provider baseline."
-    if must_launch:
-        reason = "An isolated invocation uses the pinned model."
 
     selected = initial
     calibrated = ledger.qualified(provider.NAME, kind)
@@ -153,6 +126,6 @@ def plan(root, repo, kind, policy, profile, model, current_model, native, explor
     return {
         "version": 1, "provider": provider.NAME, "kind": kind, "profile": profile, "pinned_model": pin,
         "quota": {"state": quota_state(windows), "windows": windows, "free_slots": free},
-        "selected": selected, "candidates": candidates, "review_if_risk_increases": assignment(reviewers[0], review_kind, "review"),
+        "selected": selected, "candidates": candidates, "director": director, "review_if_risk_increases": review,
         "reason": reason, "calibrated": calibrated,
     }

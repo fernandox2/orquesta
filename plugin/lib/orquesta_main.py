@@ -38,7 +38,9 @@ CLAUDE_COMMANDS = {
     "hook": ("cmd_hook", "hooks called by Claude Code"),
 }
 COMMANDS = {name: (None, description) for name, description in WORKFLOW_COMMANDS.items()}
-COMMANDS.update({"quota": (None, "show Codex quota measurements")} if CODEX_PACKAGE else CLAUDE_COMMANDS)
+COMMANDS.update({
+    "quota": (None, "show Codex quota measurements"), "start": (None, "start an Astra director session"),
+} if CODEX_PACKAGE else CLAUDE_COMMANDS)
 
 LEGACY_NAMES = {
     "tarea": "task",

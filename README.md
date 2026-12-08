@@ -187,9 +187,23 @@ changes with the same command on the base and the proposed tree.
 | `orquesta metrics report --json` | Export attempts, elapsed time, token usage, quota observations and outcomes. |
 | `orquesta benchmark <pairs.json>` | Compare direct and routed runs on the same tasks. |
 
-The interactive skill executes the direct route in the current session. To pin
-a model for a managed task use `--model`, `git config orquesta.claudeModel <model>`
-or `git config orquesta.codexModel <model>` in the corresponding installation.
+| Role | Claude Code | Codex |
+|---|---|---|
+| Director and independent reviewer | Opus | Astra |
+| Implementation | Sonnet | Sol |
+| Investigation | Haiku | Luna for text, Terra with `--visual` |
+
+`orquesta task <name>` starts the Claude director. From the Codex package,
+`orquesta start` starts the Astra director in the current directory. In an
+existing session, select the director model in the host. The Claude adapter
+uses native family aliases and the Codex adapter selects the highest version
+in each family from the CLI catalog. Managed stages use low effort for brief
+reads and mechanical edits, medium for logic implementation, and high for
+critical implementation and independent review.
+
+The interactive skill delegates when its stage needs a different model. To
+override the managed models for a task, use `--model` or the corresponding
+`orquesta.claudeModel` or `orquesta.codexModel` Git config key.
 Use `--profile time` or `--profile tokens` to change the priority. In balanced
 routing, the default time margin is 10%. Available capacity comes from recent
 native measurements. A fresh observation leaves up to two slots per configured
@@ -258,7 +272,7 @@ Commit the `.claude/settings.json` written by the two commands. That file does n
 | Work directly in the main checkout with the guard disabled | `git config orquesta.direct true` in the repo |
 | Accounts visible to `orquesta quota`, `orquesta task`, and `orquesta memory` | `ORQUESTA_ACCOUNTS`, paths separated by `:` on macOS and Linux or `;` on Windows |
 | `orquesta task` permission mode | `ORQUESTA_PERMISSION_MODE`, such as `plan` or `acceptEdits`. When unset, no mode is passed. |
-| `orquesta task` model | `ORQUESTA_MODEL`, or the host's selection |
+| `orquesta task` model | `ORQUESTA_MODEL`, defaults to the Claude `opus` alias |
 | Number of PRs queried by `orquesta clean` and `orquesta tasks` | `ORQUESTA_PR_LIMIT`, 300 by default and 2000 for cleanup with `--remote` |
 | Model allowlist | `orquesta.claudeModels` or `orquesta.codexModels` with space-separated model names |
 | Metrics storage | `ORQUESTA_DATA`, with `~/.local/share/orquesta` or `%LOCALAPPDATA%\orquesta` depending on the system |

@@ -36,7 +36,8 @@ class TaskTests(OrquestaTestCase):
         self.assertEqual(calls[-1]["cwd"], self.repo)
         self.assertEqual(calls[-1]["env"]["CLAUDE_CONFIG_DIR"], str(self.second))
         self.assertEqual(calls[-1]["argv"], [
-            "-w", "new-task", "-n", "new-task", "/orquesta:task add a café",
+            "-w", "new-task", "-n", "new-task", "--model", "opus", "--effort", "high",
+            "/orquesta:task add a café",
         ])
 
     def test_resume_clears_default_account_and_preserves_model_permission_and_request(self):

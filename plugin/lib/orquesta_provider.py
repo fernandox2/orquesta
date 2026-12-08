@@ -12,6 +12,7 @@ from orquesta_usage import account_key, events, json_object, object_or_empty, pr
 
 NAME = "claude"
 PIN_KEY = "orquesta.claudeModel"
+REVIEW_VARIANTS = ("full", "compact")
 USAGE_KEYS = {
     "input": "input_tokens",
     "cached": "cache_read_input_tokens",
@@ -24,25 +25,33 @@ def valid_model(model):
     return bool(re.fullmatch(r"(?:haiku|sonnet|opus|fable|claude-[A-Za-z0-9._-]+)(?:\[1m\])?", model))
 
 
-def models(root, kind, role):
-    if role == "explore" or kind in ("query", "mechanical"):
-        preferred = "haiku"
-    else:
-        preferred = "opus" if kind == "critical" else "sonnet"
+def model_for(root, kind, role, visual=False):
+    preferred = (
+        "opus" if role in ("director", "review") else
+        "haiku" if role == "explore" or kind == "query" else "sonnet"
+    )
     configured = config_value("orquesta.claudeModels", root)
-    enabled = configured.split() if configured else ["haiku", "sonnet", "opus"]
-    if not enabled or not all(valid_model(model) for model in enabled):
+    if not configured:
+        return preferred
+    enabled = configured.split()
+    if not all(valid_model(model) for model in enabled):
         raise WorkflowError("orquesta.claudeModels must list enabled Claude models")
-    ordered = sorted(set(enabled), key=lambda model: (not (model == preferred or f"-{preferred}-" in model), model))
-    if role == "review" or kind in ("logic", "critical") and role != "explore":
-        ordered = [model for model in ordered if "haiku" not in model]
-    return ordered
+    if preferred in enabled:
+        return preferred
+    versions = [model for model in enabled if model.startswith(f"claude-{preferred}-")]
+    if not versions:
+        raise WorkflowError(f"orquesta.claudeModels must enable a {preferred} model for {role}")
+    return max(versions, key=lambda model: (
+        tuple(int(part) for part in re.findall(r"\d+", model.partition("[")[0]) if len(part) < 8), model,
+    ))
 
 
 def effort(kind, role):
+    if role in ("director", "review"):
+        return "high"
     if role == "explore" or kind in ("query", "mechanical"):
         return "low"
-    return "high" if role == "review" or kind == "critical" else "medium"
+    return "high" if kind == "critical" else "medium"
 
 
 def account():
@@ -104,15 +113,16 @@ def session_usage(path, cursor, started):
             models_seen.add(model)
             previous = seen.get(identity, usage)
             seen[identity] = {key: max(previous[key], value) for key, value in usage.items()}
-    return {"usage": summarize_usage(seen.values()), "model": ", ".join(sorted(models_seen)) or None}
+    return {"usage": summarize_usage(seen.values()), "model": ", ".join(sorted(models_seen)) or None,
+            "rounds": len(seen) or None}
 
 
 def run(root, role, assignment, instructions, brief, timeout):
     executable = which("claude")
     if not executable:
         raise WorkflowError("Claude Code is not installed")
-    readonly = role in ("query", "explore", "review")
-    tools = "Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write"
+    readonly = role in ("query", "explore", "review", "review-compact")
+    tools = "" if role == "review-compact" else ("Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write")
     argv = [executable, "-p", "--output-format", "json", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--tools", tools, "--permission-mode", "plan" if readonly else "acceptEdits",
             "--append-system-prompt", instructions]
@@ -121,12 +131,15 @@ def run(root, role, assignment, instructions, brief, timeout):
     env = {**os.environ, "ORQUESTA_MANAGED": "1"}
     if assignment["effort"]:
         env["CLAUDE_CODE_EFFORT_LEVEL"] = assignment["effort"]
-        argv.append("--disable-slash-commands")
+        argv.extend(["--effort", assignment["effort"], "--disable-slash-commands"])
     env.pop("CLAUDECODE", None)
     code, output, errors = process_output(argv, root, brief, timeout, env)
     data = json_object(output)
     usage = claude_usage(data.get("usage"))
     models_used = object_or_empty(data.get("modelUsage"))
+    observed_model = ", ".join(sorted(models_used)) or None
+    rounds = data.get("num_turns")
+    effort_level = data.get("effort")
     cost = data.get("total_cost_usd")
     result = data.get("result") if isinstance(data.get("result"), str) else ""
     error_text = (result + "\n" + errors).lower()
@@ -134,7 +147,9 @@ def run(root, role, assignment, instructions, brief, timeout):
         "code": code or (1 if not data or data.get("is_error") or data.get("subtype") != "success" else 0),
         "text": result,
         "error": (errors or output).strip()[-700:] if not data and code else "",
-        "usage": usage, "model": ", ".join(sorted(models_used)) or None,
+        "usage": usage, "model": observed_model, "observed_model": observed_model,
+        "rounds": rounds if token(rounds) else None,
+        "observed_effort": effort_level if isinstance(effort_level, str) else None,
         "session": data.get("session_id"), "api_usd": cost if number(cost) and cost >= 0 else None,
         "model_unavailable": bool((code or data.get("is_error")) and "not_found_error" in error_text and "model" in error_text),
     }

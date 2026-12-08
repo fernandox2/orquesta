@@ -32,9 +32,12 @@ def main_checkout():
     return os.path.realpath(worktrees[0]["worktree"]) if worktrees else None
 
 
-def model_args():
-    model = env_value("ORQUESTA_MODEL")
+def model_args(default=None):
+    override = env_value("ORQUESTA_MODEL")
+    model = override or default
     args = ["--model", model] if model else []
+    if default and not override:
+        args.extend(["--effort", "high"])
     permission = env_value("ORQUESTA_PERMISSION_MODE")
     if permission:
         args.extend(["--permission-mode", permission])
@@ -88,7 +91,7 @@ def main(argv) -> int:
     if claude is None:
         return task_error("claude not found")
     print(f"task {name} in {cuota.etiqueta_de(cuenta)}")
-    argumentos = [claude, "-w", name, "-n", name, *model_args()]
+    argumentos = [claude, "-w", name, "-n", name, *model_args("opus")]
     if os.path.isdir(os.path.join(principal, ".claude", "worktrees", name)):
         argumentos.append("--continue")
         if request:
