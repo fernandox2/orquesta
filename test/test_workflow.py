@@ -14,6 +14,7 @@ from orquesta_benchmark import compare
 from orquesta_policy import WorkflowError
 
 
+# Both fakes preserve the fixture's LF endings for Git's whitespace check.
 FAKE_CLAUDE = r"""
 from pathlib import Path
 import uuid
@@ -34,7 +35,7 @@ if "Independently review" in role:
         result = json.dumps({"blocking": []})
     assert "--tools" in ARGV and "Edit" not in ARGV[ARGV.index("--tools") + 1]
 elif "Implement" in role:
-    Path("code.py").write_text("ANSWER = 42\n", encoding="utf-8")
+    Path("code.py").write_bytes(b"ANSWER = 42\n")
     result = "Implemented."
 else:
     result = "Read-only result."
@@ -53,7 +54,7 @@ if "Independently review" in brief:
     result = json.dumps({"blocking": []})
 else:
     assert mode == "workspace-write"
-    Path("code.py").write_text("ANSWER = 42\n", encoding="utf-8")
+    Path("code.py").write_bytes(b"ANSWER = 42\n")
     result = "Implemented."
 print(json.dumps({"type": "thread.started", "thread_id": uuid.uuid4().hex}))
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": result}}))
