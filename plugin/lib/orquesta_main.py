@@ -6,12 +6,24 @@ import sys
 sys.dont_write_bytecode = True
 
 LIB_DIR = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_DIR = os.path.dirname(LIB_DIR)
+CODEX_PACKAGE = os.path.isfile(os.path.join(PLUGIN_DIR, ".codex-plugin", "plugin.json"))
 
 EXIT_USAGE = 64
 EXIT_UNAVAILABLE = 70
 EXIT_INTERRUPTED = 130
 
-COMMANDS = {
+WORKFLOW_COMMANDS = {
+    "prepare": "create the repository verification policy",
+    "route": "explain the task's model and verification route",
+    "run": "run a task with the selected route",
+    "review": "review a change in a separate read-only session",
+    "verify": "check a change and its review evidence",
+    "metrics": "report task usage and outcomes",
+    "benchmark": "compare paired model trials",
+}
+
+CLAUDE_COMMANDS = {
     "task": ("cmd_task", "start or resume a task in its own worktree"),
     "handoff": ("cmd_handoff", "continue a task's conversation in another account"),
     "tasks": ("cmd_tasks", "list open tasks"),
@@ -20,13 +32,13 @@ COMMANDS = {
     "clean": ("cmd_clean", "remove merged worktrees and branches"),
     "tokens": ("cmd_tokens", "token usage by model"),
     "memory": ("cmd_memory", "shared project memory across accounts"),
-    "metrics": ("cmd_metrics", "record and report task metrics"),
     "wait-ci": ("cmd_wait_ci", "wait for a PR's checks"),
-    "codex": ("cmd_codex", "delegate or review with Codex"),
     "configure": ("cmd_configure", "set up this account"),
     "statusline": ("cmd_statusline", "Claude Code status line"),
     "hook": ("cmd_hook", "hooks called by Claude Code"),
 }
+COMMANDS = {name: (None, description) for name, description in WORKFLOW_COMMANDS.items()}
+COMMANDS.update({"quota": (None, "show Codex quota measurements")} if CODEX_PACKAGE else CLAUDE_COMMANDS)
 
 LEGACY_NAMES = {
     "tarea": "task",
@@ -56,7 +68,7 @@ def usage():
 
 
 def plugin_version():
-    path = os.path.join(LIB_DIR, os.pardir, ".claude-plugin", "plugin.json")
+    path = os.path.join(PLUGIN_DIR, ".codex-plugin" if CODEX_PACKAGE else ".claude-plugin", "plugin.json")
     try:
         with open(path, encoding="utf-8") as handle:
             version = json.load(handle).get("version")
@@ -67,6 +79,8 @@ def plugin_version():
 
 def unknown_command(name):
     hint = "; in 2.0 it is 'orquesta %s'" % LEGACY_NAMES[name] if name in LEGACY_NAMES else ""
+    if name == "codex":
+        hint = ". Use the standalone Orquesta for Codex plugin"
     sys.stderr.write("orquesta: unknown command '%s'%s\n" % (name, hint))
     sys.stderr.write(usage())
     return EXIT_USAGE
@@ -74,10 +88,13 @@ def unknown_command(name):
 
 def dispatch(name, args):
     module_name = COMMANDS[name][0]
-    path = os.path.join(LIB_DIR, module_name + ".py")
+    path = os.path.join(LIB_DIR, (module_name or "cmd_workflow") + ".py")
     if not os.path.isfile(path):
         sys.stderr.write("orquesta: %s is not available in this installation\n" % name)
         return EXIT_UNAVAILABLE
+    if module_name is None:
+        from cmd_workflow import main as workflow_main
+        return workflow_main(name, args)
     spec = importlib.util.spec_from_file_location(module_name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -95,6 +112,9 @@ def main(argv):
         if argv[0] == "--version":
             sys.stdout.write("orquesta %s\n" % plugin_version())
             return 0
+        if argv[0] == "track":
+            from cmd_workflow import main as workflow_main
+            return workflow_main("track", argv[1:])
         if argv[0] not in COMMANDS:
             return unknown_command(argv[0])
         return dispatch(argv[0], argv[1:])

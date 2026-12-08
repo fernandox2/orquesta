@@ -15,22 +15,16 @@ from orquesta_transcripciones import cuentas_claude, desconocidas_de, leer_respu
 
 USO = (
     "usage: orquesta metrics verify -- <command> [args...]\n"
-    "       orquesta metrics close --class <class> --implementer codex|sonnet|director "
-    "[--rounds N] [--findings N] [--reviewer-findings N]\n"
-    "                              [--winner codex|sonnet|tie --sonnet-findings N --codex-findings N] [--no-ci]\n"
-    "       orquesta metrics report [--since 30d|YYYY-MM-DD] [--json]"
+    "       orquesta metrics report --legacy [--since 30d|YYYY-MM-DD] [--json]"
 )
 SALIDA_USO = 64
 SALIDA_SIN_EJECUTAR = 127
 LIMITE_DE_COMANDO = 300
 CLASES = ("mecanico", "normal", "dificil")
-ALIAS_DE_CLASE = {"mecánico": "mecanico", "difícil": "dificil", "mechanical": "mecanico", "hard": "dificil"}
 CLASS_LABELS = {"mecanico": "mechanical", "normal": "normal", "dificil": "hard"}
 IMPLEMENTADORES = ("codex", "sonnet", "director")
 GANADORES = ("codex", "sonnet", "empate")
 AGENTES_IMPLEMENTADORES = ("orquesta:implementer", "implementer", "orquesta:implementador", "implementador")
-FALLAS_DE_CI = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
-SEGUNDOS_DE_ESPERA_DE_GH = 60
 DESDE_PREDETERMINADO = "30d"
 DIAS_PREVIOS_AL_CIERRE = 14
 SEGUNDOS_POR_DIA = 86400
@@ -58,14 +52,6 @@ def leer_opciones(argumentos, con_valor, banderas):
         else:
             return None
     return opciones
-
-
-def entero_opcional(texto):
-    if texto is None:
-        return None
-    if not texto.isdigit():
-        raise ValueError(texto)
-    return int(texto)
 
 
 def invalid_arguments():
@@ -139,165 +125,6 @@ def verificaciones_previas(identidad, comando):
         and same_logged_path(evento.get("worktree"), identidad["worktree"])
         and evento.get("comando") == comando
     )
-
-
-def rondas_de_codex(identidad):
-    corridas = sum(
-        1
-        for evento in registro_lib.leer_lineas(registro_lib.METRICAS)
-        if evento.get("evento") == "codex"
-        and same_logged_path(evento.get("tarea"), identidad["tarea"])
-        and same_logged_path(evento.get("worktree"), identidad["tarea"])
-    )
-    return max(0, corridas - 1)
-
-
-def borrar_aparte(identidad):
-    aparte = registro_lib.ruta_aparte(identidad["tarea"])
-    if not os.path.isdir(aparte):
-        return
-    base = identidad["tarea"] if os.path.isdir(identidad["tarea"]) else identidad["repo"]
-    registro_lib.git(["worktree", "unlock", aparte], base)
-    if registro_lib.git(["worktree", "remove", "--force", aparte], base) is None:
-        avisar(f"could not remove the separate worktree {aparte}")
-
-
-def bajar_comparaciones_pendientes():
-    actual = registro_lib.config_value("orquesta.compare", args=("--global",))
-    if actual and actual.isdigit() and int(actual) > 0:
-        clave = registro_lib.config_key_in_use("orquesta.compare", args=("--global",))
-        registro_lib.git(["config", "--global", clave, str(int(actual) - 1)])
-
-
-def consultar_gh(argumentos, directorio):
-    gh = which("gh")
-    if not gh:
-        return None
-    try:
-        resultado = subprocess.run(
-            [gh, *argumentos],
-            cwd=directorio,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=SEGUNDOS_DE_ESPERA_DE_GH,
-        )
-        if resultado.returncode != 0:
-            return None
-        return json.loads(resultado.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-
-
-def pr_de_la_tarea(tarea):
-    respuesta = consultar_gh(["pr", "view", "--json", "number,url"], tarea)
-    if isinstance(respuesta, dict) and respuesta.get("number") is not None:
-        return {"numero": respuesta["number"], "url": respuesta.get("url")}
-    return None
-
-
-def ci_del_primer_intento(rama, tarea):
-    if not rama:
-        return None
-    corridas = consultar_gh(
-        [
-            "run", "list", "--branch", rama, "--limit", "100",
-            "--json", "headSha,conclusion,status,createdAt",
-        ],
-        tarea,
-    )
-    if not isinstance(corridas, list):
-        return None
-    terminadas = [
-        corrida
-        for corrida in corridas
-        if isinstance(corrida, dict) and corrida.get("status") == "completed" and corrida.get("headSha")
-    ]
-    if not terminadas:
-        return None
-    primera = min(terminadas, key=lambda corrida: corrida.get("createdAt") or "")["headSha"]
-    conclusiones = {c.get("conclusion") for c in terminadas if c["headSha"] == primera}
-    if conclusiones & FALLAS_DE_CI:
-        return False
-    return True if "success" in conclusiones else None
-
-
-def validar_cierre(opciones):
-    clase = ALIAS_DE_CLASE.get(opciones["class"], opciones["class"])
-    ganador = "empate" if opciones["winner"] == "tie" else opciones["winner"]
-    hallazgos_de_brazos = (opciones["sonnet-findings"], opciones["codex-findings"])
-    if clase not in CLASES or opciones["implementer"] not in IMPLEMENTADORES:
-        return None
-    if ganador is not None and (ganador not in GANADORES or None in hallazgos_de_brazos):
-        return None
-    if ganador is None and any(valor is not None for valor in hallazgos_de_brazos):
-        return None
-    comparacion = None
-    if ganador is not None:
-        comparacion = {
-            "ganador": ganador,
-            "hallazgos_sonnet": entero_opcional(opciones["sonnet-findings"]),
-            "hallazgos_codex": entero_opcional(opciones["codex-findings"]),
-        }
-    return {
-        "clase": clase,
-        "implementador": opciones["implementer"],
-        "rondas": entero_opcional(opciones["rounds"]),
-        "hallazgos": entero_opcional(opciones["findings"]),
-        "hallazgos_revisor": entero_opcional(opciones["reviewer-findings"]),
-        "comparacion": comparacion,
-    }
-
-
-def resumen_de_cierre(identidad, datos):
-    pr = f"#{datos['pr']['numero']}" if datos["pr"] else SIN_DATO
-    ci = {True: "green", False: "failed", None: SIN_DATO}[datos["ci_primer_intento"]]
-    rondas = SIN_DATO if datos["rondas"] is None else datos["rondas"]
-    hallazgos = SIN_DATO if datos["hallazgos"] is None else datos["hallazgos"]
-    hallazgos_revisor = SIN_DATO if datos["hallazgos_revisor"] is None else datos["hallazgos_revisor"]
-    resumen = (
-        f"Closure recorded: {os.path.basename(identidad['tarea'])} · class {class_label(datos['clase'])} · "
-        f"{datos['implementador']} · rounds {rondas} · findings {hallazgos} · "
-        f"reviewer findings {hallazgos_revisor} · PR {pr} · CI on first attempt {ci}"
-    )
-    if datos["comparacion"]:
-        resumen += f" · comparison winner {winner_label(datos['comparacion']['ganador'])}"
-    return resumen
-
-
-def cerrar(argumentos):
-    opciones = leer_opciones(
-        argumentos,
-        (
-            "class", "implementer", "rounds", "findings", "reviewer-findings",
-            "winner", "sonnet-findings", "codex-findings",
-        ),
-        ("no-ci",),
-    )
-    try:
-        datos = validar_cierre(opciones) if opciones and opciones["class"] else None
-    except ValueError:
-        datos = None
-    if datos is None:
-        return invalid_arguments()
-    identidad = registro_lib.identidad()
-    if identidad is None:
-        avisar("run this command inside a Git repository")
-        return 1
-    if datos["rondas"] is None and datos["implementador"] == "codex":
-        datos["rondas"] = rondas_de_codex(identidad)
-    borrar_aparte(identidad)
-    if datos["comparacion"]:
-        bajar_comparaciones_pendientes()
-    datos["pr"] = None
-    datos["ci_primer_intento"] = None
-    if not opciones["no-ci"]:
-        datos["pr"] = pr_de_la_tarea(identidad["tarea"])
-        datos["ci_primer_intento"] = ci_del_primer_intento(identidad["rama"], identidad["tarea"])
-    registro_lib.registrar("cierre", datos, identidad)
-    print(resumen_de_cierre(identidad, datos))
-    return 0
 
 
 def calcular_desde(texto, ahora):
@@ -1065,7 +892,7 @@ def informe(argumentos):
 
 
 def main(argumentos):
-    comandos = {"verify": verificar, "close": cerrar, "report": informe}
+    comandos = {"verify": verificar, "report": informe}
     if argumentos in (["--help"], ["-h"]) or (
         len(argumentos) == 2 and argumentos[0] in comandos and argumentos[1] in ("--help", "-h")
     ):

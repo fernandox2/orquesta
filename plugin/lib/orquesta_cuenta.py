@@ -285,7 +285,7 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     shell = os.listdir(os.path.join(raiz_plugin, "shell"))
     if aplicar:
         os.makedirs(metadata, exist_ok=True)
-    assets = ("rules.md", "rules-codex.md", os.path.join("agents", "implementer.md"), EXPLORE_RELATIVO)
+    assets = ("rules.md", os.path.join("agents", "implementer.md"), EXPLORE_RELATIVO)
     for relative in assets:
         source = os.path.join(raiz_plugin, relative)
         if os.path.isfile(source) and mirror_file(source, os.path.join(estable, relative), aplicar, metadata):
@@ -293,6 +293,11 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     # Publish the launchers only after their libraries are in place.
     for carpeta, nombres in (("lib", libraries), ("shell", shell), ("bin", STABLE_LAUNCHERS)):
         mirror_directory(raiz_plugin, estable, carpeta, nombres, aplicar, cambiados, metadata)
+    retired_rules = os.path.join(estable, "rules-codex.md")
+    if os.path.isfile(retired_rules):
+        cambiados.append("rules-codex.md")
+        if aplicar:
+            os.unlink(retired_rules)
     if mirror_file(os.path.join(raiz_plugin, manifest), os.path.join(estable, manifest), aplicar, metadata):
         cambiados.append(manifest)
     return cambiados

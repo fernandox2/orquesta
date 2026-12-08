@@ -1,0 +1,317 @@
+import json
+import math
+import os
+import sqlite3
+import statistics
+import time
+import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from orquesta_policy import WorkflowError
+from orquesta_registro import directorio_de_datos, resolve_data_dir
+
+UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
+FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
+DB_NAME = "workflows.sqlite3"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, provider TEXT NOT NULL, repo TEXT NOT NULL,
+    session TEXT, kind TEXT NOT NULL, route TEXT, variant TEXT NOT NULL,
+    root TEXT NOT NULL, started REAL NOT NULL, ended REAL, status TEXT NOT NULL,
+    checks INTEGER NOT NULL DEFAULT 0, first_pass INTEGER,
+    fingerprint TEXT, transcript TEXT, cursor INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS tasks_repo ON tasks (provider, repo, started);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_session
+    ON tasks (provider, session) WHERE status = 'open' AND session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS attempts (
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), role TEXT NOT NULL,
+    started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
+    session TEXT, model TEXT, effort TEXT, usage TEXT,
+    api_usd REAL, billed_usd REAL
+);
+CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
+    ON attempts (task, session, role) WHERE session IS NOT NULL AND role != 'session';
+CREATE TABLE IF NOT EXISTS leases (
+    id TEXT PRIMARY KEY, account TEXT NOT NULL, slots INTEGER NOT NULL, expires REAL NOT NULL,
+    worktree TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lease_worktree ON leases (worktree) WHERE worktree IS NOT NULL;
+CREATE TABLE IF NOT EXISTS quota_samples (
+    provider TEXT NOT NULL, account TEXT NOT NULL, window TEXT NOT NULL,
+    observed REAL NOT NULL, resets REAL NOT NULL, used REAL NOT NULL,
+    PRIMARY KEY (provider, account, window, observed, resets)
+);
+CREATE TABLE IF NOT EXISTS qualifications (
+    provider TEXT NOT NULL, kind TEXT NOT NULL, policy_version INTEGER NOT NULL,
+    measured REAL NOT NULL, pairs INTEGER NOT NULL, PRIMARY KEY (provider, kind, policy_version)
+);
+"""
+
+
+@contextmanager
+def connect():
+    path = Path(directorio_de_datos()) / DB_NAME
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    with closing(sqlite3.connect(str(path), timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(SCHEMA)
+        yield db
+
+
+def repository_key(root, git_common):
+    # All linked worktrees of one checkout share calibration observations.
+    return os.path.normcase(str(git_common if git_common else root))
+
+
+def start_task(provider, repo, root, kind, variant="workflow", session=None, transcript=None, cursor=0):
+    task = str(uuid.uuid4())
+    with connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if session:
+            db.execute(
+                "UPDATE tasks SET status='abandoned', ended=? WHERE provider=? AND session=? AND status='open'",
+                (time.time(), provider, session),
+            )
+        db.execute(
+            """INSERT INTO tasks (id, provider, repo, session, kind, variant, root, started, status, transcript, cursor)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)""",
+            (task, provider, repo, session, kind, variant, str(root), time.time(), transcript, cursor),
+        )
+    return task
+
+
+def active_task(provider, session):
+    with connect() as db:
+        row = db.execute("SELECT * FROM tasks WHERE provider=? AND session=? AND status='open'",
+                         (provider, session)).fetchone()
+    return dict(row) if row else None
+
+
+def get_task(task, provider, repo=None):
+    with connect() as db:
+        row = db.execute("SELECT * FROM tasks WHERE id=? AND provider=?", (task, provider)).fetchone()
+    if row is None or (repo is not None and row["repo"] != repo):
+        raise WorkflowError("Unknown task for this plugin and repository")
+    return dict(row)
+
+
+def decide_task(task, provider, repo, root, kind, route):
+    with connect() as db, db:
+        row = db.execute(
+            """UPDATE tasks SET kind=?, root=?, route=?
+               WHERE id=? AND provider=? AND repo=? AND status='open'""",
+            (kind, str(root), json.dumps(route), task, provider, repo),
+        )
+        if row.rowcount != 1:
+            raise WorkflowError("Cannot assign a route to an inactive task")
+
+
+def start_attempt(task, role, model=None, effort=None):
+    identifier = str(uuid.uuid4())
+    with connect() as db, db:
+        db.execute(
+            """INSERT INTO attempts (id, task, role, model, effort, started, status)
+               VALUES (?, ?, ?, ?, ?, ?, 'open')""",
+            (identifier, task, role, model, effort, time.time()),
+        )
+    return identifier
+
+
+def end_attempt(identifier, result, seconds, status):
+    with connect() as db, db:
+        db.execute(
+            """UPDATE attempts SET session=?, model=coalesce(?, model), usage=?, duration=?,
+                   api_usd=?, billed_usd=?, status=? WHERE id=? AND status='open'""",
+            (result.get("session"), result.get("model"), json.dumps(result.get("usage", UNKNOWN)),
+             seconds, result.get("api_usd"), result.get("billed_usd"), status, identifier),
+        )
+
+
+def record_check(task, provider, result):
+    passed = result["status"] == "pass"
+    with connect() as db, db:
+        updated = db.execute(
+            """UPDATE tasks SET checks=checks+1, first_pass=coalesce(first_pass, ?), fingerprint=?
+               WHERE id=? AND provider=? AND status='open'""",
+            (int(passed), result["fingerprint"] if passed else None, task, provider),
+        )
+        if updated.rowcount != 1:
+            raise WorkflowError("Cannot record verification for an inactive task")
+
+
+def finish_task(task, provider, status):
+    if status not in FINAL_STATES:
+        raise ValueError(status)
+    with connect() as db, db:
+        db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND provider=? AND status='open'",
+                   (status, time.time(), task, provider))
+
+
+def finish_session(row, status, event, result):
+    now = time.time()
+    with connect() as db, db:
+        updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
+                             (status, now, row["id"]))
+        if updated.rowcount == 1:
+            db.execute(
+                """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage)
+                   VALUES (?, ?, 'session', ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), row["id"], row["started"], round(now - row["started"], 3), event,
+                 row["session"], result.get("model"), json.dumps(result.get("usage", UNKNOWN))),
+            )
+
+
+def active_slots(account):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return 0
+    with connect() as db:
+        return db.execute("SELECT coalesce(sum(slots), 0) FROM leases WHERE account=? AND expires>?",
+                          (account, time.time())).fetchone()[0]
+
+
+@contextmanager
+def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False):
+    identifier = str(uuid.uuid4())
+    with connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        db.execute("DELETE FROM leases WHERE expires<=?", (now,))
+        used = db.execute("SELECT coalesce(sum(slots), 0) FROM leases WHERE account=?",
+                          (account,)).fetchone()[0]
+        available = capacity - used
+        slots = min(available, requested) if allow_serial else requested
+        if slots < 1 or slots > available:
+            raise WorkflowError("No capacity left for this account. Wait for an active task or a quota reset")
+        try:
+            db.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?)",
+                       (identifier, account, slots, now + ttl, str(worktree) if worktree else None))
+        except sqlite3.IntegrityError as error:
+            raise WorkflowError("Another Orquesta run is using this worktree") from error
+    try:
+        yield slots
+    finally:
+        with connect() as db, db:
+            db.execute("DELETE FROM leases WHERE id=?", (identifier,))
+
+
+def record_quota(provider, account, windows):
+    if not windows:
+        return
+    with connect() as db, db:
+        db.executemany("INSERT OR IGNORE INTO quota_samples VALUES (?, ?, ?, ?, ?, ?)", (
+            (provider, account, window["window"], window["observed_at"], window["resets_at"], window["used"])
+            for window in windows
+        ))
+
+
+def quota_deltas(provider, since):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return []
+    with connect() as db:
+        rows = db.execute(
+            """SELECT window, resets, count(*) AS n, max(used)-min(used) AS points
+               FROM quota_samples WHERE provider=? AND observed>=?
+               GROUP BY account, window, resets HAVING count(*)>1 ORDER BY resets, window""",
+            (provider, since),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def qualified(provider, kind):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return False
+    with connect() as db:
+        return db.execute(
+            "SELECT 1 FROM qualifications WHERE provider=? AND kind=? AND policy_version=1 AND measured>=?",
+            (provider, kind, time.time() - 90 * 86400),
+        ).fetchone() is not None
+
+
+def qualify(provider, kind, pairs):
+    with connect() as db, db:
+        db.execute("INSERT OR REPLACE INTO qualifications VALUES (?, ?, 1, ?, ?)",
+                   (provider, kind, time.time(), pairs))
+
+
+def task_rows(provider, since=0, repo=None):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return []
+    with connect() as db:
+        where = "provider=? AND started>=?"
+        args = [provider, since]
+        if repo is not None:
+            where += " AND repo=?"
+            args.append(repo)
+        attempts = {}
+        for row in db.execute(f"""
+            SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd
+            FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
+        """, args):
+            attempt = dict(row)
+            attempt["usage"] = json.loads(attempt["usage"]) if attempt["usage"] else UNKNOWN
+            attempts.setdefault(row["task"], []).append(attempt)
+        rows = []
+        for row in db.execute(f"""
+            SELECT id, kind, route, variant, started, ended, status, checks, first_pass
+            FROM tasks WHERE {where} ORDER BY started
+        """, args):
+            task = dict(row)
+            task["route"] = json.loads(task["route"]) if task["route"] else None
+            task["attempts"] = attempts.get(row["id"], [])
+            rows.append(task)
+        return rows
+
+
+def accounted(usage):
+    return all(type(usage.get(key)) is int and usage[key] >= 0 for key in UNKNOWN)
+
+
+def total_tokens(task):
+    attempts = task["attempts"]
+    if attempts and all(accounted(attempt["usage"]) for attempt in attempts):
+        return sum(sum(attempt["usage"][key] for key in UNKNOWN) for attempt in attempts)
+    return None
+
+
+def elapsed(task):
+    return round(task["ended"] - task["started"], 3) if task["ended"] is not None else None
+
+
+def p95(values):
+    return sorted(values)[math.ceil(len(values) * 0.95) - 1] if values else None
+
+
+def totals(rows):
+    completed = [task for task in rows if task["ended"] is not None]
+    accepted = [task for task in completed if task["status"] == "accepted"]
+    changes = [task for task in completed if task["kind"] not in ("query", "unclassified")]
+    times = [elapsed(task) for task in accepted]
+    known = [total_tokens(task) for task in changes]
+    attempts = [attempt for task in completed for attempt in task["attempts"]]
+    sums = {
+        key: round(sum(attempt[key] for attempt in attempts if attempt[key] is not None), 6)
+        if any(attempt[key] is not None for attempt in attempts) else None
+        for key in ("api_usd", "billed_usd")
+    }
+    return {
+        "tasks": len(rows), "completed": len(completed), "change_tasks": len(changes), "accepted": len(accepted),
+        "answered": sum(task["status"] == "answered" for task in completed),
+        "abandoned": sum(task["status"] == "abandoned" for task in completed),
+        "failed": sum(task["status"] == "failed" for task in completed),
+        "unverified": sum(task["status"] == "unverified" for task in completed),
+        "open": len(rows) - len(completed),
+        "attempts": len(attempts), "complete_token_tasks": sum(tokens is not None for tokens in known),
+        "tokens_per_accepted": round(sum(known) / len(accepted), 1)
+        if accepted and all(tokens is not None for tokens in known) else None,
+        "tokens_known": sum(tokens for tokens in known if tokens is not None),
+        "elapsed_p50_seconds": statistics.median(times) if times else None, "elapsed_p95_seconds": p95(times),
+        "agent_seconds": round(sum(attempt["duration"] or 0 for attempt in attempts), 3),
+        "first_pass": sum(task["status"] == "accepted" and task["first_pass"] == 1 for task in changes),
+        "cost_samples": {key: sum(attempt[key] is not None for attempt in attempts) for key in sums},
+        **sums,
+    }

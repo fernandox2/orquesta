@@ -1,0 +1,78 @@
+# Orquesta benchmark
+
+Run a single provider against its direct CLI on two clean copies of the same
+task. The runner keeps the initial commit, brief, budget and project checks
+equal. Each arm is graded with a deterministic test that is added after
+implementation. A result accepted by the runner that fails the independent
+grader counts as an escaped defect.
+
+## Reproduce a trial
+
+Install Python 3.8+, Node.js 22.18+ and Go 1.20+ for the included cases. Choose
+the launcher for the provider under test. The offline command exercises the
+fixtures and graders without consuming model quota.
+
+```sh
+python3 scripts/benchmark.py --offline
+python3 scripts/benchmark.py --launcher plugin/bin/orquesta --case python-page --budget 180 --results dist/claude-trials.json
+plugin/bin/orquesta benchmark dist/claude-trials.json --json
+```
+
+For Codex, build the marketplace with `python3 scripts/build_codex.py` and use its package's
+`bin/orquesta` in both commands. Windows users can use `bin/orquesta.cmd`.
+Trials consume real quota. Start with the Claude pilot and measure Codex with
+its own results file.
+
+| Case | Acceptance |
+|---|---|
+| `docs-retry` | A documentation correction preserves the rest of the file. |
+| `python-page` | Pagination starts at page one and rejects invalid inputs. |
+| `typescript-group` | Exact counts cover empty strings and inherited property names. |
+| `go-unique` | Deduplication preserves order and ownership of the input. |
+
+For a private pilot, select repositories authorized for the provider and use
+equivalent tasks in two clean worktrees. Export the trial fields described
+below and keep briefs, logs and code in the repository's approved environment.
+Publish or share measurements only at the agreed level of detail.
+
+## Holdout evidence
+
+Set aside cases before calibrating. Use `--split holdout` for tasks that were
+absent from calibration. Alternate arm order and record CLI versions and model
+settings with the pilot. Use the same code revision and acceptance criteria in
+each pair. The runner writes a `version: 1` document with `pairs`. Each pair
+has a unique `trial`, `provider`, `case`, `kind`, `split`, `base`, `brief_hash`
+and `budget_seconds`. Each arm contains `accepted`, `first_pass`,
+`escaped_defects`, `tokens` and `seconds`. Use `null` for unmeasured tokens.
+
+The report includes completion, defects, elapsed p50 and p95, total tokens per
+accepted change and paired 95% intervals. Intervals resample tasks as groups so
+repeated trials of one task do not substitute for different workloads. The
+release check requires five distinct held-out cases overall, at least the
+direct completion rate, fewer escaped defects, and positive lower bounds for
+the token and median time savings. An equally good outcome is recorded as
+parity in quality. Run `orquesta benchmark <file> --release-check` to enforce
+the provider-wide criteria before publishing.
+
+## Smoke results
+
+On macOS, Claude Code 2.1.339 and Codex CLI 0.174.0 each completed two pairs
+with a 100-second budget. All eight changes passed the independent graders.
+
+| Provider and case | Direct tokens | Orquesta tokens | Direct seconds | Orquesta seconds |
+|---|---:|---:|---:|---:|
+| Claude, documentation | 38,219 | 30,751 | 9.53 | 6.34 |
+| Claude, Python | 40,839 | 66,352 | 20.78 | 20.74 |
+| Codex, documentation | 127,696 | 60,665 | 17.17 | 12.05 |
+| Codex, TypeScript | 201,114 | 107,466 | 43.13 | 26.47 |
+
+The smoke sample shows quality parity. The Claude logic task consumed more
+tokens with review. Each row represents one pair. The raw trials are available
+for [Claude](results/claude-smoke.json) and [Codex](results/codex-smoke.json).
+
+`orquesta benchmark <file> --certify` enables learning for groups that pass
+the criteria within their own class. The router still requires at least five complete comparable samples
+for each route before choosing from observations in a repository. Use
+`orquesta route --explain` to inspect the active route. The included examples
+are sufficient for reproducible smoke tests. Release evidence requires a
+broader holdout.

@@ -5,13 +5,13 @@ from support import PLUGIN, OrquestaTestCase
 
 
 PLUGIN_ROOT = Path(PLUGIN)
-RULES = (PLUGIN_ROOT / "rules.md", PLUGIN_ROOT / "rules-codex.md")
+RULES = (PLUGIN_ROOT / "rules.md",)
 
 
 class RulesTests(OrquestaTestCase):
-    def test_mixed_rules_fit_the_session_start_budget(self):
+    def test_rules_fit_the_session_start_budget(self):
         context = "\n".join(path.read_text(encoding="utf-8") for path in RULES)
-        self.assertLessEqual(len(context), 10_000)
+        self.assertLessEqual(len(context), 1024)
 
     def test_documented_commands_appear_in_help(self):
         result = self.run_orquesta("--help")

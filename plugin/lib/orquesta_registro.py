@@ -8,7 +8,6 @@ import sys
 import orquesta_platform
 
 SUFIJO_APARTE = "--codex"
-RAZON_DE_BLOQUEO = "orquesta-comparacion"
 METRICAS = "metricas.jsonl"
 CUOTA = "cuota.jsonl"
 DATOS = "datos"
@@ -17,24 +16,17 @@ DESCONOCIDO = "desconocido"
 REVISAR_FORMATOS = "check with orquesta formats"
 
 CONFIG_ALIASES = {
-    "orquesta.mode": "orquesta.modo",
     "orquesta.cleanup": "orquesta.limpieza",
     "orquesta.direct": "orquesta.directo",
-    "orquesta.compare": "orquesta.comparar",
-    "orquesta.codexAccounts": "orquesta.codexCuentas",
-    "orquesta.codexReserve": "orquesta.codexReserva",
-    "orquesta.codexModel": "orquesta.codexModelo",
 }
 ENV_ALIASES = {
     "ORQUESTA_ACCOUNTS": "ORQUESTA_CUENTAS",
-    "ORQUESTA_CODEX_ACCOUNTS": "ORQUESTA_CODEX_CUENTAS",
     "ORQUESTA_DATA": "ORQUESTA_DATOS",
     "ORQUESTA_SHELL_RC": "ORQUESTA_ZSHRC",
     "ORQUESTA_MODEL": "ORQUESTA_MODELO",
     "ORQUESTA_PERMISSION_MODE": "ORQUESTA_PERMISOS",
     "ORQUESTA_PR_LIMIT": "ORQUESTA_LIMITE_PR",
 }
-VALUE_ALIASES = {"orquesta.mode": {"mixto": "mixed"}}
 
 
 def unir_faltas(*listas):
@@ -142,7 +134,7 @@ def config_value(key, directory=None, default=None, args=()):
     for candidate in (key, CONFIG_ALIASES.get(key)):
         value = _config_entry(candidate, directory, args) if candidate else None
         if value:
-            return VALUE_ALIASES.get(key, {}).get(value.lower(), value)
+            return value
     return default
 
 

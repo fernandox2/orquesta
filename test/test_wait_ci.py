@@ -68,6 +68,12 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(self.wait_ci().returncode, 0)
         self.assertEqual(self.queries(), ["checks"] * 3)
 
+    def test_skipped_required_check_is_pending(self):
+        self.scenario(checks=[GREEN])
+        result = self.wait_ci("--require", "extra", minutes="0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("required checks without success: extra", result.stderr)
+
     def test_waits_for_requested_head_before_checking(self):
         self.scenario(checks=[FAILED], heads=["aaaaaaaaaaaa1111"] * 2 + ["bbbbbbbbbbbb2222"])
         result = self.wait_ci("--sha", "bbbbbbb")

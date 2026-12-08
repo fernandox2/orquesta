@@ -1,7 +1,7 @@
 {
   "name": "orquesta",
-  "version": "2.0.0",
-  "description": "A workflow for Claude Code with Opus as director, Sonnet as implementer, and Haiku as reader. Each change gets a worktree, with cleanup for merged work.",
+  "version": "3.0.0",
+  "description": "Claude Code workflow with task routing, repository verification, independent reviews, and local usage metrics.",
   "author": {
     "name": "fernandox2"
   },

@@ -10,7 +10,6 @@ from orquesta_platform import IS_WINDOWS, is_dir_link, native_path, same_path, u
 from orquesta_registro import config_key_in_use, config_value, env_value
 
 RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-EFECTO_MODELO = "claude-opus-5-5"
 OPCIONES = ("--dry-run", "--auto-cleanup", "--no-explore", "--statusline", "--remove")
 USO = "usage: orquesta configure [--dry-run] [--auto-cleanup] [--no-explore] [--statusline] [--remove]"
 PATRON_CARGA_DEL_SHELL = re.compile(
@@ -226,17 +225,6 @@ def legacy_statusline_before_1x(comando):
     return comando.strip('"').endswith("/orquesta/bin/barra-estado")
 
 
-def mezclar_modelo(ajustes, hechos):
-    configuracion = ajustes.setdefault("modelSettings", {})
-    del_modelo = configuracion.setdefault(EFECTO_MODELO, {})
-    if "effortLevel" not in del_modelo:
-        del_modelo["effortLevel"] = "high"
-        hechos.append(f"settings.json: high effort for {EFECTO_MODELO}")
-    if "model" not in ajustes:
-        ajustes["model"] = "opus"
-        hechos.append("settings.json: opus model")
-
-
 def quitar_barra(ajustes, ctx, hechos):
     existente = ajustes.get("statusLine")
     comando = comando_de(existente)
@@ -275,16 +263,7 @@ def procesar_ajustes(ctx, transformar):
 
 
 def configurar_ajustes(ctx):
-    def transformar(ajustes, contexto, hechos):
-        migrated = mezclar_barra(ajustes, contexto, hechos)
-        try:
-            mezclar_modelo(ajustes, hechos)
-        except (TypeError, AttributeError):
-            if not migrated:
-                raise
-            contexto.avisar("settings.json has an unexpected modelSettings structure")
-
-    procesar_ajustes(ctx, transformar)
+    procesar_ajustes(ctx, mezclar_barra)
 
 
 def limpieza_global_activada():
@@ -342,10 +321,6 @@ def quitar_todo(ctx):
     procesar_ajustes(ctx, quitar_barra)
     quitar_linea_de_shell_rc(ctx)
     quitar_copia_estable(ctx)
-    ajustes = cargar_ajustes(os.path.join(ctx.cuenta, "settings.json"), Contexto(ctx.cuenta, ctx.shell_rc, ()))
-    modelos = ajustes.get("modelSettings") if ajustes else None
-    if ajustes and ("model" in ajustes or (isinstance(modelos, dict) and EFECTO_MODELO in modelos)):
-        ctx.avisar("Remove model and effortLevel manually from settings.json if desired")
     cleanup_key = config_key_in_use("orquesta.cleanup", args=("--global",))
     ctx.avisar(f"Disable automatic cleanup with git config --global --unset {cleanup_key}")
 

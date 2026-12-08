@@ -1,0 +1,412 @@
+import fnmatch
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from orquesta_platform import native_path, which
+
+POLICY_FILE = ".orquesta.json"
+RISKS = ("mechanical", "logic", "critical")
+DOC_EXTENSIONS = {".md", ".rst", ".adoc"}
+CRITICAL_PATHS = ("**/migrations/**", "**/auth/**", "**/.github/workflows/**")
+RESERVED_IDS = {"git-diff", "change", "check-coverage", "performance-coverage", "snapshot", "independent-review"}
+
+
+class WorkflowError(Exception):
+    pass
+
+
+def git(root, *args, required=True):
+    try:
+        result = subprocess.run(
+            ["git", "-C", os.fspath(root), *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkflowError(f"Git could not run: {error}") from error
+    if result.returncode:
+        if not required:
+            return None
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise WorkflowError(f"Git {args[0]} failed: {detail or result.returncode}")
+    return result.stdout
+
+
+def git_text(root, *args, required=True):
+    result = git(root, *args, required=required)
+    return os.fsdecode(result).rstrip("\r\n") if result is not None else None
+
+
+def repo_root(cwd="."):
+    return Path(native_path(git_text(cwd, "rev-parse", "--show-toplevel"))).resolve()
+
+
+def base_commit(root, ref=None):
+    if ref is not None:
+        return git_text(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    for candidate in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main",
+                      "refs/heads/main", "refs/heads/master", "@{upstream}"):
+        upstream = git_text(root, "rev-parse", "--verify", candidate, required=False)
+        if upstream:
+            return git_text(root, "merge-base", "HEAD", upstream)
+    return git_text(root, "rev-parse", "HEAD")
+
+
+def git_path(root, directory):
+    return Path(native_path(git_text(root, "rev-parse", "--path-format=absolute", directory))).resolve()
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp = tempfile.mkstemp(prefix=".orquesta-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, ensure_ascii=True, allow_nan=False)
+            stream.write("\n")
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def strings(value):
+    return isinstance(value, list) and bool(value) and all(isinstance(item, str) and item for item in value)
+
+
+def number(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def matches(path, pattern):
+    return fnmatch.fnmatchcase(path, pattern) or (
+        pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])
+    )
+
+
+def in_scope(path, patterns):
+    return any(matches(path, pattern) for pattern in patterns)
+
+
+def validate_policy(policy):
+    if not isinstance(policy, dict) or type(policy.get("version")) is not int or policy["version"] != 1:
+        raise WorkflowError(f"{POLICY_FILE} must declare version 1")
+    identifiers = set(RESERVED_IDS)
+    for field in ("checks", "benchmarks"):
+        entries = policy.get(field, [])
+        if not isinstance(entries, list):
+            raise WorkflowError(f"{field} must be a list")
+        for entry in entries:
+            name = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in identifiers:
+                raise WorkflowError("Each check and benchmark needs a unique id")
+            identifiers.add(name)
+            if not strings(entry.get("command")) or not strings(entry.get("paths")):
+                raise WorkflowError(f"{name} needs a command array and at least one path pattern")
+            timeout = entry.get("timeout", 300)
+            location = entry.get("cwd", ".")
+            if type(timeout) is not int or timeout <= 0 or not isinstance(location, str):
+                raise WorkflowError(f"{name} needs a positive timeout and a relative cwd")
+            if Path(location).is_absolute() or ".." in Path(location).parts:
+                raise WorkflowError(f"{name} must run inside the repository")
+            if entry.get("minimum_risk", "mechanical") not in RISKS:
+                raise WorkflowError(f"{name} has an invalid minimum risk")
+            if field == "benchmarks":
+                ratio = entry.get("max_ratio")
+                if not number(ratio) or ratio <= 0:
+                    raise WorkflowError(f"{name} needs a positive max_ratio")
+    for field in ("critical_paths", "mechanical_paths", "performance_paths"):
+        if field in policy and policy[field] != [] and not strings(policy[field]):
+            raise WorkflowError(f"{field} must contain path patterns")
+    margin = policy.get("time_margin", 0.10)
+    if not number(margin) or not 0 <= margin <= 1:
+        raise WorkflowError("time_margin must be between 0 and 1")
+    return policy
+
+
+def read_policy(root, base=None, required=True):
+    data = git(root, "show", f"{base}:{POLICY_FILE}", required=False) if base else None
+    try:
+        if data is None:
+            data = (root / POLICY_FILE).read_bytes()
+        return validate_policy(json.loads(data))
+    except FileNotFoundError:
+        if not required:
+            return {"version": 1, "checks": []}
+        raise WorkflowError(f"Create {POLICY_FILE} with orquesta prepare and confirm the required checks")
+    except (ValueError, UnicodeError) as error:
+        raise WorkflowError(f"Invalid {POLICY_FILE}: {error}") from error
+
+
+def detect_checks(root):
+    checks = []
+    for marker, name, command in (
+        ("go.mod", "go", ["go", "test", "./..."]),
+        ("Cargo.toml", "rust", ["cargo", "test"]),
+        ("gradlew", "gradle", ["gradlew.bat" if os.name == "nt" else "./gradlew", "test"]),
+        ("pom.xml", "maven", ["mvn", "test"]),
+    ):
+        if (root / marker).is_file():
+            checks.append({"id": name, "paths": ["**"], "command": command})
+    if (root / "test").is_dir() and list((root / "test").glob("test_*.py")):
+        checks.append({
+            "id": "python", "paths": ["**"],
+            "command": ["python", "-m", "unittest", "discover", "-s", "test"],
+        })
+    elif (root / "pyproject.toml").is_file() and (root / "tests").is_dir():
+        checks.append({"id": "python", "paths": ["**"], "command": ["python", "-m", "pytest"]})
+    package = root / "package.json"
+    if package.is_file():
+        try:
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+        except (ValueError, AttributeError):
+            scripts = {}
+        manager = next((name for lock, name in (
+            ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"),
+        ) if (root / lock).is_file()), "npm")
+        for name in ("test", "lint", "typecheck", "build"):
+            script = scripts.get(name) if isinstance(scripts, dict) else None
+            if isinstance(script, str) and "no test specified" not in script:
+                checks.append({"id": name, "paths": ["**"], "command": [manager, "run", name]})
+    return checks
+
+
+def prepare(root):
+    path = root / POLICY_FILE
+    if path.exists():
+        read_policy(root)
+        return path, False
+    policy = {
+        "version": 1,
+        "checks": detect_checks(root),
+        "critical_paths": list(CRITICAL_PATHS),
+        "mechanical_paths": [],
+        "performance_paths": [],
+        "benchmarks": [],
+    }
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(policy, stream, indent=2)
+            stream.write("\n")
+    except FileExistsError:
+        read_policy(root)
+        return path, False
+    return path, True
+
+
+def split_paths(raw):
+    return [os.fsdecode(path) for path in raw.split(b"\0") if path]
+
+
+def entries(root, base):
+    changed = git(root, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, "--")
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(set(split_paths(changed)) | set(split_paths(untracked))), split_paths(untracked)
+
+
+def index_modes(root):
+    result = {}
+    for entry in split_paths(git(root, "ls-files", "--stage", "-z")):
+        header, path = entry.split("\t", 1)
+        mode, _, stage = header.split(" ")
+        if stage != "0":
+            raise WorkflowError("Resolve Git conflicts before verifying the change")
+        result[path] = mode
+    return result
+
+
+def file_entry(root, path, mode, filemode):
+    file = root / path
+    if file.is_symlink():
+        return "120000", hashlib.sha256(os.fsencode(os.readlink(file))).hexdigest()
+    if not file.exists():
+        return "deleted", ""
+    if mode == "160000" and file.is_dir():
+        if not (file / ".git").exists():
+            raise WorkflowError(f"Initialize submodule {path} before verifying its changes")
+        head = git_text(file, "rev-parse", "HEAD")
+        dirty = git(file, "status", "--short", "--untracked-files=normal", "-z")
+        if dirty:
+            raise WorkflowError(f"Commit or discard the pending changes in submodule {path} before verifying")
+        return mode, head
+    if file.is_dir():
+        return "deleted", ""
+    if not file.is_file():
+        raise WorkflowError(f"Unsupported file type in change: {path}")
+    if mode == "120000":
+        # Git for Windows can materialize a tracked symlink as a file.
+        return mode, hashlib.sha256(file.read_bytes()).hexdigest()
+    executable = bool(file.stat().st_mode & stat.S_IXUSR) if filemode else mode == "100755"
+    return ("100755" if executable else "100644"), None
+
+
+def hash_files(root, paths):
+    digests = {}
+    batch = []
+    size = 0
+    for path in paths:
+        length = len(os.fsencode(path)) + 8
+        if batch and size + length > 12000:
+            digests.update(zip(batch, git_text(root, "hash-object", "--", *batch).splitlines()))
+            batch = []
+            size = 0
+        batch.append(path)
+        size += length
+    if batch:
+        digests.update(zip(batch, git_text(root, "hash-object", "--", *batch).splitlines()))
+    return digests
+
+
+def snapshot(root, base, policy):
+    paths, untracked = entries(root, base)
+    modes = index_modes(root) if paths else {}
+    filemode = git_text(root, "config", "--bool", "core.filemode", required=False) != "false"
+    entries_ = [(path, *file_entry(root, path, modes.get(path), filemode)) for path in paths]
+    hashes = hash_files(root, (path for path, _, digest in entries_ if digest is None))
+    contents = [(path, mode, hashes[path] if digest is None else digest) for path, mode, digest in entries_]
+    fingerprint = hashlib.sha256(json.dumps([base, policy, contents], sort_keys=True).encode()).hexdigest()
+    return {"base": base, "fingerprint": fingerprint, "paths": paths, "untracked": untracked}
+
+
+def risk_for(paths, policy, minimum="mechanical"):
+    risk = RISKS.index(minimum)
+    for path in paths:
+        if path == POLICY_FILE or in_scope(path, (*CRITICAL_PATHS, *policy.get("critical_paths", []),
+                                                  *policy.get("performance_paths", []))):
+            return "critical"
+        if Path(path).suffix.lower() not in DOC_EXTENSIONS and not in_scope(path, policy.get("mechanical_paths", [])):
+            risk = max(risk, RISKS.index("logic"))
+    return RISKS[risk]
+
+
+def selected(entries_, paths, risk):
+    return [
+        entry for entry in entries_ if any(in_scope(path, entry["paths"]) for path in paths)
+        and RISKS.index(risk) >= RISKS.index(entry.get("minimum_risk", "mechanical"))
+    ]
+
+
+def run_check(root, entry, deadline=None):
+    cwd = (root / entry.get("cwd", ".")).resolve()
+    start = time.monotonic()
+    if cwd != root and root not in cwd.parents:
+        return None, "working directory is outside the repository", 0
+    program, *args = entry["command"]
+    if program in ("python", "python3"):
+        executable = which(program) or sys.executable
+    elif Path(program).parent != Path(".") or program.startswith(("./", ".\\")):
+        executable = str(cwd / program)
+    else:
+        executable = which(program)
+    if not executable:
+        return None, f"{program} is missing", 0
+    timeout = entry.get("timeout", 300)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return None, "task budget exhausted", 0
+    try:
+        result = subprocess.run(
+            [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=timeout, encoding="utf-8", errors="replace",
+        )
+        output = result.stdout if result.returncode == 0 else (result.stdout + "\n" + result.stderr)
+        return result.returncode, output, round(time.monotonic() - start, 3)
+    except subprocess.TimeoutExpired:
+        return None, "check timed out", round(time.monotonic() - start, 3)
+    except OSError as error:
+        return None, str(error), round(time.monotonic() - start, 3)
+
+
+def metric(root, entry, deadline):
+    code, output, _ = run_check(root, entry, deadline)
+    if code == 0:
+        try:
+            value = float(output.strip())
+            if number(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+    raise WorkflowError(f"{entry['id']} must succeed and print one positive number")
+
+
+def run_benchmarks(root, base, entries_, deadline):
+    if not entries_:
+        return []
+    with tempfile.TemporaryDirectory(prefix="orquesta-benchmark-") as temp:
+        before = Path(temp).resolve() / "base"
+        git(root, "worktree", "add", "--quiet", "--detach", str(before), base)
+        try:
+            results = []
+            for entry in entries_:
+                start = time.monotonic()
+                try:
+                    baseline, current = metric(before, entry, deadline), metric(root, entry, deadline)
+                    ratio = current / baseline
+                    result = {"before": baseline, "after": current, "ratio": ratio,
+                              "max_ratio": entry["max_ratio"], "status": "pass" if ratio <= entry["max_ratio"] else "fail"}
+                except WorkflowError as error:
+                    result = {"status": "pending", "detail": str(error)}
+                results.append({"id": entry["id"], "seconds": round(time.monotonic() - start, 3), **result})
+            return results
+        finally:
+            # Only this temporary worktree is owned by the verification process.
+            git(root, "worktree", "remove", "--force", str(before))
+
+
+def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True):
+    paths = current["paths"]
+    planned = selected(policy.get("checks", []), paths, risk)
+    benchmarks = selected(policy.get("benchmarks", []), paths, risk)
+    git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
+    results = [{"id": "git-diff", "status": "pass" if git_check else "fail", "seconds": 0}]
+    if not paths:
+        results.append({"id": "change", "status": "pending", "detail": "no changes against the base"})
+    uncovered = [path for path in paths if Path(path).suffix.lower() not in DOC_EXTENSIONS
+                 and not any(in_scope(path, entry["paths"]) for entry in planned)]
+    if uncovered:
+        results.append({"id": "check-coverage", "status": "pending", "paths": uncovered})
+    unmeasured = [p for p in paths if in_scope(p, policy.get("performance_paths", []))
+                  and not any(in_scope(p, entry["paths"]) for entry in benchmarks)]
+    if unmeasured:
+        results.append({"id": "performance-coverage", "status": "pending", "paths": unmeasured})
+    for entry in planned:
+        code, output, seconds = run_check(root, entry, deadline)
+        result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
+                  "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
+        if code != 0 and output.strip():
+            print(f"[{entry['id']}] {output.rstrip()}", file=sys.stderr)
+        results.append(result)
+    results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
+    if snapshot(root, current["base"], policy)["fingerprint"] != current["fingerprint"]:
+        results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
+    report = {"version": 1, "risk": risk, "head": git_text(root, "rev-parse", "HEAD"),
+              **current, "checks": results}
+    return apply_review(report, review, require_review)
+
+
+def apply_review(report, review, require_review=True):
+    risk = report["risk"]
+    results = [result for result in report["checks"] if result["id"] != "independent-review"]
+    if risk != "mechanical" and require_review:
+        valid = (isinstance(review, dict) and review.get("version") == 1
+                 and review.get("fingerprint") == report["fingerprint"]
+                 and review.get("base") == report["base"] and review.get("risk") == risk
+                 and review.get("provider") in ("claude", "codex") and review.get("session")
+                 and isinstance(review.get("blocking"), list))
+        status = "pending" if not valid else ("fail" if review["blocking"] else "pass")
+        results.append({"id": "independent-review", "status": status,
+                        "reviewer": review.get("model") if valid else None,
+                        "findings": len(review["blocking"]) if valid else None})
+    state = "pass" if all(result["status"] == "pass" for result in results) else (
+        "fail" if any(result["status"] == "fail" for result in results) else "pending"
+    )
+    return {**report, "status": state, "checks": results}

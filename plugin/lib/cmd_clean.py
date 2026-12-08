@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from orquesta_platform import IS_WINDOWS, WorktreeRestoreError, in_use, native_path, pid_alive, processes_using_many, same_path, which
-from orquesta_registro import RAZON_DE_BLOQUEO, SUFIJO_APARTE, config_value, env_value, list_worktrees
+from orquesta_registro import config_value, env_value, list_worktrees
 
 RAMAS_PROTEGIDAS_FIJAS = {"main", "master", "develop", "staging"}
 MINUTOS_LOCK_VENCIDO = 30
@@ -240,21 +240,8 @@ class Cleanup:
             return False
         return True
 
-    def codex_corriendo_en(self, ruta):
-        git_dir = self.git_text("rev-parse", "--absolute-git-dir", cwd=ruta)
-        if not git_dir:
-            return True
-        archivo_pid = Path(native_path(git_dir)) / "orquesta" / "codex.pid"
-        try:
-            pid = archivo_pid.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return False
-        except (OSError, UnicodeError):
-            return True
-        return bool(re.fullmatch(r"[0-9]+", pid) and pid_alive(int(pid)))
-
-    def borrar_worktree(self, ruta, rama, motivo=None, aparte=False):
-        descripcion = "separate comparison" if aparte else f"branch {rama}"
+    def borrar_worktree(self, ruta, rama, motivo=None):
+        descripcion = f"branch {rama}"
         if self.args.dry_run:
             print(f"Would remove worktree {ruta} ({descripcion})")
             self.worktrees_borrados += 1
@@ -264,8 +251,7 @@ class Cleanup:
             if result.returncode != 0:
                 self.error(f"could not unlock worktree {ruta}: {result.stderr.strip()}")
                 return
-        flags = ("--force",) if aparte else ()
-        result = self.git("worktree", "remove", *flags, "--", ruta)
+        result = self.git("worktree", "remove", "--", ruta)
         if result.returncode != 0:
             if motivo is not None and os.path.isdir(ruta):
                 self.git("worktree", "lock", "--reason", motivo, "--", ruta)
@@ -283,12 +269,6 @@ class Cleanup:
         motivo = entrada.get("locked")
         if (not os.path.isdir(ruta) or self.es_protegida(rama)
                 or same_path(ruta, self.principal)):
-            return
-        if motivo == RAZON_DE_BLOQUEO and ruta.endswith(SUFIJO_APARTE):
-            tarea = ruta[:-len(SUFIJO_APARTE)]
-            if any(same_path(tarea, worktree) for worktree in todos) or self.codex_corriendo_en(ruta):
-                return
-            self.borrar_worktree(ruta, None, motivo, aparte=True)
             return
         if not rama or "detached" in entrada or (motivo is not None and not lock_de_sesion_vencida(motivo)):
             self.informar(f"Worktree {ruta} is detached or locked. Keeping it")

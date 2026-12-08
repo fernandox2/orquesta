@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "trial": "9613e766-daaf-4a1b-a8e3-902ac421807b",
+      "provider": "codex",
+      "case": "docs-retry",
+      "split": "calibration",
+      "kind": "mechanical",
+      "budget_seconds": 100,
+      "base": "7c2111f1dd259d357d7c9790eae185e2c884f5a5",
+      "brief_hash": "281c3a663e5459e8ac4d19340b50be6e5b31aa2b4e3f8104fcb289d8dc5253b8",
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 127696,
+        "seconds": 17.174
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 60665,
+        "seconds": 12.046
+      }
+    },
+    {
+      "trial": "2e901b2e-0a73-472f-aaa0-fe4e1d7ceed5",
+      "provider": "codex",
+      "case": "typescript-group",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 100,
+      "base": "a064535874ae04239de7c1e7173c05a8b58811c4",
+      "brief_hash": "c01ae3dcb641148b1980f3fbfeb3294b8634881bca45607cfb86d66f594cd87c",
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 201114,
+        "seconds": 43.131
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 107466,
+        "seconds": 26.469
+      }
+    }
+  ],
+  "collection": {
+    "platform": "macOS arm64",
+    "cli_version": "0.174.0",
+    "purpose": "smoke"
+  }
+}

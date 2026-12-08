@@ -1,0 +1,5 @@
+{
+  "kind": "logic",
+  "brief": "Fix Unique in unique.go. Keep the first occurrence of each value in input order, including empty strings. Avoid modifying or aliasing the input. Keep expected linear time and add a regression test.",
+  "grade": ["go", "test", "./..."]
+}

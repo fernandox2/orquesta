@@ -45,11 +45,12 @@ class HandoffTests(OrquestaTestCase):
     def handoff(self, *args, cwd=None, env=None):
         return self.run_orquesta("handoff", *args, cwd=cwd or self.repo, env_extra=env)
 
-    def assert_resume(self, session, model="opus", extras=(), account=None):
+    def assert_resume(self, session, model=None, extras=(), account=None):
         call = self.fake_calls("claude")[-1]
         self.assertEqual(call["cwd"], str(self.worktree.resolve()))
         self.assertEqual(call["env"].get("CLAUDE_CONFIG_DIR"), str(account) if account else None)
-        self.assertEqual(call["argv"], ["--resume", session, "--model", model, *extras])
+        selected = ["--model", model] if model else []
+        self.assertEqual(call["argv"], ["--resume", session, *selected, *extras])
 
     def test_copies_only_latest_session_and_resumes_in_worktree(self):
         self.session(self.default, "old", 300)

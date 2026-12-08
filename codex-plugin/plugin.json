@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "orquesta-codex",
+  "version": "0.1.0",
+  "description": "Codex task routing, repository verification, independent code reviews, and local usage metrics.",
+  "author": {"name": "fernandox2"},
+  "homepage": "https://github.com/fernandox2/orquesta",
+  "repository": "https://github.com/fernandox2/orquesta",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Orquesta for Codex",
+        "shortDescription": "Verify and measure code tasks",
+        "longDescription": "Route development tasks across Codex models, verify the resulting code, and measure total tokens and time.",
+        "developerName": "fernandox2",
+        "category": "Productivity",
+        "capabilities": ["Interactive"],
+        "defaultPrompt": "Use Orquesta to route and verify this code change."
+      }
+    }
+  }
+}

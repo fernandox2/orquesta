@@ -1,0 +1,5 @@
+{
+  "kind": "logic",
+  "brief": "Fix groupCounts in counts.ts. Count each string by its exact value, including empty strings and JavaScript prototype property names. Return a Record<string, number>. Keep the input intact and add a regression test.",
+  "grade": ["node", "--test", "counts.test.mts", "acceptance.test.mts"]
+}

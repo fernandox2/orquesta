@@ -13,7 +13,6 @@ from support import IS_WINDOWS, OrquestaTestCase, wait_until, write_file
 import cmd_clean
 from cmd_clean import preparar_rutas_de_estado
 from orquesta_platform import WorktreeRestoreError, popen_group, terminate_tree, which
-from orquesta_registro import RAZON_DE_BLOQUEO
 from orquesta_transcripciones import project_slug
 
 
@@ -111,15 +110,11 @@ class CleanTests(OrquestaTestCase):
             for fields in (block.split("\0") for block in listing.split("\0\0"))
         )
 
-    def apart(self, name, reason=RAZON_DE_BLOQUEO):
+    def apart(self, name, reason="orquesta-comparacion"):
         path = self.trees / (name + "--codex")
         self.git("worktree", "add", "-q", "--detach", str(path), "main", cwd=self.repo)
         self.lock_worktree(path, reason)
         return path
-
-    def codex_pid(self, path, pid):
-        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=path))
-        write_file(git_dir / "orquesta" / "codex.pid", f"{pid}\n")
 
     def child(self, cwd):
         marker = Path(self.tmp) / "child-ready"
@@ -365,35 +360,13 @@ class CleanTests(OrquestaTestCase):
             self.assertTrue(self.branch_exists(path.name.replace(" ", "-")))
             self.assertTrue(self.is_locked(path))
 
-    def test_comparison_orphan_dry_run_and_other_lock(self):
-        orphan = self.apart("orphan")
-        external = self.apart("external", "external disk")
-        dirty = self.apart("dirty")
-        write_file(dirty / "untracked.txt", "keep\n")
-        dry_run = self.clean("--dry-run")
-        self.assertIn(f"Would remove worktree {orphan.as_posix()}", dry_run.stdout)
-        self.assertTrue(orphan.exists())
-        self.assertTrue(self.is_locked(orphan))
-        result = self.clean()
-        self.assertFalse(orphan.exists())
-        self.assertTrue(external.exists())
-        self.assertFalse(dirty.exists())
-        self.assertIn(f"Removed worktree {orphan.as_posix()}", result.stdout)
-        self.assertIn("Cleanup: 2 worktrees", result.stdout)
-
-    @skipIf(IS_WINDOWS, "exercises the POSIX cwd snapshot for a comparison")
-    def test_orphan_cleanup_uses_the_codex_pid_even_when_cwd_is_busy_or_unknown(self):
-        for usage in ("busy", "unknown"):
-            with self.subTest(usage=usage):
-                orphan = self.apart(usage)
-                write_file(orphan / "untracked.txt", "comparison output\n")
-                key = "ORQUESTA_TEST_BUSY" if usage == "busy" else "ORQUESTA_TEST_USAGE_UNKNOWN"
-                self.env[key] = str(orphan)
-                try:
-                    self.clean()
-                    self.assertFalse(orphan.exists())
-                finally:
-                    del self.env[key]
+    def test_legacy_comparison_worktrees_keep_their_pending_changes(self):
+        comparison = self.apart("orphan")
+        write_file(comparison / "untracked.txt", "pending work\n")
+        self.clean("--dry-run")
+        self.clean()
+        self.assertEqual((comparison / "untracked.txt").read_text(encoding="utf-8"), "pending work\n")
+        self.assertTrue(self.is_locked(comparison))
 
     def test_commands_fall_back_when_git_rejects_nul_worktree_listing(self):
         merged = self.worktree("legacy merged", merged=True)
@@ -442,24 +415,6 @@ class CleanTests(OrquestaTestCase):
         finally:
             os.chdir(old_cwd)
         self.assertTrue(tree.is_dir())
-
-    def test_comparison_task_live_and_codex_pid_then_death(self):
-        parent = self.worktree("existing task")
-        pair = self.apart("existing task")
-        running = self.apart("running")
-        invalid_pid = self.apart("dead")
-        child = self.child(self.repo)
-        self.codex_pid(running, child.pid)
-        self.codex_pid(invalid_pid, 2147483647)
-        self.clean()
-        self.assertTrue(parent.exists())
-        self.assertTrue(pair.exists())
-        self.assertTrue(self.is_locked(pair))
-        self.assertTrue(running.exists())
-        self.assertFalse(invalid_pid.exists())
-        self.stop_child(child)
-        self.clean()
-        self.assertFalse(running.exists())
 
     def test_usage_and_no_origin_and_quiet(self):
         for args in (("--unknown",), ("--every",), ("--every", "1.5"), ("--every", "-1")):
