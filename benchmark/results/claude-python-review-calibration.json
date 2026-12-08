@@ -1,0 +1,969 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "trial": "152d5900-5f0d-41ea-a9f9-343d0822ef28",
+      "provider": "claude",
+      "case": "python-page",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 100,
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "brief_hash": "69b314fe207e032aa895b8515d25f54491b4c2256e54779d4c336ce69b76dddc",
+      "order": [
+        "baseline",
+        "workflow",
+        "variant"
+      ],
+      "max_retries": 1,
+      "revision": "5c47d962e8170a10522029bbbda3eae0b351ec17",
+      "cli_version": "2.1.339 (Claude Code)",
+      "settings": {
+        "implement": {
+          "model": "claude-sonnet-5-5",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 41780,
+        "seconds": 13.793,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 13.519,
+            "session": "c948abe6-c11a-45d4-a447-e3b22b2cae5c",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32724,
+              "output": 1580,
+              "cache_write": 7468
+            },
+            "native_turns": 7
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.039
+        },
+        "change": {
+          "tree": "23c3845fc15973d1a06f65ab04e1fb38401bdaeb",
+          "patch_sha256": "47678767772e7712853481a6462b115c03342618480e67234dfb5fe7a3e555b7",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..fd9914d 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,5 @@\n def paginate(items, page, size):\n-    start = page * size\n+    if any(type(value) is not int or value < 1 for value in (page, size)):\n+        raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..fb93374 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,14 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for value in (0, -1, 1.5, \"1\", None, True):\n+            for page, size in ((value, 2), (1, value)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "712977b70b1f4cf97707acfe20120269327c0435dde0e50ed1bdb096df628afc",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.048,
+                "status": "pass"
+              }
+            ],
+            "status": "pass"
+          }
+        },
+        "settings_match": true
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 78983,
+        "seconds": 22.094,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.544,
+            "session": "cb40f118-4dfc-4e1d-9997-ca39ca6ee983",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32931,
+              "output": 1536,
+              "cache_write": 7537
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 9.209,
+            "session": "d4a85ebb-67fb-445d-8c5f-0fb822da88b7",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 3,
+            "usage": {
+              "input": 6,
+              "cached": 26857,
+              "output": 632,
+              "cache_write": 9476
+            },
+            "native_turns": 4
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.04
+        },
+        "change": {
+          "tree": "7a57e5e207d7ca6ae0e25aac8fa4277df61ae128",
+          "patch_sha256": "d557fe24677300f6169bc1970d37185aca83aed9c6f7ecd6af8cd0aca7125436",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..9e686c9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..c72a7eb 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,16 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2], 2, 2), [])\n+        self.assertEqual(paginate([], 1, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for value in (0, -1, 1.5, 1.0, \"1\", None, True):\n+            for page, size in ((value, 2), (1, value)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "b7a8a21ea9c0f537daab1e2025d7f9e717409d681d94a4b32b106aff132885a4",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.036,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "b7a8a21ea9c0f537daab1e2025d7f9e717409d681d94a4b32b106aff132885a4",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "d4a85ebb-67fb-445d-8c5f-0fb822da88b7",
+              "task": "01656b09-4025-4b0a-a2db-6255f475c72f",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "variant": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 51956,
+        "seconds": 25.497,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 14.407,
+            "session": "7068be91-39fb-474d-bd37-50d393660ee0",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32922,
+              "output": 1771,
+              "cache_write": 7748
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 10.717,
+            "session": "f792e65b-8ade-42d4-8dc3-0efac8cfcb93",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "usage": {
+              "input": 2,
+              "cached": 658,
+              "output": 877,
+              "cache_write": 7970
+            },
+            "native_turns": 1
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.037
+        },
+        "change": {
+          "tree": "5ba9290a0ba3c51877b24d41af9b565d35a054bb",
+          "patch_sha256": "500e046eb7954499da1a186fccbac4eb473fadfee3990a5d078b236e8fc68585",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..9e686c9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..4e4073a 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,15 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2, 3], 3, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for value in (0, -1, 1.5, 1.0, \"1\", None, True):\n+            for page, size in ((value, 2), (1, value)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "eac07b3cf39b42e2c37c3487440609084636cd696a870298e5547dcc6d9df3d4",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.034,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "eac07b3cf39b42e2c37c3487440609084636cd696a870298e5547dcc6d9df3d4",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "f792e65b-8ade-42d4-8dc3-0efac8cfcb93",
+              "task": "429a8c10-c0d1-454f-9289-81489f9dd192",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "compact"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "experiment": "compact",
+      "fixture_tree": "2e2b444da81f9605554ddbcdbb57e20e61a2f6c0"
+    },
+    {
+      "trial": "c94023d3-26b0-47a8-a303-a63fe1e357f0",
+      "provider": "claude",
+      "case": "python-page",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 100,
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "brief_hash": "69b314fe207e032aa895b8515d25f54491b4c2256e54779d4c336ce69b76dddc",
+      "order": [
+        "workflow",
+        "variant",
+        "baseline"
+      ],
+      "max_retries": 1,
+      "revision": "5c47d962e8170a10522029bbbda3eae0b351ec17",
+      "cli_version": "2.1.339 (Claude Code)",
+      "settings": {
+        "implement": {
+          "model": "claude-sonnet-5-5",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 65866,
+        "seconds": 20.481,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.753,
+            "session": "fced9f7c-58fb-4b17-968d-49778bfc49fe",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32931,
+              "output": 1563,
+              "cache_write": 7569
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 7.389,
+            "session": "d3e98d04-044e-4212-928a-cb057ca49bd6",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 2,
+            "usage": {
+              "input": 4,
+              "cached": 14343,
+              "output": 507,
+              "cache_write": 8941
+            },
+            "native_turns": 3
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.04
+        },
+        "change": {
+          "tree": "0815e0e41a49a10bd182df591e8efca6855d4ccc",
+          "patch_sha256": "3ea9bb6a8da1c1784a24c0c167e611f33b535e05916015aab47dd1ec15fde19d",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..fd9914d 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,5 @@\n def paginate(items, page, size):\n-    start = page * size\n+    if any(type(value) is not int or value < 1 for value in (page, size)):\n+        raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..ff4f0c0 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,16 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2, 3, 4], 3, 2), [])\n+        self.assertEqual(paginate([], 1, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for value in (0, -1, 1.5, 2.0, \"1\", None, True):\n+            for page, size in ((value, 2), (1, value)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "cea6d4ac4d500d2820d54150e8f6c41c68a0381ad26d557db08af982a4e7feaa",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.035,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "cea6d4ac4d500d2820d54150e8f6c41c68a0381ad26d557db08af982a4e7feaa",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "d3e98d04-044e-4212-928a-cb057ca49bd6",
+              "task": "651936ca-2521-48a3-9f26-ffb2d6eccb31",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "variant": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 89762,
+        "seconds": 43.337,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 14.14,
+            "session": "891bb658-3e05-4d99-9f48-de7b67b9ce76",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32922,
+              "output": 1703,
+              "cache_write": 7688
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 20.624,
+            "session": "879c5362-75b4-4a05-8789-862f84d7afa4",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "usage": {
+              "input": 2,
+              "cached": 658,
+              "output": 2345,
+              "cache_write": 7979
+            },
+            "native_turns": 1
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 8.17,
+            "session": "3163460c-e7a2-4e69-b5cb-a1a7a7eabeaa",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 3,
+            "usage": {
+              "input": 6,
+              "cached": 26670,
+              "output": 481,
+              "cache_write": 9300
+            },
+            "native_turns": 4
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.039
+        },
+        "change": {
+          "tree": "a028f4a204f1a90280228812e9fac8639a1c2247",
+          "patch_sha256": "8f0f8322c1502e4c56ca07c90625e6e4b0d2cd12ca54f0d06b42155c8a7b3680",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..f55a4a5 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..6af0b54 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,15 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2, 3], 3, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for invalid in (0, -1, 1.5, 1.0, \"1\", None, True, False):\n+            for page, size in ((invalid, 2), (1, invalid)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "190a5318ce5d8e942a1b8c53cb9621d208123ec86aacc639065a02c5c44f2a2f",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.035,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "190a5318ce5d8e942a1b8c53cb9621d208123ec86aacc639065a02c5c44f2a2f",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "3163460c-e7a2-4e69-b5cb-a1a7a7eabeaa",
+              "task": "2a5af671-14a4-46e8-9eb9-678216e13fba",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full-fallback"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 41621,
+        "seconds": 12.784,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.516,
+            "session": "44ddd452-dc6e-4ab1-b47b-3b1c2349a92c",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32688,
+              "output": 1479,
+              "cache_write": 7446
+            },
+            "native_turns": 7
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.038
+        },
+        "change": {
+          "tree": "c08d3c3a9c49998cdb12f2f5e827c6621b3dae48",
+          "patch_sha256": "556a1e262be63004a7bc7811e84dc1db046d737570a6f9f691b9a89ef815e75a",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..9e686c9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..1cac70d 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,14 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for invalid in (0, -1, 1.5, \"1\", None, True):\n+            for page, size in ((invalid, 2), (1, invalid)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "0b985ad1576367f9b503cded8815d689d1a59185eb8324c63815de15453c93e3",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.034,
+                "status": "pass"
+              }
+            ],
+            "status": "pass"
+          }
+        },
+        "settings_match": true
+      },
+      "experiment": "compact",
+      "fixture_tree": "2e2b444da81f9605554ddbcdbb57e20e61a2f6c0"
+    },
+    {
+      "trial": "f113f2d6-64c3-46eb-886c-499235e2882d",
+      "provider": "claude",
+      "case": "python-page",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 100,
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "brief_hash": "69b314fe207e032aa895b8515d25f54491b4c2256e54779d4c336ce69b76dddc",
+      "order": [
+        "variant",
+        "baseline",
+        "workflow"
+      ],
+      "max_retries": 1,
+      "revision": "5c47d962e8170a10522029bbbda3eae0b351ec17",
+      "cli_version": "2.1.339 (Claude Code)",
+      "settings": {
+        "implement": {
+          "model": "claude-sonnet-5-5",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "variant": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 74987,
+        "seconds": 30.384,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 13.766,
+            "session": "34f4c169-aa3a-438d-b19d-30fb1f4d14bb",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32913,
+              "output": 1648,
+              "cache_write": 7636
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 9.891,
+            "session": "859259ba-f4e6-4ff7-af4b-4ae1b393c789",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "usage": {
+              "input": 2,
+              "cached": 658,
+              "output": 917,
+              "cache_write": 7998
+            },
+            "native_turns": 1
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 6.302,
+            "session": "c07cea68-ceaf-4f4f-be57-454efca532be",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 2,
+            "usage": {
+              "input": 4,
+              "cached": 14352,
+              "output": 385,
+              "cache_write": 8466
+            },
+            "native_turns": 2
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.038
+        },
+        "change": {
+          "tree": "918d5a4bf65837c6bd29f7bd57a96ad388f1151a",
+          "patch_sha256": "74a3158ca43cbe95985619eb2d1da873ee7fed090c3b7830d4dc8681b4203c7e",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..9e686c9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..5e3e7e0 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,16 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_are_one_based(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2], 2, 2), [])\n+        self.assertEqual(paginate([], 1, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for invalid in (0, -1, 1.5, 1.0, \"1\", None, True):\n+            for page, size in ((invalid, 2), (1, invalid)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "2a011b81a527d0798a4bbb742a0acd44fe49940683704c6bccc1d061bb095c39",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.038,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "2a011b81a527d0798a4bbb742a0acd44fe49940683704c6bccc1d061bb095c39",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "c07cea68-ceaf-4f4f-be57-454efca532be",
+              "task": "ed9ccfa0-8576-419e-b268-794c787f1dc3",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full-fallback"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 41177,
+        "seconds": 12.678,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.41,
+            "session": "61064f00-b315-4abf-9a61-d169d39f02c7",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32512,
+              "output": 1394,
+              "cache_write": 7263
+            },
+            "native_turns": 6
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.039
+        },
+        "change": {
+          "tree": "e997a6aa5fb463a52c88996d2fa015e728dc2487",
+          "patch_sha256": "d71266cefe3391004b8ba5fef53338d7f7da4199ad1df268319ec9dd9fe1442e",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..fd9914d 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,5 @@\n def paginate(items, page, size):\n-    start = page * size\n+    if any(type(value) is not int or value < 1 for value in (page, size)):\n+        raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..0bacc7d 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -4,5 +4,17 @@ from pages import paginate\n \n \n class PageTests(unittest.TestCase):\n+    def test_first_page_is_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for invalid in (0, -1, 1.5, \"1\", None, True):\n+            with self.subTest(invalid=invalid):\n+                with self.assertRaises(ValueError):\n+                    paginate([1, 2], invalid, 2)\n+                with self.assertRaises(ValueError):\n+                    paginate([1, 2], 1, invalid)\n+\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "a3deb6298fa65438ea7efab476873aa23a087e369272bac7bee96a9cf2f9574b",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.035,
+                "status": "pass"
+              }
+            ],
+            "status": "pass"
+          }
+        },
+        "settings_match": true
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "tokens": 79228,
+        "seconds": 24.166,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 14.032,
+            "session": "24c827dd-a1dc-496a-81c3-8480e3199c89",
+            "requested_model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 4,
+            "usage": {
+              "input": 8,
+              "cached": 32922,
+              "output": 1678,
+              "cache_write": 7651
+            },
+            "native_turns": 7
+          },
+          {
+            "stage": "review",
+            "status": "passed",
+            "seconds": 9.788,
+            "session": "1c3ec11c-4704-432c-ac15-c8578b1d2274",
+            "requested_model": "claude-opus-5-5",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 3,
+            "usage": {
+              "input": 6,
+              "cached": 26711,
+              "output": 710,
+              "cache_write": 9542
+            },
+            "native_turns": 4
+          }
+        ],
+        "retries": 0,
+        "status": "accepted",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.038
+        },
+        "change": {
+          "tree": "31f1dc2c16c86b98872884760734cbbec06fd82e",
+          "patch_sha256": "49beba1bfb4a313307f2e84f70cc357c50ab106bbc7535e2cc79bd82078b38fe",
+          "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..9e686c9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,6 @@\n def paginate(items, page, size):\n-    start = page * size\n+    for value in (page, size):\n+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:\n+            raise ValueError(\"page and size must be positive integers\")\n+    start = (page - 1) * size\n     return items[start:start + size]\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..7bc6170 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -6,3 +6,15 @@ from pages import paginate\n class PageTests(unittest.TestCase):\n     def test_page_past_end(self):\n         self.assertEqual(paginate([1, 2], 5, 2), [])\n+\n+    def test_pages_start_at_one(self):\n+        self.assertEqual(paginate([1, 2, 3], 1, 2), [1, 2])\n+        self.assertEqual(paginate([1, 2, 3], 2, 2), [3])\n+        self.assertEqual(paginate([1, 2], 2, 2), [])\n+\n+    def test_rejects_non_positive_integers(self):\n+        for value in (0, -1, 1.5, 2.0, \"1\", None, True):\n+            for page, size in ((value, 2), (1, value)):\n+                with self.subTest(page=page, size=size):\n+                    with self.assertRaises(ValueError):\n+                        paginate([1, 2], page, size)\n",
+          "verification": {
+            "version": 1,
+            "risk": "logic",
+            "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+            "fingerprint": "1bbae36a6accd7394cae144e1ad68c9a4f52c5b5e8cd726b03b4ec4bfbed5aa8",
+            "paths": [
+              "pages.py",
+              "test_pages.py"
+            ],
+            "untracked": [],
+            "checks": [
+              {
+                "id": "git-diff",
+                "status": "pass",
+                "seconds": 0
+              },
+              {
+                "id": "unit",
+                "exit_code": 0,
+                "seconds": 0.034,
+                "status": "pass"
+              },
+              {
+                "id": "independent-review",
+                "status": "pass",
+                "reviewer": "claude-opus-5-5",
+                "findings": 0
+              }
+            ],
+            "status": "pass",
+            "review": {
+              "version": 1,
+              "fingerprint": "1bbae36a6accd7394cae144e1ad68c9a4f52c5b5e8cd726b03b4ec4bfbed5aa8",
+              "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "risk": "logic",
+              "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+              "provider": "claude",
+              "session": "1c3ec11c-4704-432c-ac15-c8578b1d2274",
+              "task": "8dec995e-de23-4203-89e7-06df6ec62370",
+              "model": "claude-opus-5-5",
+              "blocking": [],
+              "mode": "full"
+            }
+          }
+        },
+        "settings_match": true
+      },
+      "experiment": "compact",
+      "fixture_tree": "2e2b444da81f9605554ddbcdbb57e20e61a2f6c0"
+    }
+  ],
+  "collection": {
+    "purpose": "review-only calibration",
+    "rounds_source": "Claude session assistant request IDs"
+  }
+}

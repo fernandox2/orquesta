@@ -1,7 +1,9 @@
 import os
 import re
+import subprocess
 import time
 from datetime import datetime
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 
@@ -27,11 +29,25 @@ def valid_model(model):
     return bool(re.fullmatch(r"(?:gpt-[a-zA-Z0-9][a-zA-Z0-9_.-]*|o[134](?:-[a-zA-Z0-9_.-]+)?)", model))
 
 
+@lru_cache(maxsize=1)
 def catalog():
+    path = home() / "models_cache.json"
+    data = {}
+    fresh = False
     try:
-        data = json_object((home() / "models_cache.json").read_bytes())
+        data = json_object(path.read_bytes())
+        fresh = time.time() - path.stat().st_mtime <= 300
     except OSError:
-        return []
+        pass
+    if not fresh:
+        executable = which("codex")
+        if executable:
+            try:
+                result = subprocess.run([executable, "debug", "models"], capture_output=True, check=True,
+                                        stdin=subprocess.DEVNULL, timeout=8)
+                data = json_object(result.stdout) or data
+            except (OSError, subprocess.SubprocessError):
+                pass
     cached = data.get("models")
     return [item for item in cached if isinstance(item, dict) and item.get("visibility") == "list"
             and isinstance(item.get("slug"), str) and valid_model(item["slug"])] if isinstance(cached, list) else []
@@ -247,13 +263,10 @@ def run(root, role, assignment, instructions, brief, timeout):
         elif event_type in ("error", "turn.failed"):
             error = event.get("message") or object_or_empty(event.get("error")).get("message") or error
     message = str(error or (errors if code else "")).strip()[-700:]
-    model_unavailable = "model_not_found" in message or bool(
-        model and model in message and "model is not supported" in message
-    )
     rollout = next((path for path in islice(recent_sessions(home()), 64)
                     if session and path.stem.endswith("-" + session)), None) if isinstance(session, str) else None
     observed = session_usage(rollout, 0, 0)
     return {"code": code or (0 if completed else 1), "session": session, "usage": usage or observed.get("usage", {}),
             "model": observed.get("model") or model, "observed_model": observed.get("model"),
-            "observed_effort": observed.get("observed_effort"), "rounds": observed.get("rounds") or (1 if completed else None),
-            "text": answer, "error": message, "model_unavailable": model_unavailable}
+            "observed_effort": observed.get("observed_effort"), "rounds": None,
+            "native_turns": observed.get("rounds") or (1 if completed else None), "text": answer, "error": message}

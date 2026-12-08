@@ -21,7 +21,8 @@ from pathlib import Path
 import uuid
 
 brief = sys.stdin.read()
-role = ARGV[ARGV.index("--append-system-prompt") + 1]
+prompt_option = "--system-prompt" if "--system-prompt" in ARGV else "--append-system-prompt"
+role = ARGV[ARGV.index(prompt_option) + 1]
 usage = {"input_tokens": 70, "cache_read_input_tokens": 20,
          "cache_creation_input_tokens": 5, "output_tokens": 15}
 model = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "current"
@@ -42,6 +43,9 @@ if "Independently review" in role:
         content["needs_full_review"] = bool(os.environ.get("ORQUESTA_TEST_NEEDS_CONTEXT"))
         result = json.dumps(content)
 elif "Implement" in role:
+    if os.environ.get("ORQUESTA_TEST_FOCUS"):
+        assert "Start with these files" in brief and '"code.py"' in brief
+        assert "Orquesta will run the listed project checks" in brief
     Path("code.py").write_bytes(b"ANSWER = 42\n")
     if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
         Path("new.py").write_bytes(b"NEW = True\n")
@@ -110,6 +114,10 @@ class WorkflowTests(OrquestaTestCase):
         subprocess.run([sys.executable, str(Path(ROOT) / "scripts" / "build_codex.py"), "--output", str(package)],
                        check=True, capture_output=True)
         self.plugin_root = str(package / "orquesta-codex")
+        models = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+        write_file(Path(self.env["CODEX_HOME"]) / "models_cache.json", json.dumps({
+            "models": [{"slug": model, "visibility": "list"} for model in models],
+        }))
 
     def claude_quota(self, used, age=0):
         now = time.time()
@@ -248,13 +256,19 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["review"]["base"], self.start)
         row, = self.payload("metrics", "report", "--json")["tasks"]
         implement, review = row["attempts"]
-        self.assertEqual((review["role"], review["requested_model"], review["observed_model"], review["rounds"]),
+        self.assertEqual((review["role"], review["requested_model"], review["observed_model"], review["native_turns"]),
                          ("review-compact", "opus", "opus", 1))
         self.assertNotEqual(review["session"], implement["session"])
         write_file(self.root / "code.py", "ANSWER = 0\n")
         same = self.payload("run", "--variant", "compact", "--json", input="Fix it", status=1,
                             env_extra={"ORQUESTA_TEST_SESSION": "shared"})
         self.assertIn("separate session", same["error"])
+
+    def test_focused_implementation_passes_git_paths_to_the_same_implementer(self):
+        result = self.payload("run", "--variant", "focused", "--json", input="Fix code.py",
+                              env_extra={"ORQUESTA_TEST_FOCUS": "1"})
+        self.assertEqual(result["verification"]["review"]["mode"], "compact")
+        self.assertEqual(result["route"]["selected"]["implement"], {"model": "sonnet", "effort": "medium"})
 
     def test_compact_review_escalates_and_reuses_the_full_review_for_high_risk_or_new_files(self):
         for flags, env, expected in (
@@ -273,7 +287,7 @@ class WorkflowTests(OrquestaTestCase):
         data.mkdir(exist_ok=True)
         with sqlite3.connect(data / ledger.DB_NAME) as db:
             db.executescript(ledger.SCHEMA.replace(
-                ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER", "",
+                ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER", "",
             ))
             db.execute("INSERT INTO tasks VALUES ('old', 'claude', 'repo', NULL, 'logic', NULL, 'workflow', "
                        "'root', 1, 2, 'accepted', 1, 1, NULL, NULL, 0)")

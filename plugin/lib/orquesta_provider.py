@@ -1,18 +1,22 @@
+import ast
+import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
+import orquesta_policy as policy
 from orquesta_cuenta import cuenta_actual, leer_cuota, ventanas_de_claude
 from orquesta_platform import which
 from orquesta_policy import WorkflowError, number
 from orquesta_registro import config_value
-from orquesta_transcripciones import marca_de_tiempo
+from orquesta_transcripciones import marca_de_tiempo, project_directory
 from orquesta_usage import account_key, events, json_object, object_or_empty, process_output, token, valid_window
 
 NAME = "claude"
 PIN_KEY = "orquesta.claudeModel"
-REVIEW_VARIANTS = ("full", "compact")
+REVIEW_VARIANTS = ("full", "compact", "focused")
 USAGE_KEYS = {
     "input": "input_tokens",
     "cached": "cache_read_input_tokens",
@@ -54,6 +58,44 @@ def effort(kind, role):
     return "high" if kind == "critical" else "medium"
 
 
+def implementation_context(root, brief, data):
+    explicit = set(re.findall(r"[\w./-]+\.py\b", brief))
+    if not explicit:
+        return ""
+    paths = [Path(path) for path in policy.split_paths(policy.git(root, "ls-files", "-z", "--", "*.py"))]
+    sources = {path for path in paths if path.as_posix() in explicit}
+    for name in explicit:
+        matches = [path for path in paths if path.name == name]
+        if len(matches) == 1:
+            sources.add(matches[0])
+    if not 1 <= len(sources) <= 4:
+        return ""
+    test_names = {name for path in sources for name in (f"test_{path.stem}.py", f"{path.stem}_test.py")}
+    related = {path for path in paths if path.name in test_names}
+    if len(related) > 6:
+        related = set()
+    relevant = sorted(sources | related)
+    files = []
+    for path in relevant:
+        file = root / path
+        symbols = []
+        try:
+            if file.is_file() and not file.is_symlink() and file.stat().st_size < 64 * 1024:
+                tree = ast.parse(file.read_bytes(), filename=str(path))
+                symbols = [f"{item.name}:{item.lineno}" for item in ast.walk(tree)
+                           if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))][:8]
+        except (SyntaxError, OSError, ValueError, RecursionError):
+            pass
+        files.append({"path": path.as_posix(), "symbols": symbols})
+    checks = [{"id": item["id"], "command": item["command"], "cwd": item.get("cwd", ".")}
+              for item in policy.selected(data.get("checks", []), [p.as_posix() for p in relevant], "logic")]
+    return (
+        "\n\nStart with these files. Read the relevant files together and expand only if the change needs it. "
+        "Orquesta will run the listed project checks after the edit.\n"
+        + json.dumps({"files": files, "checks": checks}, ensure_ascii=True)
+    )
+
+
 def account():
     return account_key(NAME, cuenta_actual())
 
@@ -91,6 +133,7 @@ def summarize_usage(rows):
 def session_usage(path, cursor, started):
     seen = {}
     models_seen = set()
+    effort_seen = set()
     if not path:
         return {}
     transcript = Path(path)
@@ -111,21 +154,26 @@ def session_usage(path, cursor, started):
             if not isinstance(identity, str) or not isinstance(model, str) or not usage:
                 return {}
             models_seen.add(model)
+            level = event.get("perTurnEffort") or event.get("effort")
+            if isinstance(level, str) and level:
+                effort_seen.add(level)
             previous = seen.get(identity, usage)
             seen[identity] = {key: max(previous[key], value) for key, value in usage.items()}
     return {"usage": summarize_usage(seen.values()), "model": ", ".join(sorted(models_seen)) or None,
-            "rounds": len(seen) or None}
+            "rounds": len(seen) or None, "observed_effort": ", ".join(sorted(effort_seen)) or None}
 
 
 def run(root, role, assignment, instructions, brief, timeout):
     executable = which("claude")
     if not executable:
         raise WorkflowError("Claude Code is not installed")
-    readonly = role in ("query", "explore", "review", "review-compact")
-    tools = "" if role == "review-compact" else ("Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write")
+    compact = role == "review-compact"
+    readonly = compact or role in ("query", "explore", "review")
+    tools = "" if compact else ("Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write")
+    session = str(uuid.uuid4())
     argv = [executable, "-p", "--output-format", "json", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--tools", tools, "--permission-mode", "plan" if readonly else "acceptEdits",
-            "--append-system-prompt", instructions]
+            "--session-id", session, "--system-prompt" if compact else "--append-system-prompt", instructions]
     if assignment["model"]:
         argv.extend(["--model", assignment["model"]])
     env = {**os.environ, "ORQUESTA_MANAGED": "1"}
@@ -133,23 +181,27 @@ def run(root, role, assignment, instructions, brief, timeout):
         env["CLAUDE_CODE_EFFORT_LEVEL"] = assignment["effort"]
         argv.extend(["--effort", assignment["effort"], "--disable-slash-commands"])
     env.pop("CLAUDECODE", None)
+    started = time.time()
     code, output, errors = process_output(argv, root, brief, timeout, env)
     data = json_object(output)
     usage = claude_usage(data.get("usage"))
     models_used = object_or_empty(data.get("modelUsage"))
-    observed_model = ", ".join(sorted(models_used)) or None
-    rounds = data.get("num_turns")
-    effort_level = data.get("effort")
+    try:
+        transcript = Path(project_directory(cuenta_actual(), root)) / f"{session}.jsonl"
+        observed = session_usage(transcript, 0, started)
+    except OSError:
+        observed = {}
+    observed_model = ", ".join(sorted(models_used)) or observed.get("model")
+    native_turns = data.get("num_turns")
     cost = data.get("total_cost_usd")
     result = data.get("result") if isinstance(data.get("result"), str) else ""
-    error_text = (result + "\n" + errors).lower()
     return {
         "code": code or (1 if not data or data.get("is_error") or data.get("subtype") != "success" else 0),
         "text": result,
         "error": (errors or output).strip()[-700:] if not data and code else "",
         "usage": usage, "model": observed_model, "observed_model": observed_model,
-        "rounds": rounds if token(rounds) else None,
-        "observed_effort": effort_level if isinstance(effort_level, str) else None,
-        "session": data.get("session_id"), "api_usd": cost if number(cost) and cost >= 0 else None,
-        "model_unavailable": bool((code or data.get("is_error")) and "not_found_error" in error_text and "model" in error_text),
+        "rounds": observed.get("rounds"), "native_turns": native_turns if token(native_turns) else None,
+        "observed_effort": observed.get("observed_effort"),
+        "session": data.get("session_id") or (session if observed.get("rounds") else None),
+        "api_usd": cost if number(cost) and cost >= 0 else None,
     }

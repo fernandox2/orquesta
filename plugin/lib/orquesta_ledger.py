@@ -14,6 +14,7 @@ from orquesta_registro import directorio_de_datos, resolve_data_dir
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
 ATTEMPT_COLUMNS = {
     "requested_model": "TEXT", "observed_model": "TEXT", "observed_effort": "TEXT", "rounds": "INTEGER",
+    "native_turns": "INTEGER",
 }
 FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
 DB_NAME = "workflows.sqlite3"
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
     session TEXT, model TEXT, effort TEXT, usage TEXT,
     api_usd REAL, billed_usd REAL,
-    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER
+    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER
 );
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
@@ -137,11 +138,12 @@ def end_attempt(identifier, result, seconds, status):
     with connect() as db, db:
         db.execute(
             """UPDATE attempts SET session=?, model=coalesce(?, model), usage=?, duration=?,
-                   api_usd=?, billed_usd=?, status=?, observed_model=?, observed_effort=?, rounds=?
+                   api_usd=?, billed_usd=?, status=?, observed_model=?, observed_effort=?, rounds=?, native_turns=?
                WHERE id=? AND status='open'""",
             (result.get("session"), result.get("model"), json.dumps(result.get("usage", UNKNOWN)),
              seconds, result.get("api_usd"), result.get("billed_usd"), status,
-             result.get("observed_model"), result.get("observed_effort"), result.get("rounds"), identifier),
+             result.get("observed_model"), result.get("observed_effort"), result.get("rounds"),
+             result.get("native_turns"), identifier),
         )
 
 
@@ -274,7 +276,7 @@ def task_rows(provider, since=0, repo=None):
         attempts = {}
         for row in db.execute(f"""
             SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd,
-                   requested_model, observed_model, observed_effort, rounds
+                   requested_model, observed_model, observed_effort, rounds, native_turns
             FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
         """, args):
             attempt = dict(row)

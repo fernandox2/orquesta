@@ -73,6 +73,7 @@ def export_attempts(attempts):
         "session": attempt.get("session"), "requested_model": attempt.get("requested_model"),
         "model": attempt.get("observed_model"), "effort": attempt.get("effort"),
         "observed_effort": attempt.get("observed_effort"), "rounds": attempt.get("rounds"),
+        "native_turns": attempt.get("native_turns"),
         "usage": {key: attempt["usage"].get(key) for key in UNKNOWN},
     } for attempt in attempts]
 
