@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "orquesta-codex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Codex task routing, repository verification, independent code reviews, and local usage metrics.",
   "author": {"name": "fernandox2"},
   "homepage": "https://github.com/fernandox2/orquesta",

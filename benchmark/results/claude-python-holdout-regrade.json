@@ -1,0 +1,181 @@
+{
+  "replayed_patches": 45,
+  "case": "python-quantity",
+  "omitted_assertion": "reject the ASCII string \"00\"",
+  "adjusted_grader_sha256": "a4a314ba5860162106ee903061d95c9502be65e6e6cc8c11e504e0989929e614",
+  "regraded": [
+    {
+      "trial": "fdb14961-f165-4c05-8c38-789d898b807e",
+      "arm": "workflow",
+      "patch_sha256": "43729b8a4e8568b5205096092081c6786425d1ca0d18833f04c08c2126268bdb",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "fdb14961-f165-4c05-8c38-789d898b807e",
+      "arm": "variant",
+      "patch_sha256": "bc0df3f1c3e8e30687f24242a973b4cae441f1980190fa7c817b91202a99d929",
+      "original_grade": "pass",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "fdb14961-f165-4c05-8c38-789d898b807e",
+      "arm": "baseline",
+      "patch_sha256": "15bdd0c87fbafde63c1d7aa9437baaca53ffd6cca46adc363df080c009d350ec",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a5a53a7f-8ac2-4002-b82e-6294e05933bb",
+      "arm": "variant",
+      "patch_sha256": "032a174cfdcd211ab26d1da4922e88fc05600efa8b2fd410034a1d4ee9bfb9d4",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a5a53a7f-8ac2-4002-b82e-6294e05933bb",
+      "arm": "baseline",
+      "patch_sha256": "4debf879261def0cb1360ccd955eab6a797b33ab2337aa821b0dfee757e6e89e",
+      "original_grade": "pass",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a5a53a7f-8ac2-4002-b82e-6294e05933bb",
+      "arm": "workflow",
+      "patch_sha256": "287607cc2aea75cffd68b82e84a79b09d674d6737063c57c9b85b6603af699d8",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a4d2cea9-0267-4801-a928-157baccfa531",
+      "arm": "baseline",
+      "patch_sha256": "f62a1de645c297d6fbc40acb3cc54dde646fa6f5360c194a3f07dd9018b4dda5",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a4d2cea9-0267-4801-a928-157baccfa531",
+      "arm": "workflow",
+      "patch_sha256": "2c3388ad916287255debfad14d334f0bc63ee8035013b71a5af3689bccecfeb1",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    },
+    {
+      "trial": "a4d2cea9-0267-4801-a928-157baccfa531",
+      "arm": "variant",
+      "patch_sha256": "0be71e2c75c63ff0d8bb5ebca8098d128cca9a78d5d982b09acb5008233c2aed",
+      "original_grade": "fail",
+      "adjusted_grade": "pass"
+    }
+  ],
+  "experiments": [
+    {
+      "budget_seconds": 100,
+      "cli_version": "2.1.339 (Claude Code)",
+      "experiment": "compact",
+      "kind": "logic",
+      "max_retries": 1,
+      "revision": "664f5c7e938472a5423d056ff4f43d4ec745c8ef",
+      "settings": {
+        "implement": {
+          "effort": "medium",
+          "model": "claude-sonnet-5-5"
+        },
+        "review": {
+          "effort": "high",
+          "model": "claude-opus-5-5"
+        }
+      },
+      "split": "holdout",
+      "compared_to_workflow": {
+        "split": "holdout",
+        "kind": "logic",
+        "pairs": 15,
+        "distinct_cases": 5,
+        "workflow": {
+          "runs": 15,
+          "acceptance_rate": 1.0,
+          "accepted": 15,
+          "first_pass": 15,
+          "escaped_defects": 0,
+          "retries": 0,
+          "failed_attempts": 0,
+          "unknown_tokens": 0,
+          "tokens_per_accepted": 73858.33333333333,
+          "p50_seconds": 22.913,
+          "p95_seconds": 31.5
+        },
+        "variant": {
+          "runs": 15,
+          "acceptance_rate": 1.0,
+          "accepted": 15,
+          "first_pass": 15,
+          "escaped_defects": 0,
+          "retries": 0,
+          "failed_attempts": 0,
+          "unknown_tokens": 0,
+          "tokens_per_accepted": 54847.73333333333,
+          "p50_seconds": 20.088,
+          "p95_seconds": 28.178
+        },
+        "qualifies": false,
+        "token_savings_percent": 25.739275640302377,
+        "time_savings_percent": 12.329245406537769,
+        "token_savings_95_percent_interval": [
+          21.66,
+          30.32
+        ],
+        "time_savings_95_percent_interval": [
+          7.58,
+          17.29
+        ]
+      },
+      "compared_to_direct": {
+        "split": "holdout",
+        "kind": "logic",
+        "pairs": 15,
+        "distinct_cases": 5,
+        "baseline": {
+          "runs": 15,
+          "acceptance_rate": 1.0,
+          "accepted": 15,
+          "first_pass": 15,
+          "escaped_defects": 0,
+          "retries": 0,
+          "failed_attempts": 0,
+          "unknown_tokens": 0,
+          "tokens_per_accepted": 42356.333333333336,
+          "p50_seconds": 13.859,
+          "p95_seconds": 16.687
+        },
+        "variant": {
+          "runs": 15,
+          "acceptance_rate": 1.0,
+          "accepted": 15,
+          "first_pass": 15,
+          "escaped_defects": 0,
+          "retries": 0,
+          "failed_attempts": 0,
+          "unknown_tokens": 0,
+          "tokens_per_accepted": 54847.73333333333,
+          "p50_seconds": 20.088,
+          "p95_seconds": 28.178
+        },
+        "qualifies": false,
+        "token_savings_percent": -29.49122130496028,
+        "time_savings_percent": -44.945522764990265,
+        "token_savings_95_percent_interval": [
+          -47.58,
+          -17.37
+        ],
+        "time_savings_95_percent_interval": [
+          -64.98,
+          -38.76
+        ]
+      },
+      "settings_and_grading_complete": true,
+      "saving_verified": true,
+      "qualifies": false
+    }
+  ]
+}

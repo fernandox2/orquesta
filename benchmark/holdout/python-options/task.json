@@ -1,0 +1,10 @@
+{
+  "kind": "logic",
+  "brief": "Fix merge_options in options.py. Accept any two mappings and return a new shallow dict. Overrides always win, including values equal to None or False. Preserve the defaults' key order, appending new override keys in override order. Leave both inputs unchanged and add regression tests.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

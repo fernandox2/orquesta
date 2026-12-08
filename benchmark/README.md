@@ -30,6 +30,63 @@ its own results file.
 | `typescript-group` | Exact counts cover empty strings and inherited property names. |
 | `go-unique` | Deduplication preserves order and ownership of the input. |
 
+## Claude Python experiment
+
+Use Claude Code 2.1.339 for the published comparisons. Select the installed
+binary with that version on your `PATH`. Pin the two exact model IDs during
+measurement. In the plugin's regular routes, Claude resolves the family aliases
+to its current versions.
+
+```sh
+claude --version
+python3 -m unittest discover -s test -p 'test_*.py'
+bash test/evals.test.sh
+python3 scripts/benchmark.py --offline
+
+python3 scripts/benchmark.py --launcher plugin/bin/orquesta \
+  --variant compact --case python-page --runs 3 --budget 100 --retries 1 \
+  --implement-model claude-sonnet-5-5 --review-model claude-opus-5-5 \
+  --save-patches --results dist/claude-python-compact.json
+
+python3 scripts/benchmark.py --launcher plugin/bin/orquesta \
+  --variant focused --case python-page --runs 3 --budget 100 --retries 1 \
+  --implement-model claude-sonnet-5-5 --review-model claude-opus-5-5 \
+  --save-patches --results dist/claude-python-focused.json
+```
+
+The three arms start from the same Git base and rotate order. All implementation
+and retry calls use Sonnet at medium effort. The full workflow and variant use
+separate Opus sessions at high effort to review. The CLI runs the managed task
+directly. An interactive director session would add its own usage.
+
+The compact reviewer receives the requirements, patch, fingerprint and passing
+check evidence in one tool-free request. A critical, large or incomplete patch
+uses full review. A request for more context opens a full read-only review
+inside the remaining budget. Focused adds file, symbol and test hints derived
+from Git and Python syntax before editing.
+
+Freeze the chosen variant before running `--split holdout` without `--case`.
+This exercises the five reserved Python cases. Use a new results file for each
+campaign and commit the runner, launcher and fixtures ahead of each run.
+`orquesta benchmark <file> --json` reports the direct and full-workflow
+comparisons. `--release-check` applies the existing release gate.
+
+The version 1 format accepts earlier pairs and adds `variant` to matched
+comparisons. New attempts include requested and observed models, configured and
+observed effort, elapsed time, native CLI turns and the number of distinct
+Claude assistant requests in the saved session. Attempt usage records uncached
+input, cache reads, cache writes and output. Missing measurements use `null`.
+Tokens per accepted change include every attempt, including failed changes and
+retries. The reported p50 and p95 use accepted runs through required project
+checks and review. Independent grading time is recorded on each arm.
+
+Each run records its revision, fixture tree, Git base, patch digest, checks and
+review receipt. Use `--save-patches` on public fixtures to include the patch
+for replay. The [experiment report](claude-python.md) includes the measurements
+and a mutation test that replays a single boundary change.
+
+## Private pilots
+
 For a private pilot, select repositories authorized for the provider and use
 equivalent tasks in two clean worktrees. Export the trial fields described
 below and keep briefs, logs and code in the repository's approved environment.

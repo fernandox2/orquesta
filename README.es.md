@@ -6,9 +6,10 @@ Dos plugins autónomos para desarrollo. **Orquesta para Claude Code** usa modelo
 Claude. **Orquesta para Codex** usa modelos de Codex. Comparten el motor que
 elige cómo resolver una tarea y cómo verificar el cambio.
 
-Los cambios simples pueden resolverse en la sesión actual. Los cambios de lógica
-y los críticos pasan por una revisión independiente. Orquesta mide el trabajo
-completo, incluidos la coordinación, las verificaciones y los reintentos.
+Cada plugin asigna un director, un implementador y un modelo para las
+investigaciones. Los cambios de lógica y los críticos pasan por una revisión
+independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
+la revisión, los reintentos y los intentos que fallan.
 
 ## Mediciones históricas de Orquesta 2.x
 
@@ -42,7 +43,7 @@ Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de
 
 ## Requisitos
 
-- Claude Code 2.1.292 o posterior, o Codex CLI 0.174 o posterior para su plugin autónomo.
+- Claude Code 2.1.293 o posterior, o Codex CLI 0.174 o posterior para su plugin autónomo.
 - **macOS y Linux.** `git`, Python 3.8 o posterior y un shell POSIX.
 - **Windows.** Git for Windows es obligatorio. Incluye `git` y Git Bash, que ejecuta los hooks y la barra de estado. Instala Python 3.8 o posterior, disponible como `py -3`, `python` o `python3`. Puedes usar `orquesta` desde cmd, PowerShell o Git Bash.
 - Herramientas opcionales. `gh` para PR y CI, `lsof` para consultar worktrees en uso en macOS y Linux, y Docker para recursos etiquetados.
@@ -186,9 +187,23 @@ antes y después con el umbral de la política.
 | `orquesta metrics report --json` | Exporta tokens, tiempo, resultados e intentos. |
 | `orquesta benchmark <pares.json>` | Compara corridas directas y de Orquesta hechas con la misma herramienta y el mismo encargo. |
 
-Si la ruta es directa, el skill trabaja en la sesión actual. Fija un modelo con
-`--model` o con `git config orquesta.claudeModel <modelo>` y
-`git config orquesta.codexModel <modelo>` según el plugin. Selecciona
+| Rol | Claude Code | Codex |
+|---|---|---|
+| Dirección y revisión independiente | Opus | Astra |
+| Implementación | Sonnet | Sol |
+| Investigación | Haiku | Luna para texto, Terra con `--visual` |
+
+`orquesta task <nombre>` abre la sesión del director de Claude. Desde el
+paquete Codex, `orquesta start` abre el director Astra en el directorio
+actual. En una sesión existente, el modelo del director se elige en la
+aplicación. Claude resuelve los alias nativos y Codex selecciona la versión
+más alta de cada familia en el catálogo del CLI. Las etapas usan esfuerzo
+bajo para lecturas y cambios mecánicos, medio para implementar lógica y
+alto para cambios críticos y revisión independiente.
+
+El skill delega cuando la etapa requiere otro modelo. Para fijar un modelo
+en una tarea gestionada usa `--model` o la clave Git correspondiente
+`orquesta.claudeModel` u `orquesta.codexModel`. Selecciona
 `--profile time` o `--profile tokens` para priorizar tiempo o tokens.
 El perfil equilibrado usa un margen de tiempo inicial del 10 %. Con cuota
 reciente y suficiente se pueden reservar hasta dos plazas por perfil de cuenta.
@@ -254,7 +269,7 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Trabajo directo en el checkout principal, sin guardia | `git config orquesta.direct true` en el repo |
 | Cuentas que ven `orquesta quota`, `orquesta task` y `orquesta memory` | `ORQUESTA_ACCOUNTS`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
 | Modo de permisos de `orquesta task` | `ORQUESTA_PERMISSION_MODE`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |
-| Modelo de `orquesta task` | `ORQUESTA_MODEL`, o el modelo elegido en Claude |
+| Modelo de `orquesta task` | `ORQUESTA_MODEL`, con el alias `opus` de Claude por defecto |
 | Cuántos PR consultan `orquesta clean` y `orquesta tasks` | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
 | Modelos habilitados | `orquesta.claudeModels` u `orquesta.codexModels` con nombres separados por espacios |
 | Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |

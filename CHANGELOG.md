@@ -2,6 +2,13 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.2 · 2026-12-08
+
+- Claude starts Orquesta directors on the Opus alias, assigns independent review to Opus, routes edits to Sonnet, and sends investigations to Haiku.
+- The Codex 0.2.0 local preview starts directors on Astra, routes edits to Sol, and selects Luna or Terra for investigations.
+- Benchmark exports include observed model, effort, rounds, time and usage per attempt, with Git evidence for independently graded changes.
+- Claude's opt-in `compact` review and `focused` implementation variants are reproducible from the [Python benchmark report](benchmark/claude-python.md).
+
 ## 3.0.0-rc.1 · 2026-12-08
 
 Release candidate for Claude Code. The standalone Codex package is available as a local preview. Held-out evaluations govern promotion to the stable channel.

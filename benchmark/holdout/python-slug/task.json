@@ -1,0 +1,10 @@
+{
+  "kind": "logic",
+  "brief": "Add slug.py with a public slugify(title) function and use it in entry.destination so the result is '/notes/<slug>'. A slug lowercases ASCII letters and replaces each run of characters outside ASCII letters and digits with a single hyphen. Strip outer hyphens and use 'untitled' for an empty slug. Titles are strings. Add regression tests for both functions.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

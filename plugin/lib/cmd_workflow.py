@@ -29,6 +29,8 @@ def add_route(parser):
     parser.add_argument("--current-model", help="model of the current interactive session")
     parser.add_argument("--explore", action="append", default=[], metavar="QUESTION",
                         help="add an independent, read-only investigation")
+    if provider.NAME == "codex":
+        parser.add_argument("--visual", action="store_true", help="use Terra for visual investigation")
 
 
 def positive(value):
@@ -40,6 +42,9 @@ def positive(value):
 
 def parser_for(command):
     parser = argparse.ArgumentParser(prog=f"orquesta {command}", allow_abbrev=False)
+    if command == "start":
+        parser.add_argument("prompt", nargs="?")
+        return parser
     if command == "prepare":
         return parser
     if command == "track":
@@ -76,8 +81,10 @@ def parser_for(command):
         parser.add_argument("--output", type=Path, help="write verification results as JSON")
     if command == "run":
         parser.add_argument("--retries", type=int, choices=range(4), default=0)
-        parser.add_argument("--baseline", action="store_true", help="measure a single direct agent followed by the project checks")
+        parser.add_argument("--baseline", action="store_true", help="measure direct implementation and project checks")
         parser.add_argument("--budget", type=positive, help="total seconds available to agents and checks")
+        if len(provider.REVIEW_VARIANTS) > 1:
+            parser.add_argument("--variant", choices=provider.REVIEW_VARIANTS, help="opt into a benchmark variant")
     return parser
 
 
@@ -95,8 +102,8 @@ def print_report(report):
 def print_plan(decision):
     selected = decision["selected"]
     workers = []
-    for role in ("implement", "explore", "review"):
-        slot = selected[role]
+    for role, slot in (("director", decision.get("director")),
+                       *((role, selected[role]) for role in ("implement", "explore", "review"))):
         if slot:
             workers.append(f"{role} {slot['model'] or 'current/default'} ({slot['effort'] or 'default effort'})")
     print(f"{decision['provider']} · {selected['strategy']} · {' · '.join(workers)}")
@@ -130,13 +137,14 @@ def action_context(command, args):
 def decision_for(args, root, repo, base, data, attached, baseline=False):
     if len(args.explore) > 4:
         raise policy.WorkflowError("Use up to four independent investigations")
-    if baseline and (args.task or args.explore or args.retries):
-        raise policy.WorkflowError("A direct baseline uses one standalone attempt")
     kind = args.kind if args.risk == "mechanical" or args.kind == "query" else max(
         (args.kind, args.risk), key=router.KINDS.index
     )
+    visual = getattr(args, "visual", False)
+    if visual and kind != "query" and not args.explore:
+        raise policy.WorkflowError("--visual needs a query or an exploration question")
     decision = router.plan(root, repo, kind, data, args.profile, args.model, args.current_model,
-                           bool(attached), len(args.explore), baseline=baseline)
+                           bool(attached), len(args.explore), baseline=baseline, visual=visual)
     decision["base"] = base
     return decision
 
@@ -189,7 +197,7 @@ def review_command(args, root, repo, base, data, attached):
     if reviewed_route and risk == attached["kind"] and not args.model:
         chosen = reviewed_route
     else:
-        chosen = router.assignment(router.choices(root, risk, "review", pin)[0], risk, "review")
+        chosen = router.assignment(pin or provider.model_for(root, risk, "review"), risk, "review")
     task = args.task or ledger.start_task(provider.NAME, repo, root, risk, variant="review")
     windows = provider.quota()
     account = provider.account()
@@ -197,8 +205,8 @@ def review_command(args, root, repo, base, data, attached):
     status = "failed"
     try:
         with ledger.reserve(account, router.capacity(windows), 1, args.timeout + 60):
-            receipt = workflow.review_change(root, task, data, current, risk, chosen, brief, args.timeout,
-                                             args.output, pinned=bool(pin))
+            receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
+                                             lambda: args.timeout, output=args.output)
         status = "answered"
         if args.json:
             print_json(receipt)
@@ -214,22 +222,29 @@ def review_command(args, root, repo, base, data, attached):
 
 
 def run_command(args, root, repo, base, data, attached):
+    if args.baseline and (attached or args.explore or getattr(args, "variant", None) not in (None, "full")):
+        raise policy.WorkflowError("A direct baseline uses a standalone implementation")
     brief = workflow.brief_from(args.brief)
     stored = attached["route"] if attached else None
-    if stored and not args.model and not args.current_model and not args.base:
+    if stored and not args.model and not args.current_model and not args.base and not getattr(args, "visual", False):
         if args.kind != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
             raise policy.WorkflowError("Run must match the recorded kind and exploration count")
         decision = stored
     else:
         decision = decision_for(args, root, repo, base, data, attached, baseline=args.baseline)
+    variant = getattr(args, "variant", None) or "full"
+    if variant != "full":
+        decision = {**decision, "selected": {**decision["selected"], "variant": variant}}
+        decision["selected"]["signature"] = router.signature(decision["selected"])
     kind = decision["kind"]
-    task = args.task or ledger.start_task(provider.NAME, repo, root, kind, "baseline" if args.baseline else "workflow")
+    category = "baseline" if args.baseline else ("workflow" if variant == "full" else variant)
+    task = args.task or ledger.start_task(provider.NAME, repo, root, kind, category)
     ledger.decide_task(task, provider.NAME, repo, root, kind, decision)
     status = "failed"
     try:
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
-            baseline=args.baseline, budget=args.budget,
+            baseline=args.baseline, budget=args.budget, variant=variant,
         )
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
@@ -368,6 +383,8 @@ def main(command, argv):
             return cmd_metrics.main([arg for arg in argv if arg != "--legacy"])
     args = parser_for(command).parse_args(argv)
     try:
+        if command == "start":
+            return provider.start_director(Path.cwd(), args.prompt)
         if command == "prepare":
             path, created = policy.prepare(policy.repo_root())
             print(f"{'Created' if created else 'Found'} {path}. Confirm the commands for each component.")
@@ -388,8 +405,19 @@ def main(command, argv):
                         interval = group[f"{key}_savings_95_percent_interval"]
                         measured = "unknown" if value is None else f"{value:.1f}%"
                         print(f"  {label} savings {measured} · 95% interval {interval or 'unavailable'}")
+                for experiment in report["experiments"]:
+                    compared = experiment["compared_to_workflow"]
+                    print(f"{experiment['experiment']} · {experiment['split']} · {compared['pairs']} matched trials")
+                    for name, arm in (
+                        ("baseline", experiment["compared_to_direct"]["baseline"]),
+                        ("workflow", compared["workflow"]), ("variant", compared["variant"]),
+                    ):
+                        print(f"  {name} · {arm['tokens_per_accepted']} tokens per accepted change"
+                              f" · {arm['accepted']}/{arm['runs']} accepted · {arm['escaped_defects']} escaped defects"
+                              f" · {arm['retries']} retries · p50 {arm['p50_seconds']}s · p95 {arm['p95_seconds']}s")
             certified = any(group["qualifies"] for group in report["groups"])
-            if (args.certify and not certified) or (args.release_check and not report["release"]["qualifies"]):
+            release = report["release"]["qualifies"] or any(item["qualifies"] for item in report["experiments"])
+            if (args.certify and not certified) or (args.release_check and not release):
                 return 1
             return 0
         if command == "track":

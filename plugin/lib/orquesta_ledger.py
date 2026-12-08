@@ -12,6 +12,10 @@ from orquesta_policy import WorkflowError
 from orquesta_registro import directorio_de_datos, resolve_data_dir
 
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
+ATTEMPT_COLUMNS = {
+    "requested_model": "TEXT", "observed_model": "TEXT", "observed_effort": "TEXT", "rounds": "INTEGER",
+    "native_turns": "INTEGER",
+}
 FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
 DB_NAME = "workflows.sqlite3"
 SCHEMA = """
@@ -29,7 +33,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), role TEXT NOT NULL,
     started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
     session TEXT, model TEXT, effort TEXT, usage TEXT,
-    api_usd REAL, billed_usd REAL
+    api_usd REAL, billed_usd REAL,
+    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER
 );
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
@@ -60,6 +65,13 @@ def connect():
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(SCHEMA)
+        if ATTEMPT_COLUMNS.keys() - {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                existing = {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}
+                for name, sql_type in ATTEMPT_COLUMNS.items():
+                    if name not in existing:
+                        db.execute(f"ALTER TABLE attempts ADD COLUMN {name} {sql_type}")
         yield db
 
 
@@ -115,9 +127,9 @@ def start_attempt(task, role, model=None, effort=None):
     identifier = str(uuid.uuid4())
     with connect() as db, db:
         db.execute(
-            """INSERT INTO attempts (id, task, role, model, effort, started, status)
-               VALUES (?, ?, ?, ?, ?, ?, 'open')""",
-            (identifier, task, role, model, effort, time.time()),
+            """INSERT INTO attempts (id, task, role, model, requested_model, effort, started, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'open')""",
+            (identifier, task, role, model, model, effort, time.time()),
         )
     return identifier
 
@@ -126,10 +138,22 @@ def end_attempt(identifier, result, seconds, status):
     with connect() as db, db:
         db.execute(
             """UPDATE attempts SET session=?, model=coalesce(?, model), usage=?, duration=?,
-                   api_usd=?, billed_usd=?, status=? WHERE id=? AND status='open'""",
+                   api_usd=?, billed_usd=?, status=?, observed_model=?, observed_effort=?, rounds=?, native_turns=?
+               WHERE id=? AND status='open'""",
             (result.get("session"), result.get("model"), json.dumps(result.get("usage", UNKNOWN)),
-             seconds, result.get("api_usd"), result.get("billed_usd"), status, identifier),
+             seconds, result.get("api_usd"), result.get("billed_usd"), status,
+             result.get("observed_model"), result.get("observed_effort"), result.get("rounds"),
+             result.get("native_turns"), identifier),
         )
+
+
+def editor_sessions(task):
+    with connect() as db:
+        return {row["session"] for row in db.execute(
+            """SELECT session FROM tasks WHERE id=?
+               UNION SELECT session FROM attempts WHERE task=? AND role IN ('implement', 'retry')""",
+            (task, task),
+        ) if row["session"]}
 
 
 def record_check(task, provider, result):
@@ -159,10 +183,12 @@ def finish_session(row, status, event, result):
                              (status, now, row["id"]))
         if updated.rowcount == 1:
             db.execute(
-                """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage)
-                   VALUES (?, ?, 'session', ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage,
+                                         observed_model, observed_effort, rounds)
+                   VALUES (?, ?, 'session', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (str(uuid.uuid4()), row["id"], row["started"], round(now - row["started"], 3), event,
-                 row["session"], result.get("model"), json.dumps(result.get("usage", UNKNOWN))),
+                 row["session"], result.get("model"), json.dumps(result.get("usage", UNKNOWN)),
+                 result.get("model"), result.get("observed_effort"), result.get("rounds")),
             )
 
 
@@ -249,7 +275,8 @@ def task_rows(provider, since=0, repo=None):
             args.append(repo)
         attempts = {}
         for row in db.execute(f"""
-            SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd
+            SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd,
+                   requested_model, observed_model, observed_effort, rounds, native_turns
             FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
         """, args):
             attempt = dict(row)

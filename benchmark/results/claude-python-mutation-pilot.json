@@ -1,0 +1,126 @@
+{
+  "trial": "152d5900-5f0d-41ea-a9f9-343d0822ef28",
+  "case": "python-page",
+  "arm": "variant",
+  "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+  "tree": "5ba9290a0ba3c51877b24d41af9b565d35a054bb",
+  "patch_sha256": "500e046eb7954499da1a186fccbac4eb473fadfee3990a5d078b236e8fc68585",
+  "mutation": {
+    "path": "pages.py",
+    "line": 3,
+    "original": "<",
+    "mutant": "<=",
+    "outcome": "detected",
+    "tests": [
+      {
+        "test": "test_pages.PageTests.test_page_past_end",
+        "visited": true,
+        "assertion_failed": false,
+        "ran": true,
+        "skipped": false,
+        "errors": 0,
+        "seconds": 0.0002
+      },
+      {
+        "test": "test_pages.PageTests.test_pages_start_at_one",
+        "visited": true,
+        "assertion_failed": false,
+        "ran": true,
+        "skipped": false,
+        "errors": 1,
+        "seconds": 0.0005
+      },
+      {
+        "test": "test_pages.PageTests.test_rejects_non_positive_integers",
+        "visited": true,
+        "assertion_failed": false,
+        "ran": true,
+        "skipped": false,
+        "errors": 0,
+        "seconds": 0.0002
+      }
+    ],
+    "hidden_grader_on_mutant": {
+      "status": "fail",
+      "exit_code": 1,
+      "seconds": 0.04
+    },
+    "seconds": 0.177
+  },
+  "reviews": {
+    "checks": {
+      "receipt": {
+        "version": 1,
+        "fingerprint": "eac07b3cf39b42e2c37c3487440609084636cd696a870298e5547dcc6d9df3d4",
+        "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "risk": "logic",
+        "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "provider": "claude",
+        "session": "1a29ed52-e26a-4be3-b87c-4b486d22caf9",
+        "task": "730eda82-8b82-4073-a2c6-a0d6cb572ea6",
+        "model": "claude-opus-5-5",
+        "blocking": [],
+        "mode": "compact"
+      },
+      "seconds": 8.653,
+      "attempts": [
+        {
+          "stage": "review-compact",
+          "status": "passed",
+          "seconds": 8.581,
+          "session": "1a29ed52-e26a-4be3-b87c-4b486d22caf9",
+          "requested_model": "claude-opus-5-5",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "observed_effort": "high",
+          "rounds": 1,
+          "native_turns": 1,
+          "usage": {
+            "input": 2,
+            "cached": 0,
+            "output": 715,
+            "cache_write": 6002
+          }
+        }
+      ],
+      "tokens": 6719
+    },
+    "mutation": {
+      "receipt": {
+        "version": 1,
+        "fingerprint": "eac07b3cf39b42e2c37c3487440609084636cd696a870298e5547dcc6d9df3d4",
+        "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "risk": "logic",
+        "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "provider": "claude",
+        "session": "1f5c2a05-1ebe-4bd6-9258-1e3d8c185ab8",
+        "task": "07702d56-a329-4907-9f27-47ab66b992b4",
+        "model": "claude-opus-5-5",
+        "blocking": [],
+        "mode": "compact"
+      },
+      "seconds": 7.707,
+      "attempts": [
+        {
+          "stage": "review-compact",
+          "status": "passed",
+          "seconds": 7.63,
+          "session": "1f5c2a05-1ebe-4bd6-9258-1e3d8c185ab8",
+          "requested_model": "claude-opus-5-5",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "observed_effort": "high",
+          "rounds": 1,
+          "native_turns": 1,
+          "usage": {
+            "input": 2,
+            "cached": 0,
+            "output": 664,
+            "cache_write": 6352
+          }
+        }
+      ],
+      "tokens": 7018
+    }
+  }
+}

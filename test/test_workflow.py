@@ -1,9 +1,11 @@
 import datetime
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 from support import OrquestaTestCase, ROOT, write_file
@@ -20,7 +22,8 @@ from pathlib import Path
 import uuid
 
 brief = sys.stdin.read()
-role = ARGV[ARGV.index("--append-system-prompt") + 1]
+prompt_option = "--system-prompt" if "--system-prompt" in ARGV else "--append-system-prompt"
+role = ARGV[ARGV.index(prompt_option) + 1]
 usage = {"input_tokens": 70, "cache_read_input_tokens": 20,
          "cache_creation_input_tokens": 5, "output_tokens": 15}
 model = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "current"
@@ -33,14 +36,27 @@ if "Independently review" in role:
         result = json.dumps({"blocking": [{"path": "code.py", "line": 1, "message": "Confirmed issue"}]})
     else:
         result = json.dumps({"blocking": []})
-    assert "--tools" in ARGV and "Edit" not in ARGV[ARGV.index("--tools") + 1]
+    tools = ARGV[ARGV.index("--tools") + 1]
+    assert "Edit" not in tools
+    if not tools:
+        assert "Fingerprint:" in brief and "Checks:" in brief
+        content = json.loads(result)
+        content["needs_full_review"] = bool(os.environ.get("ORQUESTA_TEST_NEEDS_CONTEXT"))
+        result = json.dumps(content)
 elif "Implement" in role:
-    Path("code.py").write_bytes(b"ANSWER = 42\n")
+    if os.environ.get("ORQUESTA_TEST_FOCUS"):
+        assert "Start with these files" in brief and '"code.py"' in brief
+        assert "Orquesta will run the listed project checks" in brief
+    fail_first = os.environ.get("ORQUESTA_TEST_FAIL_FIRST") and "Fix the current diff" not in brief
+    Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
+    if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
+        Path("new.py").write_bytes(b"NEW = True\n")
     result = "Implemented."
 else:
     result = "Read-only result."
 print(json.dumps({"subtype": "success", "result": result, "usage": usage, "total_cost_usd": 0.005,
-                  "session_id": uuid.uuid4().hex, "modelUsage": {model: {}}}))
+                  "session_id": os.environ.get("ORQUESTA_TEST_SESSION") or uuid.uuid4().hex,
+                  "num_turns": 1, "modelUsage": {model: {}}}))
 """
 
 FAKE_CODEX = r"""
@@ -48,6 +64,8 @@ from pathlib import Path
 import uuid
 
 brief = sys.stdin.read()
+if "--sandbox" not in ARGV:
+    sys.exit(0)
 mode = ARGV[ARGV.index("--sandbox") + 1]
 if "Independently review" in brief:
     assert mode == "read-only"
@@ -98,6 +116,10 @@ class WorkflowTests(OrquestaTestCase):
         subprocess.run([sys.executable, str(Path(ROOT) / "scripts" / "build_codex.py"), "--output", str(package)],
                        check=True, capture_output=True)
         self.plugin_root = str(package / "orquesta-codex")
+        models = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+        write_file(Path(self.env["CODEX_HOME"]) / "models_cache.json", json.dumps({
+            "models": [{"slug": model, "visibility": "list"} for model in models],
+        }))
 
     def claude_quota(self, used, age=0):
         now = time.time()
@@ -193,18 +215,100 @@ class WorkflowTests(OrquestaTestCase):
                     raise KeyboardInterrupt
             self.assertEqual(ledger.active_slots(account), 0)
 
-    def test_fallback_stays_with_provider_and_respects_explicit_pin(self):
+    def test_unavailable_role_model_reports_failure_without_substituting_account_default(self):
         env = {"ORQUESTA_TEST_RETIRED": "sonnet"}
-        result = self.payload("run", "--json", "--brief", "-", input="Fix it", env_extra=env)
-        self.assertEqual(result["status"], "accepted")
-        calls = self.fake_calls("claude")
-        self.assertIn("sonnet", calls[-2]["argv"])
-        self.assertNotIn("--model", calls[-1]["argv"])
-        failed = self.payload("run", "--json", "--brief", "-", "--model", "sonnet",
-                              input="Fix it", env_extra=env, status=1)
-        self.assertIn("model is unavailable", failed["error"])
-        self.assertEqual(len(self.fake_calls("claude")), len(calls) + 1)
+        result = self.payload("run", "--json", "--brief", "-", input="Fix it", env_extra=env, status=1)
+        self.assertIn("model is unavailable", result["error"])
+        call, = self.fake_calls("claude")
+        self.assertIn("sonnet", call["argv"])
         self.assertFalse(self.fake_calls("codex"))
+
+    def test_provider_roles_and_the_catalog_choose_the_latest_versions(self):
+        routed = self.payload("route", "--json")
+        self.assertEqual(routed["director"], {"model": "opus", "effort": "high"})
+        self.assertEqual(routed["selected"]["implement"], {"model": "sonnet", "effort": "medium"})
+        self.assertEqual(routed["selected"]["review"]["model"], "opus")
+        critical = self.payload("route", "--kind", "critical", "--explore", "read code", "--json")
+        self.assertEqual(critical["selected"]["implement"], {"model": "sonnet", "effort": "high"})
+        self.assertEqual(critical["selected"]["explore"], {"model": "haiku", "effort": "low"})
+
+        self.use_codex()
+        models = ("gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.10-sol", "gpt-6-astra")
+        write_file(Path(self.env["CODEX_HOME"]) / "models_cache.json", json.dumps({
+            "models": [{"slug": model, "visibility": "list"} for model in models],
+        }))
+        routed = self.payload("route", "--json")
+        self.assertEqual(routed["director"], {"model": "gpt-6.2-astra", "effort": "high"})
+        self.assertEqual(routed["selected"]["implement"]["model"], "gpt-6.10-sol")
+        self.assertEqual(routed["selected"]["review"]["model"], "gpt-6.2-astra")
+        for flags, expected in (([], "gpt-6-luna"), (["--visual"], "gpt-6.1-terra")):
+            query = self.payload("route", "--kind", "query", "--json", *flags)
+            self.assertEqual(query["selected"]["implement"], {"model": expected, "effort": "low"})
+        self.call("start", "Plan the change")
+        self.assertEqual(self.fake_calls("codex")[-1]["argv"], [
+            "--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="high"', "--", "Plan the change",
+        ])
+        self.assertIn("unrecognized arguments", self.call("run", "--variant", "compact", status=2).stderr)
+
+    def test_compact_review_binds_check_evidence_to_independent_session(self):
+        result = self.payload("run", "--variant", "compact", "--json", input="Fix it")
+        report = result["verification"]
+        self.assertEqual(report["review"]["mode"], "compact")
+        self.assertEqual(report["review"]["fingerprint"], report["fingerprint"])
+        self.assertEqual(report["review"]["base"], self.start)
+        row, = self.payload("metrics", "report", "--json")["tasks"]
+        implement, review = row["attempts"]
+        self.assertEqual((review["role"], review["requested_model"], review["observed_model"], review["native_turns"]),
+                         ("review-compact", "opus", "opus", 1))
+        self.assertNotEqual(review["session"], implement["session"])
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        same = self.payload("run", "--variant", "compact", "--json", input="Fix it", status=1,
+                            env_extra={"ORQUESTA_TEST_SESSION": "shared"})
+        self.assertIn("separate session", same["error"])
+
+    def test_focused_implementation_passes_git_paths_to_the_same_implementer(self):
+        result = self.payload("run", "--variant", "focused", "--json", input="Fix code.py",
+                              env_extra={"ORQUESTA_TEST_FOCUS": "1"})
+        self.assertEqual(result["verification"]["review"]["mode"], "compact")
+        self.assertEqual(result["route"]["selected"]["implement"], {"model": "sonnet", "effort": "medium"})
+
+    def test_failed_check_keeps_retry_usage_and_starts_review_only_after_passing(self):
+        result = self.payload("run", "--variant", "compact", "--retries", "1", "--json", input="Fix it",
+                              env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"})
+        self.assertEqual(result["status"], "accepted")
+        row, = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual([item["role"] for item in row["attempts"]], ["implement", "retry", "review-compact"])
+        self.assertEqual(ledger.total_tokens(row), 330)
+        self.assertFalse(row["first_pass"])
+
+    def test_compact_review_escalates_and_reuses_the_full_review_for_high_risk_or_new_files(self):
+        for flags, env, expected in (
+            ([], {"ORQUESTA_TEST_NEEDS_CONTEXT": "1"}, "full-fallback"),
+            (["--kind", "critical"], {}, "full"),
+            ([], {"ORQUESTA_TEST_NEW_FILE": "1"}, "full"),
+        ):
+            with self.subTest(flags=flags, env=env):
+                result = self.payload("run", "--variant", "compact", "--json", *flags, input="Fix it", env_extra=env)
+                self.assertEqual(result["verification"]["review"]["mode"], expected)
+        row, = (row for row in self.payload("metrics", "report", "--json")["tasks"] if len(row["attempts"]) == 3)
+        self.assertEqual([attempt["role"] for attempt in row["attempts"]], ["implement", "review-compact", "review"])
+
+    def test_old_attempts_keep_usage_and_gain_nullable_columns(self):
+        data = Path(self.env["ORQUESTA_DATA"])
+        data.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(data / ledger.DB_NAME)) as db, db:
+            db.executescript(ledger.SCHEMA.replace(
+                ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER", "",
+            ))
+            db.execute("INSERT INTO tasks VALUES ('old', 'claude', 'repo', NULL, 'logic', NULL, 'workflow', "
+                       "'root', 1, 2, 'accepted', 1, 1, NULL, NULL, 0)")
+            db.execute("INSERT INTO attempts VALUES ('first', 'old', 'implement', 1, 1, 'passed', "
+                       "NULL, 'sonnet', 'medium', ?, NULL, NULL)",
+                       (json.dumps({"input": 10, "cached": 0, "cache_write": 0, "output": 1}),))
+        with self.patched_environ():
+            row, = ledger.task_rows("claude")
+        self.assertEqual(ledger.total_tokens(row), 11)
+        self.assertIsNone(row["attempts"][0]["observed_model"])
 
     def test_parallel_exploration_executes_and_records_both_read_only_calls(self):
         self.claude_quota(18)
@@ -222,14 +326,14 @@ class WorkflowTests(OrquestaTestCase):
     def test_native_session_turns_are_attributed_once_in_a_reused_worktree(self):
         path = Path(self.tmp) / "transcript.jsonl"
         write_file(path, "")
-        hook = json.dumps({"cwd": str(self.root), "session_id": "transcript", "transcript_path": str(path), "model": "sonnet"})
+        hook = json.dumps({"cwd": str(self.root), "session_id": "transcript", "transcript_path": str(path), "model": "haiku"})
         for value in (10, 20):
             context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
             task = context.split()[6].strip(".")
-            choice = self.payload("route", "--kind", "query", "--current-model", "sonnet", "--task", task, "--json")
+            choice = self.payload("route", "--kind", "query", "--current-model", "haiku", "--task", task, "--json")
             self.assertEqual(choice["selected"]["strategy"], "direct")
             entry = {"type": "assistant", "requestId": f"request-{value}", "message": {
-                "model": "sonnet", "usage": {"input_tokens": value, "output_tokens": 1,
+                "model": "haiku", "usage": {"input_tokens": value, "output_tokens": 1,
                                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
             }}
             with path.open("a", encoding="utf-8") as stream:
