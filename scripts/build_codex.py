@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "codex-plugin"
 COMMON_LIBRARIES = (
     "orquesta_main.py", "orquesta_platform.py", "orquesta_registro.py", "orquesta_policy.py",
     "orquesta_ledger.py", "orquesta_usage.py", "orquesta_route.py", "orquesta_workflow.py",
@@ -11,12 +12,20 @@ COMMON_LIBRARIES = (
 )
 
 
+def ignored_files(directory, names):
+    ignored = {"__pycache__"}
+    # Codex 0.174 skips bundled hooks when the portable root manifest is present.
+    if Path(directory) == SOURCE:
+        ignored.add("plugin.json")
+    return ignored.intersection(names)
+
+
 def build(output):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     plugin = output / "orquesta-codex"
-    shutil.copytree(ROOT / "codex-plugin", plugin, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(SOURCE, plugin, dirs_exist_ok=True, ignore=ignored_files)
+    (plugin / "plugin.json").unlink(missing_ok=True)
     for name in COMMON_LIBRARIES:
         shutil.copy2(ROOT / "plugin" / "lib" / name, plugin / "lib" / name)
     (plugin / "bin").mkdir(exist_ok=True)
