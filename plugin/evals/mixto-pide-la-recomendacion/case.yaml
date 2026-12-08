@@ -1,4 +1,0 @@
-schema_version: "1.1"
-name: mixto-pide-la-recomendacion
-context:
-  scaffold_script: scaffold.sh

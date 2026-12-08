@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-import orquesta_codex as codex_lib
 import orquesta_platform as platform
 import orquesta_registro as registro_lib
 from orquesta_cuenta import (
@@ -24,14 +23,11 @@ UMBRAL_SEMANAL = 90
 DIAS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 ANCHO_ETIQUETA = 10
 SEGUNDOS_DE_ESPERA_DE_SESION = 10
-MINUTOS_DEL_DIA = 1440
-SALIDA_USO_DE_RECOMENDAR = 64
 MENSAJE_SIN_SESION = (
     "no accounts are signed in (run claude auth login for the account you want to use)"
 )
 USO = (
-    "usage: orquesta quota [--pick [--exclude <path>] | --path <label> | "
-    "--recommend <mechanical|normal|hard>]"
+    "usage: orquesta quota [--pick [--exclude <path>] | --path <label> | --json]"
 )
 
 
@@ -143,56 +139,6 @@ def describir_cuenta(cuenta, ahora, actual):
     return f"{etiqueta}{cinco_horas} · {siete_dias}"
 
 
-def describir_ventana_de_codex(ventana, ahora):
-    minutos = ventana["minutos"]
-    return describir_ventana(
-        codex_lib.nombre_de_ventana(minutos),
-        {"resets_at": ventana["reinicia"]},
-        codex_lib.usado_vigente(ventana, ahora),
-        codex_lib.es_numero(minutos) and minutos >= MINUTOS_DEL_DIA,
-        ahora,
-    )
-
-
-def describir_cuenta_de_codex(cuenta, ahora):
-    etiqueta = "  " + cuenta["etiqueta"].ljust(ANCHO_ETIQUETA)
-    cuota = cuenta["cuota"]
-    if cuota["estado"] == registro_lib.DESCONOCIDO:
-        return etiqueta + registro_lib.texto_de_formato_desconocido(cuota["falta"])
-    ventanas = cuota["ventanas"]
-    if not ventanas:
-        return f"{etiqueta}no data"
-    return etiqueta + " · ".join(describir_ventana_de_codex(ventana, ahora) for ventana in ventanas)
-
-
-def describir_modo_mixto():
-    return (
-        f"mixed mode · reserve {codex_lib.reserva_de()}% · "
-        f"pending comparisons {codex_lib.comparaciones_pendientes()}"
-    )
-
-
-def formatear_recomendacion(recomendacion):
-    motivo = recomendacion["motivo"]
-    reason = f" reason={json.dumps(motivo, ensure_ascii=False)}" if motivo else ""
-    if recomendacion["accion"] == "claude":
-        return "claude" + reason
-    modelo = recomendacion["modelo"] or "default"
-    return (
-        f"{recomendacion['accion']} account={recomendacion['cuenta']} model={modelo} "
-        f"effort={recomendacion['esfuerzo']} free={int(round(recomendacion['libre']))}%{reason}"
-    )
-
-
-def recomendar_en_consola(argumentos):
-    clase = codex_lib.normalizar_clase(argumentos[0]) if len(argumentos) == 1 else None
-    if clase is None:
-        print(f"orquesta quota: {USO}", file=sys.stderr)
-        return SALIDA_USO_DE_RECOMENDAR
-    print(formatear_recomendacion(codex_lib.recomendar(clase, os.getcwd(), time.time())))
-    return 0
-
-
 def account_path(etiqueta):
     for ruta in listar_cuentas():
         label = etiqueta_de(ruta)
@@ -241,7 +187,11 @@ def main(argv) -> int:
         print(USO)
         return 0
     if argumentos[:1] == ["--recommend"]:
-        return recomendar_en_consola(argumentos[1:])
+        print("orquesta quota: use orquesta route --explain for the provider-local decision", file=sys.stderr)
+        return 64
+    if argumentos == ["--json"]:
+        import cmd_workflow
+        return cmd_workflow.main("quota", argumentos)
     if len(argumentos) == 2 and argumentos[0] == "--path" and not argumentos[1].startswith("-"):
         ruta = account_path(argumentos[1])
         if ruta is None:
@@ -264,8 +214,4 @@ def main(argv) -> int:
     actual = cuenta_actual()
     for cuenta in accounts_with_status(ahora):
         print(describir_cuenta(cuenta, ahora, actual))
-    for cuenta in codex_lib.cuentas_con_cuota(os.getcwd(), ahora):
-        print(describir_cuenta_de_codex(cuenta, ahora))
-    if codex_lib.modo_mixto():
-        print(describir_modo_mixto())
     return 0

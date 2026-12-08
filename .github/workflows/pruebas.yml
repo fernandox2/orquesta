@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lsof zsh
 
-      - name: Python tests
+      - name: Python tests and Codex package
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             if command -v python >/dev/null 2>&1; then PYTHON=python; else PYTHON="py -3"; fi
@@ -36,6 +36,8 @@ jobs:
           fi
           $PYTHON --version
           $PYTHON -m unittest discover -s test -p "test_*.py" -v
+          $PYTHON scripts/build_codex.py
+          $PYTHON dist/codex/orquesta-codex/lib/orquesta_main.py --version
 
       - name: Shell syntax
         if: runner.os == 'Linux'
@@ -48,6 +50,21 @@ jobs:
       - name: Eval tooling tests
         if: runner.os != 'Windows'
         run: bash test/evals.test.sh
+
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Linux'
+        with:
+          go-version: '1.25.x'
+          cache: false
+
+      - name: Reproduce public benchmark fixtures
+        if: runner.os == 'Linux'
+        run: python3 scripts/benchmark.py --offline
 
       - name: Windows launcher from cmd
         if: runner.os == 'Windows'

@@ -33,7 +33,8 @@ def main_checkout():
 
 
 def model_args():
-    args = ["--model", env_value("ORQUESTA_MODEL") or "opus"]
+    model = env_value("ORQUESTA_MODEL")
+    args = ["--model", model] if model else []
     permission = env_value("ORQUESTA_PERMISSION_MODE")
     if permission:
         args.extend(["--permission-mode", permission])

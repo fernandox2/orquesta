@@ -1,0 +1,409 @@
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+import orquesta_ledger as ledger
+import orquesta_policy as policy
+import orquesta_provider as provider
+import orquesta_route as router
+import orquesta_workflow as workflow
+from orquesta_usage import json_object, session_cursor
+
+
+def add_verify(parser):
+    parser.add_argument("--base", help="Git revision the change is compared against")
+    parser.add_argument("--risk", choices=policy.RISKS, default="mechanical")
+    parser.add_argument("--task", help="Orquesta task id")
+    parser.add_argument("--json", action="store_true")
+
+
+def add_route(parser):
+    parser.add_argument("--kind", choices=router.KINDS, default="logic")
+    parser.add_argument("--profile", choices=router.PROFILES, default="balanced")
+    parser.add_argument("--model", help="pin a model for the task")
+    parser.add_argument("--current-model", help="model of the current interactive session")
+    parser.add_argument("--explore", action="append", default=[], metavar="QUESTION",
+                        help="add an independent, read-only investigation")
+
+
+def positive(value):
+    number = int(value)
+    if not 1 <= number <= 3600:
+        raise argparse.ArgumentTypeError("expected seconds between 1 and 3600")
+    return number
+
+
+def parser_for(command):
+    parser = argparse.ArgumentParser(prog=f"orquesta {command}", allow_abbrev=False)
+    if command == "prepare":
+        return parser
+    if command == "track":
+        parser.add_argument("event", choices=("start", "prompt", "stop", "interrupt"))
+        return parser
+    if command == "metrics":
+        parser.add_argument("action", choices=("report",))
+        parser.add_argument("--since", default="30d")
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "benchmark":
+        parser.add_argument("pairs", type=Path)
+        parser.add_argument("--certify", action="store_true", help="enable adaptive routing for qualifying holdout groups")
+        parser.add_argument("--release-check", action="store_true", help="require qualifying provider-wide holdout results")
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "quota":
+        parser.add_argument("--json", action="store_true")
+        return parser
+    add_verify(parser)
+    if command in ("route", "run"):
+        add_route(parser)
+    if command == "route":
+        parser.add_argument("--explain", action="store_true", help="show why this route was selected")
+    if command in ("review", "run"):
+        parser.add_argument("--brief", default="-", help="task brief path or - for stdin")
+        parser.add_argument("--timeout", type=positive, default=600, help="seconds per agent invocation")
+    if command == "review":
+        parser.add_argument("--model")
+        parser.add_argument("--output", type=Path, help="write the review evidence for CI")
+    if command == "verify":
+        parser.add_argument("--ci", action="store_true", help="verify an unmodified committed checkout")
+        parser.add_argument("--review-receipt", type=Path)
+        parser.add_argument("--output", type=Path, help="write verification results as JSON")
+    if command == "run":
+        parser.add_argument("--retries", type=int, choices=range(4), default=0)
+        parser.add_argument("--baseline", action="store_true", help="measure a single direct agent followed by the project checks")
+        parser.add_argument("--budget", type=positive, help="total seconds available to agents and checks")
+    return parser
+
+
+def print_json(data):
+    print(json.dumps(data, ensure_ascii=True, indent=2, allow_nan=False))
+
+
+def print_report(report):
+    print(f"Verification {report['status']} · {report['risk']} · {report['fingerprint'][:12]}")
+    for entry in report["checks"]:
+        details = entry.get("detail") or ", ".join(entry.get("paths", []))
+        print(f"  {entry['id']} {entry['status']}" + (f" · {details}" if details else ""))
+
+
+def print_plan(decision):
+    selected = decision["selected"]
+    workers = []
+    for role in ("implement", "explore", "review"):
+        slot = selected[role]
+        if slot:
+            workers.append(f"{role} {slot['model'] or 'current/default'} ({slot['effort'] or 'default effort'})")
+    print(f"{decision['provider']} · {selected['strategy']} · {' · '.join(workers)}")
+    print(decision["reason"])
+    quota = decision["quota"]
+    print(f"Quota {quota['state']} · {quota['free_slots']} available agent slots")
+    for item in decision["candidates"]:
+        estimate = item["estimate"]
+        print(f"  {item['strategy']} {item['implement']['model'] or 'current/default'}"
+              f" · {estimate['n']} comparable tasks"
+              + (f" · {estimate['tokens_per_acceptance']:,} tokens · "
+                 f"{estimate['seconds_per_acceptance']:g}s per accepted task"
+                 if estimate["tokens_per_acceptance"] is not None else ""))
+
+
+def action_context(command, args):
+    root = policy.repo_root()
+    repo = workflow.identity(root)
+    attached = ledger.get_task(args.task, provider.NAME, repo) if args.task else None
+    if attached and attached["status"] != "open":
+        raise policy.WorkflowError("The task has ended")
+    previous = attached["route"] if attached else None
+    base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
+    kind = getattr(args, "kind", None)
+    # Use the base policy for every existing repository, including checks in CI.
+    required = command not in ("route",) and not (command == "run" and kind == "query")
+    data = policy.read_policy(root, base, required=required)
+    return root, repo, base, data, attached
+
+
+def decision_for(args, root, repo, base, data, attached, baseline=False):
+    if len(args.explore) > 4:
+        raise policy.WorkflowError("Use up to four independent investigations")
+    if baseline and (args.task or args.explore or args.retries):
+        raise policy.WorkflowError("A direct baseline uses one standalone attempt")
+    kind = args.kind if args.risk == "mechanical" or args.kind == "query" else max(
+        (args.kind, args.risk), key=router.KINDS.index
+    )
+    decision = router.plan(root, repo, kind, data, args.profile, args.model, args.current_model,
+                           bool(attached), len(args.explore), baseline=baseline)
+    decision["base"] = base
+    return decision
+
+
+def route_command(args, root, repo, base, data, attached):
+    decision = decision_for(args, root, repo, base, data, attached)
+    if attached:
+        ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
+    if args.json:
+        print_json(decision)
+    elif args.explain:
+        print_plan(decision)
+    else:
+        selected = decision["selected"]
+        print(f"{selected['strategy']} {selected['implement']['model'] or 'current/default'}")
+    return 0
+
+
+def risk_for(args, attached, current, data):
+    minimum = args.risk
+    if attached and attached["kind"] in policy.RISKS:
+        minimum = max((minimum, attached["kind"]), key=policy.RISKS.index)
+    return policy.risk_for(current["paths"], data, minimum)
+
+
+def verify_command(args, root, base, data, attached):
+    if args.ci and not args.base:
+        raise policy.WorkflowError("--ci requires the base revision supplied by CI")
+    if args.ci and policy.git(root, "status", "--porcelain", "-z", "--untracked-files=normal"):
+        raise policy.WorkflowError("CI verification requires a clean committed checkout")
+    current = policy.snapshot(root, base, data)
+    risk = risk_for(args, attached, current, data)
+    report = workflow.verify(root, data, current, risk, args.review_receipt)
+    if attached:
+        ledger.record_check(args.task, provider.NAME, report)
+    if args.output:
+        policy.write_json(args.output, report)
+    (print_json if args.json else print_report)(report)
+    return 0 if report["status"] == "pass" else 1
+
+
+def review_command(args, root, repo, base, data, attached):
+    brief = workflow.brief_from(args.brief)
+    current = policy.snapshot(root, base, data)
+    risk = risk_for(args, attached, current, data)
+    pin = router.pinned_model(root, args.model) or (
+        attached["route"].get("pinned_model") if attached and attached["route"] else None
+    )
+    reviewed_route = attached["route"]["selected"]["review"] if attached and attached["route"] else None
+    if reviewed_route and risk == attached["kind"] and not args.model:
+        chosen = reviewed_route
+    else:
+        chosen = router.assignment(router.choices(root, risk, "review", pin)[0], risk, "review")
+    task = args.task or ledger.start_task(provider.NAME, repo, root, risk, variant="review")
+    windows = provider.quota()
+    account = provider.account()
+    ledger.record_quota(provider.NAME, account, windows)
+    status = "failed"
+    try:
+        with ledger.reserve(account, router.capacity(windows), 1, args.timeout + 60):
+            receipt = workflow.review_change(root, task, data, current, risk, chosen, brief, args.timeout,
+                                             args.output, pinned=bool(pin))
+        status = "answered"
+        if args.json:
+            print_json(receipt)
+        else:
+            print(f"Independent review · {receipt['model']} · {len(receipt['blocking'])} blocking findings")
+            for item in receipt["blocking"]:
+                print(f"  {item['path']}:{item['line']} {item['message']}")
+        return 1 if receipt["blocking"] else 0
+    finally:
+        if not args.task:
+            ledger.finish_task(task, provider.NAME, status)
+        ledger.record_quota(provider.NAME, account, provider.quota())
+
+
+def run_command(args, root, repo, base, data, attached):
+    brief = workflow.brief_from(args.brief)
+    stored = attached["route"] if attached else None
+    if stored and not args.model and not args.current_model and not args.base:
+        if args.kind != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
+            raise policy.WorkflowError("Run must match the recorded kind and exploration count")
+        decision = stored
+    else:
+        decision = decision_for(args, root, repo, base, data, attached, baseline=args.baseline)
+    kind = decision["kind"]
+    task = args.task or ledger.start_task(provider.NAME, repo, root, kind, "baseline" if args.baseline else "workflow")
+    ledger.decide_task(task, provider.NAME, repo, root, kind, decision)
+    status = "failed"
+    try:
+        status, response, report = workflow.execute(
+            root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
+            baseline=args.baseline, budget=args.budget,
+        )
+        if args.json:
+            print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
+        else:
+            print(response)
+            if report is not None:
+                print_report(report)
+            print(f"Task {task} · {status}")
+        return 0 if status in ("accepted", "answered") else 1
+    except policy.WorkflowError as error:
+        if not args.json:
+            raise
+        print_json({"task": task, "status": status, "error": str(error)})
+        return 1
+    except KeyboardInterrupt:
+        status = "abandoned"
+        raise
+    finally:
+        if not args.task:
+            ledger.finish_task(task, provider.NAME, status)
+
+
+def report_metrics(args):
+    if re.fullmatch(r"[0-9]{1,5}d", args.since) is None:
+        raise policy.WorkflowError("--since expects a number of days, for example 30d")
+    since = time.time() - int(args.since[:-1]) * 86400
+    rows = ledger.task_rows(provider.NAME, since)
+    changes = [row for row in rows if row["variant"] == "workflow"]
+    baseline = [row for row in rows if row["variant"] == "baseline"]
+    report = {
+        "version": 1, "provider": provider.NAME, "since_days": int(args.since[:-1]),
+        "workflow": ledger.totals(changes), "unpaired_baseline": ledger.totals(baseline),
+        "quota_window_observations": ledger.quota_deltas(provider.NAME, since), "tasks": rows,
+    }
+    if args.json:
+        print_json(report)
+        return 0
+    data = report["workflow"]
+    def known(value, suffix=""):
+        return f"{value}{suffix}" if value is not None else "unknown"
+    print(f"{provider.NAME} · {data['tasks']} tasks · {data['accepted']} accepted · {data['answered']} answers")
+    print(f"{data['unverified']} unverified · {data['failed']} failed · {data['abandoned']} abandoned · {data['open']} open")
+    print(f"Tokens per accepted change {known(data['tokens_per_accepted'])}"
+          f" · {data['complete_token_tasks']}/{data['change_tasks']} changes fully measured")
+    print(f"Elapsed p50 {known(data['elapsed_p50_seconds'], 's')} · p95 {known(data['elapsed_p95_seconds'], 's')}"
+          f" · agent time {data['agent_seconds']:g}s · {data['first_pass']} accepted on first verification")
+    print(f"API-equivalent USD {known(data['api_usd'])} · billed USD {known(data['billed_usd'])}"
+          f" · across {data['cost_samples']['api_usd']} and {data['cost_samples']['billed_usd']} measured attempts")
+    if report["quota_window_observations"]:
+        for window in report["quota_window_observations"]:
+            print(f"Account quota {window['window']} · {window['points']:g} pp · {window['n']} observations")
+    else:
+        print("Account quota change unknown")
+    return 0
+
+
+def quota_command(args):
+    windows = provider.quota()
+    result = {"provider": provider.NAME, "state": router.quota_state(windows),
+              "windows": windows, "capacity": router.capacity(windows)}
+    if args.json:
+        print_json(result)
+    else:
+        print(f"{provider.NAME} quota · {result['state']}")
+        for window in windows:
+            print(f"  {window['window']} {window['used']:g}% · resets {time.strftime('%c', time.localtime(window['resets_at']))}")
+    return 0
+
+
+def close_native(row, event, transcript):
+    result = provider.session_usage(transcript or row["transcript"], row["cursor"], row["started"])
+    state = "abandoned"
+    if event == "stop":
+        if row["kind"] in ("query", "unclassified"):
+            state = "answered"
+        else:
+            state = "unverified"
+            if row["fingerprint"] and row["route"]:
+                base = json.loads(row["route"])["base"]
+                root = Path(row["root"])
+                try:
+                    data = policy.read_policy(root, base)
+                    if policy.snapshot(root, base, data)["fingerprint"] == row["fingerprint"]:
+                        state = "accepted"
+                except (OSError, policy.WorkflowError):
+                    pass
+    ledger.finish_session(row, state, event, result)
+
+
+def track(event):
+    if os.environ.get("ORQUESTA_MANAGED") == "1":
+        return 0
+    payload = json_object(sys.stdin.read())
+    if event == "start":
+        bin_dir = Path(__file__).resolve().parents[1] / "bin"
+        launcher = bin_dir / ("orquesta.cmd" if os.name == "nt" else "orquesta")
+        print_json({"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": f"Use the Orquesta task skill for repository changes. Its launcher is {launcher}.",
+        }})
+        return 0
+    session = payload.get("session_id")
+    cwd = payload.get("cwd")
+    transcript = payload.get("transcript_path")
+    if not isinstance(session, str) or not isinstance(cwd, str) or not session:
+        return 0
+    if not isinstance(transcript, str):
+        transcript = None
+    if event == "prompt":
+        try:
+            root = policy.repo_root(cwd)
+        except policy.WorkflowError:
+            return 0
+        active = ledger.active_task(provider.NAME, session)
+        if active:
+            close_native(active, "interrupt", transcript)
+        task = ledger.start_task(provider.NAME, workflow.identity(root), root, "unclassified",
+                                 session=session, transcript=transcript, cursor=session_cursor(transcript))
+        context = f"Orquesta task ID for this turn: {task}. Use --task {task} for route and verification."
+        model = payload.get("model")
+        if isinstance(model, str) and provider.valid_model(model):
+            context += f" Current model: {model}."
+        print_json({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}})
+        return 0
+    active = ledger.active_task(provider.NAME, session)
+    if active:
+        close_native(active, event, transcript)
+        ledger.record_quota(provider.NAME, provider.account(), provider.quota())
+    return 0
+
+
+def main(command, argv):
+    if command == "metrics" and provider.NAME == "claude":
+        if argv[:1] == ["verify"] or (argv[:1] == ["report"] and "--legacy" in argv[1:]):
+            import cmd_metrics
+            return cmd_metrics.main([arg for arg in argv if arg != "--legacy"])
+    args = parser_for(command).parse_args(argv)
+    try:
+        if command == "prepare":
+            path, created = policy.prepare(policy.repo_root())
+            print(f"{'Created' if created else 'Found'} {path}. Confirm the commands for each component.")
+            return 0
+        if command == "metrics":
+            return report_metrics(args)
+        if command == "benchmark":
+            from orquesta_benchmark import from_file
+            report = from_file(args.pairs, provider.NAME, args.certify)
+            if args.json:
+                print_json(report)
+            else:
+                for group in (*report["groups"], report["release"]):
+                    print(f"{group['kind']} · {group['split']} · {group['pairs']} paired trials"
+                          f" · qualifies {group['qualifies']}")
+                    for label, key in (("Tokens", "token"), ("Time", "time")):
+                        value = group[f"{key}_savings_percent"]
+                        interval = group[f"{key}_savings_95_percent_interval"]
+                        measured = "unknown" if value is None else f"{value:.1f}%"
+                        print(f"  {label} savings {measured} · 95% interval {interval or 'unavailable'}")
+            certified = any(group["qualifies"] for group in report["groups"])
+            if (args.certify and not certified) or (args.release_check and not report["release"]["qualifies"]):
+                return 1
+            return 0
+        if command == "track":
+            return track(args.event)
+        if command == "quota":
+            return quota_command(args)
+        root, repo, base, data, attached = action_context(command, args)
+        if command == "route":
+            return route_command(args, root, repo, base, data, attached)
+        if command == "verify":
+            return verify_command(args, root, base, data, attached)
+        if command == "review":
+            return review_command(args, root, repo, base, data, attached)
+        return run_command(args, root, repo, base, data, attached)
+    except (policy.WorkflowError, OSError, sqlite3.Error) as error:
+        print(f"orquesta {command}: {error}", file=sys.stderr)
+        return 1

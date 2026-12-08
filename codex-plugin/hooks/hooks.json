@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{
+      "type": "command",
+      "command": "\"${PLUGIN_ROOT}/bin/orquesta\" track start",
+      "commandWindows": "& \"$env:PLUGIN_ROOT/bin/orquesta.cmd\" track start"
+    }]}],
+    "UserPromptSubmit": [{"hooks": [{
+      "type": "command",
+      "command": "\"${PLUGIN_ROOT}/bin/orquesta\" track prompt",
+      "commandWindows": "& \"$env:PLUGIN_ROOT/bin/orquesta.cmd\" track prompt"
+    }]}],
+    "Stop": [{"hooks": [{
+      "type": "command",
+      "command": "\"${PLUGIN_ROOT}/bin/orquesta\" track stop",
+      "commandWindows": "& \"$env:PLUGIN_ROOT/bin/orquesta.cmd\" track stop"
+    }]}],
+    "Interrupt": [{"hooks": [{
+      "type": "command",
+      "command": "\"${PLUGIN_ROOT}/bin/orquesta\" track interrupt",
+      "commandWindows": "& \"$env:PLUGIN_ROOT/bin/orquesta.cmd\" track interrupt"
+    }]}],
+    "SessionEnd": [{"hooks": [{
+      "type": "command",
+      "command": "\"${PLUGIN_ROOT}/bin/orquesta\" track interrupt",
+      "commandWindows": "& \"$env:PLUGIN_ROOT/bin/orquesta.cmd\" track interrupt"
+    }]}]
+  }
+}

@@ -12,6 +12,13 @@ from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, find_shell, shell_quot
 import orquesta_main
 
 COMMANDS = {
+    "prepare": "create the repository verification policy",
+    "route": "explain the task's model and verification route",
+    "run": "run a task with the selected route",
+    "review": "review a change in a separate read-only session",
+    "verify": "check a change and its review evidence",
+    "metrics": "report task usage and outcomes",
+    "benchmark": "compare paired model trials",
     "task": "start or resume a task in its own worktree",
     "handoff": "continue a task's conversation in another account",
     "tasks": "list open tasks",
@@ -20,9 +27,7 @@ COMMANDS = {
     "clean": "remove merged worktrees and branches",
     "tokens": "token usage by model",
     "memory": "shared project memory across accounts",
-    "metrics": "record and report task metrics",
     "wait-ci": "wait for a PR's checks",
-    "codex": "delegate or review with Codex",
     "configure": "set up this account",
     "statusline": "Claude Code status line",
     "hook": "hooks called by Claude Code",
@@ -80,7 +85,8 @@ class DispatchTableTests(unittest.TestCase):
         table = {name: description for name, (module, description) in orquesta_main.COMMANDS.items()}
         self.assertEqual(list(table.items()), list(COMMANDS.items()))
         for name, (module, _) in orquesta_main.COMMANDS.items():
-            self.assertEqual(module, "cmd_" + name.replace("-", "_"))
+            if name not in orquesta_main.WORKFLOW_COMMANDS:
+                self.assertEqual(module, "cmd_" + name.replace("-", "_"))
         self.assertEqual(orquesta_main.LEGACY_NAMES, LEGACY)
 
     def run_main(self, argv):

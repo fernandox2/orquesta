@@ -1,0 +1,5 @@
+{
+  "kind": "logic",
+  "brief": "Fix paginate in pages.py. Page numbers and page sizes must be positive integers. A page beyond the end returns an empty list. Keep zero-based indexing private. Add a regression test.",
+  "grade": ["python", "-m", "unittest", "discover", "-p", "test_*.py"]
+}

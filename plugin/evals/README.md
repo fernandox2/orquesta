@@ -1,4 +1,8 @@
-# Director evals
+# Historical director evals
+
+The published 2.x measurements use the release tag `orquesta--v2.0.0`. Reproduce that protocol from the release tag. The current provider benchmarks use the [paired trial runner](../../benchmark/README.md).
+
+## Protocol at the 2.0 release
 
 Eighteen cases in sample repos run with and without the plugin.
 

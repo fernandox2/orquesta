@@ -21,9 +21,7 @@ class SessionStartTests(OrquestaTestCase):
         for part in ("agents", "extras", "shell"):
             shutil.copytree(plugin / part, self.source / part)
         self.rules = plugin / "rules.md"
-        self.codex_rules = plugin / "rules-codex.md"
-        for rules in (self.rules, self.codex_rules):
-            shutil.copy2(rules, self.source / rules.name)
+        shutil.copy2(self.rules, self.source / self.rules.name)
         self.account = Path(self.home) / ".claude-test account"
         self.account.mkdir()
         self.env["CLAUDE_CONFIG_DIR"] = str(self.account)
@@ -62,7 +60,7 @@ class SessionStartTests(OrquestaTestCase):
         return context["additionalContext"]
 
     def test_non_startup_sources(self):
-        rules = self.rules.read_text(encoding="utf-8")
+        rules = self.rules.read_text(encoding="utf-8").strip()
         for source in ("clear", "compact"):
             with self.subTest(source=source):
                 self.assertEqual(self.context(self.start(source)), rules)
@@ -71,25 +69,17 @@ class SessionStartTests(OrquestaTestCase):
                 self.assertEqual(self.start(source).stdout, "")
         self.assertFalse(self.fake_calls("session_probe"))
 
-    def test_rules_and_mixed_mode(self):
+    def test_retired_mode_only_announces_the_migration_once(self):
         self.git("init", "-q", cwd=self.cwd)
-        base = self.rules.read_text(encoding="utf-8")
-        codex = self.codex_rules.read_text(encoding="utf-8")
-        for key, value in (("mode", "mixed"), ("mode", "Mixed"), ("modo", "Mixto"), ("modo", "mixto"), ("mode", "claude")):
-            with self.subTest(key=key, value=value):
-                self.git("config", "--unset-all", "orquesta.mode", cwd=self.cwd, check=False)
-                self.git("config", "--unset-all", "orquesta.modo", cwd=self.cwd, check=False)
-                self.git("config", "orquesta." + key, value, cwd=self.cwd)
-                expected = base if value == "claude" else base + "\n" + codex
-                self.assertEqual(self.context(self.start("clear")), expected)
-        self.assertEqual(self.context(self.start("clear", cwd=self.tmp)), base)
-        self.assertEqual(self.context(self.start("clear", cwd=self.cwd / "missing")), base)
-        self.git("config", "orquesta.mode", "mixed", cwd=self.cwd)
-        (self.source / self.codex_rules.name).unlink()
-        self.assertEqual(self.context(self.start("clear")), base)
-        write_file(self.source / "rules.md", "new rules")
-        write_file(self.source / "rules-codex.md", "new Codex rules")
-        self.assertEqual(self.context(self.start("clear")), "new rules\nnew Codex rules")
+        for args in (("orquesta.mode", "mixed"), ("--global", "orquesta.modo", "Mixto")):
+            with self.subTest(args=args):
+                (self.account / "orquesta-provider-migration").unlink(missing_ok=True)
+                self.git("config", *args, cwd=self.cwd)
+                self.assertEqual(self.context(self.start("clear")), self.rules.read_text().strip())
+                self.assertIn("Orquesta 3 uses Claude models", self.context(self.start()))
+                self.assertNotIn("Orquesta 3 uses Claude models", self.context(self.start()))
+                self.git("config", *args[:-2], "--unset-all", args[-2], cwd=self.cwd)
+        self.wait_for_probes(4)
 
     def wait_for_probes(self, count):
         self.assertTrue(wait_until(lambda: len(self.fake_calls("session_probe")) == count))
@@ -99,7 +89,7 @@ class SessionStartTests(OrquestaTestCase):
 
     def test_startup_launches_detached_cleanup_and_links_only_configured_memory(self):
         def run_detached(probes, completed):
-            self.assertEqual(self.context(self.start()), self.rules.read_text(encoding="utf-8"))
+            self.assertEqual(self.context(self.start()), self.rules.read_text(encoding="utf-8").strip())
             self.assertTrue(wait_until(lambda: len(self.fake_calls("session_probe")) == probes))
             finished = self.finished.read_text(encoding="utf-8").splitlines() if self.finished.exists() else []
             self.assertEqual(len(finished), completed)
@@ -162,20 +152,21 @@ class SessionStartTests(OrquestaTestCase):
         sincronizar_copia_estable(self.source, self.account, True)
         stable = self.account / "orquesta"
         self.git("init", "-q", cwd=self.cwd)
-        self.git("config", "orquesta.mode", "mixed", cwd=self.cwd)
-        files = ("rules.md", "rules-codex.md", "agents/implementer.md")
+        write_file(stable / "rules-codex.md", "retired")
+        files = ("rules.md", "agents/implementer.md")
         for relative in files:
             write_file(self.source / relative, relative + "\n")
-        expected = "rules.md\n\nrules-codex.md\n"
+        expected = "rules.md"
         self.assertEqual(self.context(self.start()), expected)
         self.wait_for_probes(1)
         for relative in files:
             self.assertEqual((stable / relative).read_bytes(), (self.source / relative).read_bytes())
+        self.assertFalse((stable / "rules-codex.md").exists())
         self.plugin_root = stable
         self.assertEqual(self.context(self.start("clear")), expected)
 
     def test_mirror_skips_missing_optional_rules_and_agent(self):
-        for relative in ("rules.md", "rules-codex.md", "agents/implementer.md"):
+        for relative in ("rules.md", "agents/implementer.md"):
             (self.source / relative).unlink()
         sincronizar_copia_estable(self.source, self.account, True)
         stable = self.account / "orquesta"
@@ -217,7 +208,7 @@ class SessionStartTests(OrquestaTestCase):
             env=dict(self.env, ORQUESTA_PYTHON=sys.executable.replace("\\", "/")), capture_output=True, timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.context(result), self.rules.read_text(encoding="utf-8"))
+        self.assertEqual(self.context(result), self.rules.read_text(encoding="utf-8").strip())
         self.wait_for_probes(1)
 
 

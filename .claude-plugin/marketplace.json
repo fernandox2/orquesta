@@ -4,11 +4,14 @@
   "owner": {
     "name": "fernandox2"
   },
+  "metadata": {
+    "description": "Orquesta for Claude Code"
+  },
   "plugins": [
     {
       "name": "orquesta",
       "source": "./plugin",
-      "description": "A workflow for Claude Code with Opus as director, Sonnet as implementer, and Haiku as reader. Each change gets a worktree, with cleanup for merged work."
+      "description": "Claude Code workflow with task routing, repository verification, independent reviews, and local usage metrics."
     }
   ]
 }

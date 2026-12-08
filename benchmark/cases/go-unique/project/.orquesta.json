@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "checks": [{"id": "unit", "paths": ["**"], "command": ["go", "test", "./..."]}]
+}

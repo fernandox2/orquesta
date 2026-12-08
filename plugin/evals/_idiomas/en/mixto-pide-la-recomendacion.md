@@ -1,1 +1,0 @@
-Add a module src/util/texto.js with slugificar(texto) and truncar(texto, largo), use it in a new /slug route in src/rutas.js, with tests in test/texto.test.js and a section in the README. Don't commit.

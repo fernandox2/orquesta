@@ -16,8 +16,6 @@ SEPARADOR = " │ "
 ETIQUETAS_DE_VENTANA = {"five_hour": "5h", "seven_day": "7d"}
 VENTANAS = tuple(ETIQUETAS_DE_VENTANA)
 ARCHIVO_DE_CUOTA = "orquesta-cuota.json"
-ARCHIVO_DE_CUOTA_DE_CODEX = "orquesta-codex-cuota.json"
-SEGUNDOS_DE_VIGENCIA_DE_CODEX = 60
 SEGUNDOS_ENTRE_INSTANTANEAS = 600
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 USO = "usage: orquesta statusline"
@@ -120,56 +118,12 @@ def parte_cuota(datos):
     return " · ".join(partes)
 
 
-def modo_de_orquesta(directorio):
-    ubicacion = directorio if directorio and os.path.isdir(directorio) else None
-    return (orquesta_registro.config_value("orquesta.mode", directory=ubicacion) or "").lower()
-
-
 def leer_json(ruta):
     try:
         with open(ruta, encoding="utf-8") as archivo:
             return json.load(archivo)
     except (OSError, ValueError):
         return None
-
-
-def uso_de_codex_guardado(ruta, ahora):
-    guardado = leer_json(ruta)
-    actualizado = numero(obtener(guardado, "actualizado"))
-    usado = numero(obtener(guardado, "usado"))
-    if actualizado is None or usado is None:
-        return None
-    return usado if 0 <= ahora - actualizado < SEGUNDOS_DE_VIGENCIA_DE_CODEX else None
-
-
-def calcular_uso_de_codex(directorio, ahora):
-    import orquesta_codex
-
-    cuentas = orquesta_codex.cuentas_con_cuota(directorio, ahora)
-    if not cuentas:
-        return None, False
-    elegibles = orquesta_codex.con_formato_conocido(cuentas)
-    con_datos = [cuenta for cuenta in cuentas if cuenta["cuota"]["estado"] == orquesta_registro.DATOS]
-    if len(elegibles) < len(cuentas) and not con_datos:
-        return None, True
-    return 100 - orquesta_codex.elegir_cuenta(elegibles)["libre"], False
-
-
-def parte_codex(datos):
-    directorio = directorio_actual(datos)
-    if modo_de_orquesta(directorio) != "mixed":
-        return ""
-    ruta = os.path.join(directorio_de_configuracion(), ARCHIVO_DE_CUOTA_DE_CODEX)
-    ahora = time.time()
-    usado = uso_de_codex_guardado(ruta, ahora)
-    if usado is None:
-        usado, desconocido = calcular_uso_de_codex(directorio, ahora)
-        if desconocido:
-            return "codex ?"
-        if usado is None:
-            return ""
-        escribir_json_atomico(ruta, {"actualizado": ahora, "usado": usado})
-    return f"codex {porcentaje_coloreado(usado)}"
 
 
 def parte_pr(datos):
@@ -179,7 +133,7 @@ def parte_pr(datos):
 
 def construir_linea(datos):
     partes = []
-    for construir in (parte_modelo, parte_lugar, parte_contexto, parte_cuota, parte_codex, parte_pr):
+    for construir in (parte_modelo, parte_lugar, parte_contexto, parte_cuota, parte_pr):
         try:
             partes.append(construir(datos))
         except Exception:

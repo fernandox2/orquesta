@@ -1,0 +1,288 @@
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from support import OrquestaTestCase, ROOT, write_file
+
+import orquesta_ledger as ledger
+import orquesta_route as router
+from orquesta_benchmark import compare
+from orquesta_policy import WorkflowError
+
+
+# Both fakes preserve the fixture's LF endings for Git's whitespace check.
+FAKE_CLAUDE = r"""
+from pathlib import Path
+import uuid
+
+brief = sys.stdin.read()
+role = ARGV[ARGV.index("--append-system-prompt") + 1]
+usage = {"input_tokens": 70, "cache_read_input_tokens": 20,
+         "cache_creation_input_tokens": 5, "output_tokens": 15}
+model = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "current"
+if os.environ.get("ORQUESTA_TEST_RETIRED") == model:
+    print(json.dumps({"subtype": "success", "is_error": True,
+                      "result": "not_found_error: model is unavailable", "usage": usage}))
+    sys.exit(1)
+if "Independently review" in role:
+    if os.environ.get("ORQUESTA_TEST_REVIEW_BLOCK"):
+        result = json.dumps({"blocking": [{"path": "code.py", "line": 1, "message": "Confirmed issue"}]})
+    else:
+        result = json.dumps({"blocking": []})
+    assert "--tools" in ARGV and "Edit" not in ARGV[ARGV.index("--tools") + 1]
+elif "Implement" in role:
+    Path("code.py").write_bytes(b"ANSWER = 42\n")
+    result = "Implemented."
+else:
+    result = "Read-only result."
+print(json.dumps({"subtype": "success", "result": result, "usage": usage, "total_cost_usd": 0.005,
+                  "session_id": uuid.uuid4().hex, "modelUsage": {model: {}}}))
+"""
+
+FAKE_CODEX = r"""
+from pathlib import Path
+import uuid
+
+brief = sys.stdin.read()
+mode = ARGV[ARGV.index("--sandbox") + 1]
+if "Independently review" in brief:
+    assert mode == "read-only"
+    result = json.dumps({"blocking": []})
+else:
+    assert mode == "workspace-write"
+    Path("code.py").write_bytes(b"ANSWER = 42\n")
+    result = "Implemented."
+print(json.dumps({"type": "thread.started", "thread_id": uuid.uuid4().hex}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": result}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 25,
+                                                       "output_tokens": 10}}))
+"""
+
+
+class WorkflowTests(OrquestaTestCase):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.git_repo(os.path.join(self.tmp, "project with spaces"), remote=False))
+        self.env["ORQUESTA_PYTHON"] = sys.executable
+        self.env["CLAUDE_CONFIG_DIR"] = str(Path(self.home) / ".claude")
+        self.env["CODEX_HOME"] = str(Path(self.home) / ".codex")
+        self.policy = {"version": 1, "checks": [{
+            "id": "unit", "paths": ["**"], "command": ["python", "-c", "import code; assert code.ANSWER == 42"],
+        }]}
+        write_file(self.root / ".gitignore", "__pycache__/\n")
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        self.commit_policy()
+        self.start = self.git("rev-parse", "HEAD", cwd=self.root)
+        self.fake("claude", FAKE_CLAUDE)
+        self.fake("codex", FAKE_CODEX)
+
+    def commit_policy(self):
+        write_file(self.root / ".orquesta.json", json.dumps(self.policy) + "\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "policy", cwd=self.root)
+
+    def call(self, *args, status=0, **kwargs):
+        result = self.run_orquesta(*args, cwd=self.root, **kwargs)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def payload(self, *args, **kwargs):
+        return json.loads(self.call(*args, **kwargs).stdout)
+
+    def use_codex(self):
+        package = Path(self.tmp) / "marketplace"
+        subprocess.run([sys.executable, str(Path(ROOT) / "scripts" / "build_codex.py"), "--output", str(package)],
+                       check=True, capture_output=True)
+        self.plugin_root = str(package / "orquesta-codex")
+
+    def claude_quota(self, used, age=0):
+        now = time.time()
+        write_file(Path(self.env["CLAUDE_CONFIG_DIR"]) / "orquesta-cuota.json", json.dumps({
+            "five_hour": {"used_percentage": used, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": used, "resets_at": now + 86400},
+            "actualizado": now - age,
+        }))
+
+    def test_standalone_packages_execute_and_use_only_their_own_provider(self):
+        self.git("config", "orquesta.mode", "mixed", cwd=self.root)
+        self.git("config", "orquesta.modo", "mixto", cwd=self.root)
+        result = self.payload("run", "--json", "--brief", "-", input="Set the answer to 42")
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual([c["id"] for c in result["verification"]["checks"]],
+                         ["git-diff", "unit", "independent-review"])
+        self.assertEqual(len(self.fake_calls("claude")), 2)
+        self.assertFalse(self.fake_calls("codex"))
+        report = self.payload("metrics", "report", "--json")
+        self.assertEqual(report["workflow"]["tokens_per_accepted"], 220)
+        self.assertEqual(report["workflow"]["api_usd"], 0.010)
+        self.assertIsNone(report["workflow"]["billed_usd"])
+        self.assertEqual(self.call("codex", status=64).stdout, "")
+        self.use_codex()
+        self.assertFalse((Path(self.plugin_root) / "lib" / "orquesta_cuenta.py").exists())
+        self.assertEqual(self.payload("metrics", "report", "--json")["tasks"], [])
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        result = self.payload("run", "--json", "--brief", "-", input="Set the answer to 42")
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(self.fake_calls("claude")), 2)
+        self.assertEqual(len(self.fake_calls("codex")), 2)
+        self.assertEqual(self.payload("metrics", "report", "--json")["workflow"]["tokens_per_accepted"], 220)
+
+    def test_review_receipt_survives_commit_and_rejects_changed_content_and_policy_downgrade(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        write_file(self.root / "new.py", "ADDED = 1\n")
+        output = Path(self.tmp) / "receipt.json"
+        receipt = self.payload("review", "--brief", "-", "--output", str(output), "--json", input="Fix the answer")
+        self.assertFalse(receipt["blocking"])
+        local = self.payload("verify", "--json", "--base", self.start)
+        self.assertEqual(local["status"], "pass")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "answer", cwd=self.root)
+        result = self.payload("verify", "--ci", "--base", self.start, "--review-receipt", str(output), "--json")
+        self.assertEqual(result["fingerprint"], local["fingerprint"])
+        write_file(self.root / "new.py", "ADDED = 2\n")
+        write_file(self.root / ".orquesta.json", '{"version":1,"checks":[]}')
+        report = self.payload("verify", "--base", self.start, "--json", status=1)
+        self.assertEqual(report["risk"], "critical")
+        self.assertEqual({item["id"]: item["status"] for item in report["checks"]}["unit"], "pass")
+        self.assertEqual(report["checks"][-1]["status"], "pending")
+        self.assertIn("clean committed checkout", self.call("verify", "--ci", "--base", self.start, status=1).stderr)
+
+    def test_failed_or_missing_checks_and_blocking_review_stop_acceptance(self):
+        result = self.payload("run", "--json", "--brief", "-", input="Fix it",
+                              env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual((result["status"], result["verification"]["checks"][-1]["findings"]), ("unverified", 1))
+        self.policy["checks"][0]["command"] = ["not-a-real-executable"]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 43\n")
+        report = self.payload("verify", "--json", status=1)
+        self.assertEqual({entry["id"]: entry["status"] for entry in report["checks"]}["unit"], "pending")
+
+    def test_guard_and_quota_reservations(self):
+        self.git("remote", "add", "origin", "file:///unused-orquesta-test", cwd=self.root)
+        result = self.payload("run", "--brief", "-", "--json", input="Fix it", status=1)
+        self.assertIn("linked Git worktree", result["error"])
+        self.assertFalse(self.fake_calls("claude"))
+        self.claude_quota(24, age=901)
+        self.assertEqual(self.payload("route", "--json")["quota"]["state"], "unknown")
+        self.claude_quota(96)
+        self.assertEqual(self.payload("route", "--json")["quota"]["free_slots"], 0)
+        self.git("config", "orquesta.direct", "true", cwd=self.root)
+        result = self.payload("run", "--brief", "-", "--json", input="Fix it", status=1)
+        self.assertIn("No capacity", result["error"])
+        self.claude_quota(18)
+        decision = self.payload("route", "--json", "--profile", "time", "--explore", "a", "--explore", "b")
+        self.assertTrue(decision["selected"]["parallel"])
+        with self.patched_environ():
+            import orquesta_provider
+            account = orquesta_provider.account()
+            with ledger.reserve(account, 2, 2, 30):
+                self.assertEqual(self.payload("route", "--json")["quota"]["free_slots"], 0)
+                with self.assertRaises(WorkflowError):
+                    with ledger.reserve(account, 2, 1, 10):
+                        self.fail("reserved beyond capacity")
+            self.assertEqual(ledger.active_slots(account), 0)
+            with ledger.reserve(account, 2, 1, 30):
+                with ledger.reserve(account, 2, 2, 30, allow_serial=True) as granted:
+                    self.assertEqual(granted, 1)
+            with self.assertRaises(KeyboardInterrupt):
+                with ledger.reserve(account, 2, 2, 30):
+                    raise KeyboardInterrupt
+            self.assertEqual(ledger.active_slots(account), 0)
+
+    def test_fallback_stays_with_provider_and_respects_explicit_pin(self):
+        env = {"ORQUESTA_TEST_RETIRED": "sonnet"}
+        result = self.payload("run", "--json", "--brief", "-", input="Fix it", env_extra=env)
+        self.assertEqual(result["status"], "accepted")
+        calls = self.fake_calls("claude")
+        self.assertIn("sonnet", calls[-2]["argv"])
+        self.assertNotIn("--model", calls[-1]["argv"])
+        failed = self.payload("run", "--json", "--brief", "-", "--model", "sonnet",
+                              input="Fix it", env_extra=env, status=1)
+        self.assertIn("model is unavailable", failed["error"])
+        self.assertEqual(len(self.fake_calls("claude")), len(calls) + 1)
+        self.assertFalse(self.fake_calls("codex"))
+
+    def test_parallel_exploration_executes_and_records_both_read_only_calls(self):
+        self.claude_quota(18)
+        result = self.payload("run", "--json", "--brief", "-", "--profile", "time",
+                              "--explore", "Find relevant tests", "--explore", "Find callers",
+                              input="Fix the answer")
+        self.assertTrue(result["route"]["selected"]["parallel"])
+        self.assertEqual(result["status"], "accepted")
+        report = self.payload("metrics", "report", "--json")
+        roles = [entry["role"] for entry in report["tasks"][0]["attempts"]]
+        self.assertEqual(roles, ["explore", "explore", "implement", "review"])
+        for call in self.fake_calls("claude")[:2]:
+            self.assertEqual(call["argv"][call["argv"].index("--permission-mode") + 1], "plan")
+
+    def test_native_session_turns_are_attributed_once_in_a_reused_worktree(self):
+        path = Path(self.tmp) / "transcript.jsonl"
+        write_file(path, "")
+        hook = json.dumps({"cwd": str(self.root), "session_id": "transcript", "transcript_path": str(path), "model": "sonnet"})
+        for value in (10, 20):
+            context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
+            task = context.split()[6].strip(".")
+            choice = self.payload("route", "--kind", "query", "--current-model", "sonnet", "--task", task, "--json")
+            self.assertEqual(choice["selected"]["strategy"], "direct")
+            entry = {"type": "assistant", "requestId": f"request-{value}", "message": {
+                "model": "sonnet", "usage": {"input_tokens": value, "output_tokens": 1,
+                                             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            }}
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write((json.dumps(entry) + "\n") * 2)
+            self.call("track", "stop", input=hook)
+            self.call("track", "stop", input=hook)
+        report = self.payload("metrics", "report", "--json")
+        self.assertEqual(report["workflow"]["answered"], 2)
+        self.assertEqual([row["attempts"][0]["usage"]["input"] for row in report["tasks"]], [10, 20])
+
+    def test_codex_quota_marks_unknown_and_normalizes_real_windows(self):
+        self.use_codex()
+        path = Path(self.env["CODEX_HOME"]) / "sessions" / "2026" / "12" / "08" / "rollout-account.jsonl"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        def event(used, stamp, reset):
+            return json.dumps({"timestamp": stamp.isoformat(), "type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {
+                    "limit_id": "codex", "primary": {"used_percent": used, "window_minutes": 300, "resets_at": reset},
+                },
+            }}) + "\n"
+        write_file(path, event(95, now, now.timestamp() + 300))
+        self.assertEqual(self.payload("quota", "--json")["capacity"], 0)
+        expired = now - datetime.timedelta(seconds=1200)
+        write_file(path, event(10, expired, now.timestamp() + 300))
+        self.assertEqual(self.payload("quota", "--json")["state"], "unknown")
+
+    def test_performance_gate_runs_the_same_benchmark_against_base(self):
+        self.policy["performance_paths"] = ["code.py"]
+        self.policy["benchmarks"] = [{
+            "id": "cpu", "paths": ["code.py"], "command": ["python", "-c", "import code; print(code.ANSWER)"],
+            "max_ratio": 1.05,
+        }]
+        write_file(self.root / "code.py", "ANSWER = 40\n")
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.call("review", "--brief", "-", input="Set the answer")
+        report = self.payload("verify", "--json")
+        self.assertEqual(report["risk"], "critical")
+        benchmark, = (item for item in report["checks"] if item["id"] == "cpu")
+        self.assertEqual((benchmark["before"], benchmark["after"]), (40.0, 42.0))
+        write_file(self.root / "code.py", "ANSWER = 43\n")
+        report = self.payload("verify", "--json", status=1)
+        self.assertEqual(next(item for item in report["checks"] if item["id"] == "cpu")["status"], "fail")
+
+    def test_benchmark_requires_held_out_cases_and_all_three_improvements(self):
+        pairs = [{
+            "trial": str(index), "case": f"case-{index}", "provider": "claude", "kind": "logic", "split": "holdout",
+            "base": "a" * 40, "brief_hash": "b" * 64, "budget_seconds": 60,
+            "baseline": {"accepted": index != 0, "tokens": 200, "seconds": 15,
+                         "first_pass": True, "escaped_defects": int(index == 0)},
+            "workflow": {"accepted": True, "tokens": 100, "seconds": 10, "first_pass": True, "escaped_defects": 0},
+        } for index in range(5)]
+        self.assertFalse(compare(pairs[:1], "claude")[0]["qualifies"])
+        self.assertTrue(compare(pairs, "claude")[0]["qualifies"])
+        pairs[-1]["workflow"]["tokens"] = None
+        self.assertFalse(compare(pairs, "claude")[0]["qualifies"])

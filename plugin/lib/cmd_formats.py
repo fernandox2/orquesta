@@ -4,18 +4,17 @@ import os
 import subprocess
 import sys
 
-import orquesta_codex as codex_lib
 import orquesta_cuenta as cuenta_lib
 import orquesta_registro as registro_lib
 import orquesta_transcripciones as transcripciones_lib
 from orquesta_platform import which
+from orquesta_usage import lines_from_end
 
 USO = "usage: orquesta formats"
 SALIDA_USO = 64
 SALIDA_DESCONOCIDO = 1
 SEGUNDOS_DE_ESPERA_DE_VERSION = 10
 TRANSCRIPCIONES_A_REVISAR = 5
-REGISTROS_PARA_REVISION = 500
 SIN_VERSION = "could not read version"
 
 
@@ -71,7 +70,7 @@ def mas_recientes(patrones, cantidad):
 
 def ultima_respuesta(ruta):
     try:
-        for linea in codex_lib.lineas_desde_el_final(ruta):
+        for linea in lines_from_end(ruta):
             if b'"assistant"' not in linea:
                 continue
             try:
@@ -123,71 +122,6 @@ def revisar_cuenta_de_claude(cuenta):
     ]
 
 
-def leer_ultimos(ruta):
-    contexto = None
-    info = None
-    limites = None
-    vio_conteo = False
-    for objeto in codex_lib.objetos_desde_el_final(ruta):
-        if contexto is None and objeto.get("type") == codex_lib.EVENTO_DE_CONTEXTO:
-            contexto = objeto["payload"]
-        if codex_lib.es_conteo(objeto):
-            vio_conteo = True
-            if info is None:
-                info = codex_lib.uso_total_de_objeto(objeto)
-            if limites is None:
-                lectura = codex_lib.cuota_de_objeto(objeto)
-                limites = lectura if lectura["estado"] != registro_lib.SIN_DATOS else None
-        if contexto is not None and info is not None and limites is not None:
-            break
-    return contexto, [lectura for lectura in (info, limites) if lectura is not None], vio_conteo
-
-
-def resultado_de_conteo(contexto, lecturas, vio_conteo):
-    falta = registro_lib.unir_faltas(
-        *(lectura["falta"] for lectura in lecturas if lectura["estado"] == registro_lib.DESCONOCIDO)
-    )
-    if falta:
-        return registro_lib.formato_desconocido(falta)
-    if lecturas:
-        return datos()
-    if contexto is not None and not vio_conteo:
-        return registro_lib.formato_desconocido([codex_lib.FALTA_DE_CONTEO])
-    return sin_datos()
-
-
-def revisar_registro(ruta, apertura, con_padre):
-    sesion = segun_faltas(codex_lib.faltas_de_apertura(apertura, con_padre))
-    contexto, lecturas, vio_conteo = leer_ultimos(ruta)
-    resultado_de_contexto = sin_datos() if contexto is None else segun_faltas(codex_lib.faltas_de_contexto(contexto))
-    return sesion, resultado_de_contexto, resultado_de_conteo(contexto, lecturas, vio_conteo)
-
-
-def elegir_registros(rutas, aperturas):
-    if not rutas:
-        return None, None
-    claves = {ruta: codex_lib.claves_de_apertura(aperturas[ruta]) for ruta in rutas}
-    hijas = [ruta for ruta in rutas if claves[ruta][1]]
-    padres = {claves[ruta][1] for ruta in hijas}
-    sueltas = [ruta for ruta in rutas if not claves[ruta][1] and claves[ruta][0] not in padres]
-    return (sueltas or rutas)[0], (hijas[0] if hijas else None)
-
-
-def revisar_cuenta_de_codex(home):
-    rutas = codex_lib.registros_recientes(home, REGISTROS_PARA_REVISION)
-    aperturas = {ruta: codex_lib.apertura_de(ruta) for ruta in rutas}
-    principal, hija = elegir_registros(rutas, aperturas)
-    del_principal = revisar_registro(principal, aperturas[principal], False) if principal else (sin_datos(),) * 3
-    de_la_hija = revisar_registro(hija, aperturas[hija], True) if hija else (sin_datos(),) * 3
-    return [
-        ("session_meta", del_principal[0]),
-        ("turn_context", del_principal[1]),
-        ("token_count", del_principal[2]),
-        ("review child session · session_meta", de_la_hija[0]),
-        ("review child session · token_count", de_la_hija[2]),
-    ]
-
-
 def imprimir(grupos):
     desconocidos = 0
     for titulo, chequeos in grupos:
@@ -206,15 +140,10 @@ def main(argumentos):
         print(f"orquesta formats: invalid arguments\n{USO}", file=sys.stderr)
         return SALIDA_USO
     print(f"claude: {version_de('claude')}")
-    print(f"codex: {version_de('codex')}")
     grupos = [
         (f"Claude · {cuenta_lib.etiqueta_de(cuenta)}", revisar_cuenta_de_claude(cuenta))
         for cuenta in transcripciones_lib.cuentas_claude()
     ]
-    cuentas_de_codex = codex_lib.cuentas_codex(os.getcwd())
-    grupos += [(f"Codex · {codex_lib.etiqueta(home)}", revisar_cuenta_de_codex(home)) for home in cuentas_de_codex]
-    if not cuentas_de_codex:
-        grupos.append(("Codex · no signed-in accounts", []))
     desconocidos = imprimir(grupos)
     if desconocidos:
         print(f"{desconocidos} {'check' if desconocidos == 1 else 'checks'} with unknown format")

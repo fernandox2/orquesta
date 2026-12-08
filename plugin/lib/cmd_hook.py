@@ -4,15 +4,14 @@ import subprocess
 import sys
 
 import orquesta_cuenta as cuenta_lib
-from orquesta_codex import modo_mixto
 from orquesta_platform import IS_WINDOWS, native_path, popen_detached, same_path, which
 from orquesta_registro import config_value
 
 RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 ORIGENES_CON_REGLAS = ("startup", "clear", "compact")
 BASE_RULES = "rules.md"
-CODEX_RULES = "rules-codex.md"
 MIGRATION_NOTICE = "Orquesta updated this account to 2.0: status line and terminal commands now use 'orquesta <command>'"
+PROVIDER_NOTICE = "Orquesta 3 uses Claude models in this plugin. Install Orquesta for Codex for Codex work."
 USO = "usage: orquesta hook {session-start,guard}"
 
 
@@ -32,17 +31,28 @@ def leer_reglas(nombre):
         return ""
 
 
-def reglas_de_codex(directorio):
-    if not modo_mixto(directorio):
-        return ""
-    reglas = leer_reglas(CODEX_RULES)
-    return "\n" + reglas if reglas else ""
+def announce_provider_migration(cuenta, directory):
+    marker = os.path.join(cuenta, "orquesta-provider-migration")
+    if os.path.exists(marker):
+        return False
+    values = (config_value(key, directory, "").lower() for key in ("orquesta.mode", "orquesta.modo"))
+    if not any(value in ("mixto", "mixed") for value in values):
+        return False
+    try:
+        with open(marker, "x", encoding="utf-8") as stream:
+            stream.write("3\n")
+    except FileExistsError:
+        return False
+    return True
 
 
-def imprimir_reglas(directorio, migrated):
-    reglas = leer_reglas(BASE_RULES) + reglas_de_codex(directorio)
+def imprimir_reglas(migrated, provider_migration):
+    parts = [leer_reglas(BASE_RULES).rstrip("\n")]
     if migrated:
-        reglas = "\n".join(parte for parte in (reglas.rstrip("\n"), MIGRATION_NOTICE) if parte)
+        parts.append(MIGRATION_NOTICE)
+    if provider_migration:
+        parts.append(PROVIDER_NOTICE)
+    reglas = "\n".join(part for part in parts if part)
     if reglas:
         salida = {
             "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": reglas}
@@ -95,6 +105,8 @@ def intentar(accion, *argumentos):
 
 
 def session_start():
+    if os.environ.get("ORQUESTA_MANAGED") == "1":
+        return 0
     entrada = leer_entrada()
     origen = entrada.get("source")
     if origen not in ORIGENES_CON_REGLAS:
@@ -103,15 +115,17 @@ def session_start():
     directorio = native_path(cwd) if isinstance(cwd, str) else None
     directorio = directorio if directorio and os.path.isdir(directorio) else None
     migrated = False
+    provider_migration = False
     if origen == "startup":
         intentar(lanzar_limpieza, directorio)
         intentar(lanzar_enlace_de_memoria, directorio)
         cuenta = cuenta_lib.cuenta_actual()
+        provider_migration = intentar(announce_provider_migration, cuenta, directorio)
         if intentar(refrescar_copia_estable, cuenta):
             migrated = intentar(migrate_settings, cuenta)
         if os.path.isdir(cuenta_lib.ruta_estable(cuenta)):
             intentar(cuenta_lib.refrescar_explore_propio, RAIZ_PLUGIN, cuenta)
-    intentar(imprimir_reglas, directorio, migrated)
+    intentar(imprimir_reglas, migrated, provider_migration)
     return 0
 
 

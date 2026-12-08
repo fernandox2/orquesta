@@ -12,9 +12,8 @@ import unittest
 import uuid
 from unittest import mock
 
-from support import IS_WINDOWS, LIB, OrquestaTestCase, wait_until, write_file
+from support import IS_WINDOWS, LIB, OrquestaTestCase, find_shell, wait_until, write_file
 
-from cmd_codex import git_bash
 
 import orquesta_platform as plat
 
@@ -461,7 +460,7 @@ class InUseTests(OrquestaTestCase):
 
     @unittest.skipUnless(IS_WINDOWS, "Git Bash runs only on Windows")
     def test_in_use_on_windows_with_git_bash_inside_the_directory(self):
-        bash = git_bash()
+        bash = find_shell("bash")
         if bash is None:
             self.skipTest("needs Git Bash")
         directory = self.make_dir()

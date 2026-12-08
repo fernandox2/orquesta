@@ -22,40 +22,23 @@ class ConfigTests(OrquestaTestCase):
         self.git("config", "--global", key, value)
 
     def test_reads_the_new_key(self):
-        self.set_config("orquesta.mode", "claude")
-        self.assertEqual(registro.config_value("orquesta.mode"), "claude")
-
-    def test_reads_the_old_key_when_the_new_one_has_no_value(self):
-        self.set_config("orquesta.modo", "claude")
-        self.assertEqual(registro.config_value("orquesta.mode"), "claude")
+        self.set_config("orquesta.example", "claude")
+        self.assertEqual(registro.config_value("orquesta.example"), "claude")
 
     def test_the_new_key_wins_when_both_have_a_value(self):
-        self.set_config("orquesta.modo", "mixto")
-        self.set_config("orquesta.mode", "claude")
-        self.assertEqual(registro.config_value("orquesta.mode"), "claude")
-
-    def test_an_empty_new_value_counts_as_no_value(self):
-        self.set_config("orquesta.modo", "mixto")
-        self.set_config("orquesta.mode", "")
-        self.assertEqual(registro.config_value("orquesta.mode"), "mixed")
-
-    def test_mixto_is_normalized_to_mixed(self):
-        for key, value in (("orquesta.modo", "mixto"), ("orquesta.mode", "mixto"), ("orquesta.mode", "Mixto")):
-            with self.subTest(key=key, value=value):
-                self.git("config", "--global", "--unset-all", "orquesta.modo", check=False)
-                self.git("config", "--global", "--unset-all", "orquesta.mode", check=False)
-                self.set_config(key, value)
-                self.assertEqual(registro.config_value("orquesta.mode"), "mixed")
+        self.set_config("orquesta.directo", "false")
+        self.set_config("orquesta.direct", "true")
+        self.assertEqual(registro.config_value("orquesta.direct"), "true")
 
     def test_other_values_are_returned_as_they_are(self):
-        self.set_config("orquesta.mode", "claude")
-        self.assertEqual(registro.config_value("orquesta.mode"), "claude")
-        self.set_config("orquesta.mode", "mixed")
-        self.assertEqual(registro.config_value("orquesta.mode"), "mixed")
+        self.set_config("orquesta.example", "claude")
+        self.assertEqual(registro.config_value("orquesta.example"), "claude")
+        self.set_config("orquesta.example", "mixed")
+        self.assertEqual(registro.config_value("orquesta.example"), "mixed")
 
     def test_default_when_neither_key_has_a_value(self):
-        self.assertIsNone(registro.config_value("orquesta.mode"))
-        self.assertEqual(registro.config_value("orquesta.mode", default="claude"), "claude")
+        self.assertIsNone(registro.config_value("orquesta.example"))
+        self.assertEqual(registro.config_value("orquesta.example", default="claude"), "claude")
 
     def test_extra_git_options_reach_the_old_key_too(self):
         self.set_config("orquesta.limpieza", "yes")
@@ -98,27 +81,27 @@ class ConfigTests(OrquestaTestCase):
                 self.git("config", "--global", "--unset-all", old)
 
     def test_key_in_use_is_the_new_key_when_neither_has_a_value(self):
-        self.assertEqual(registro.config_key_in_use("orquesta.compare"), "orquesta.compare")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct"), "orquesta.direct")
 
     def test_key_in_use_is_the_old_key_when_only_it_has_a_value(self):
-        self.set_config("orquesta.comparar", "3")
-        self.assertEqual(registro.config_key_in_use("orquesta.compare"), "orquesta.comparar")
+        self.set_config("orquesta.directo", "3")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct"), "orquesta.directo")
 
     def test_key_in_use_is_the_new_key_when_it_has_a_value(self):
-        self.set_config("orquesta.compare", "1")
-        self.assertEqual(registro.config_key_in_use("orquesta.compare"), "orquesta.compare")
-        self.set_config("orquesta.comparar", "3")
-        self.assertEqual(registro.config_key_in_use("orquesta.compare"), "orquesta.compare")
+        self.set_config("orquesta.direct", "1")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct"), "orquesta.direct")
+        self.set_config("orquesta.directo", "3")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct"), "orquesta.direct")
 
     def test_key_in_use_zero_counts_as_a_value(self):
-        self.set_config("orquesta.comparar", "0")
-        self.assertEqual(registro.config_key_in_use("orquesta.compare"), "orquesta.comparar")
+        self.set_config("orquesta.directo", "0")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct"), "orquesta.directo")
 
     def test_key_in_use_honors_extra_git_options_and_the_directory(self):
         repo = self.git_repo(os.path.join(self.tmp, "repo"), remote=False)
-        self.git("config", "orquesta.comparar", "2", cwd=repo)
-        self.assertEqual(registro.config_key_in_use("orquesta.compare", args=("--global",)), "orquesta.compare")
-        self.assertEqual(registro.config_key_in_use("orquesta.compare", directory=repo), "orquesta.comparar")
+        self.git("config", "orquesta.directo", "2", cwd=repo)
+        self.assertEqual(registro.config_key_in_use("orquesta.direct", args=("--global",)), "orquesta.direct")
+        self.assertEqual(registro.config_key_in_use("orquesta.direct", directory=repo), "orquesta.directo")
 
     def test_key_without_alias_is_its_own_key_in_use(self):
         self.assertEqual(registro.config_key_in_use("user.name"), "user.name")
@@ -166,7 +149,6 @@ class EnvTests(OrquestaTestCase):
             registro.ENV_ALIASES,
             {
                 "ORQUESTA_ACCOUNTS": "ORQUESTA_CUENTAS",
-                "ORQUESTA_CODEX_ACCOUNTS": "ORQUESTA_CODEX_CUENTAS",
                 "ORQUESTA_DATA": "ORQUESTA_DATOS",
                 "ORQUESTA_SHELL_RC": "ORQUESTA_ZSHRC",
                 "ORQUESTA_MODEL": "ORQUESTA_MODELO",
@@ -177,16 +159,10 @@ class EnvTests(OrquestaTestCase):
         self.assertEqual(
             registro.CONFIG_ALIASES,
             {
-                "orquesta.mode": "orquesta.modo",
                 "orquesta.cleanup": "orquesta.limpieza",
                 "orquesta.direct": "orquesta.directo",
-                "orquesta.compare": "orquesta.comparar",
-                "orquesta.codexAccounts": "orquesta.codexCuentas",
-                "orquesta.codexReserve": "orquesta.codexReserva",
-                "orquesta.codexModel": "orquesta.codexModelo",
             },
         )
-        self.assertEqual(registro.VALUE_ALIASES, {"orquesta.mode": {"mixto": "mixed"}})
 
 
 class DataDirTests(OrquestaTestCase):

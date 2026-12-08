@@ -1,0 +1,5 @@
+{
+  "kind": "mechanical",
+  "brief": "Update README.md so it says the client retries at most 2 times. Keep the heading and the timeout sentence. Only edit the README.",
+  "grade": ["python", "grade.py"]
+}

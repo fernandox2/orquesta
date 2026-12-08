@@ -1,11 +1,11 @@
 ---
 name: configure
-description: Sets up Orquesta for this Claude Code account (status line, Explore agent, model, terminal commands). Asks for confirmation before changing anything.
+description: Sets up Orquesta for this Claude Code account (status line, Explore agent and terminal commands). Asks for confirmation before changing anything.
 argument-hint: "[--auto-cleanup] [--no-explore] [--statusline] [--remove]"
 disable-model-invocation: true
 ---
 
-Set up Orquesta for the current account. A plugin cannot set the status line or model, replace the `Explore` agent, or add commands to the terminal. Use `orquesta configure` for those changes.
+Set up Orquesta for the current account. A plugin cannot set the status line, replace the `Explore` agent, or add commands to the terminal. Use `orquesta configure` for those changes.
 
 1. Run `orquesta configure --dry-run $ARGUMENTS` and show the output verbatim.
 2. Briefly explain the proposed changes and any warnings. Ask whether to apply them and wait for the answer.

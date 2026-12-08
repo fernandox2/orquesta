@@ -281,6 +281,8 @@ class MetricsTests(OrquestaTestCase):
             """)
 
     def metrics(self, *args, cwd=None, status=0, env_extra=None):
+        if args[0] == "report":
+            args = (args[0], "--legacy", *args[1:])
         result = self.run_orquesta("metrics", *args, cwd=cwd or self.task, env_extra=env_extra)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
@@ -293,9 +295,6 @@ class MetricsTests(OrquestaTestCase):
 
     def last(self, kind):
         return self.events(kind)[-1]
-
-    def close(self, *extra, clase="normal", implementer="sonnet", **options):
-        return self.metrics("close", "--class", clase, "--implementer", implementer, *extra, **options)
 
     def report(self, *args, **options):
         return json.loads(self.metrics("report", "--json", *args, **options).stdout)
@@ -342,108 +341,6 @@ class MetricsTests(OrquestaTestCase):
         self.metrics("verify", "--", "npm", "test with spaces", status=3)
         self.assertEqual(self.fake_calls("npm")[0]["argv"], ["test with spaces"])
         self.assertEqual(self.last("verificacion")["codigo"], 3)
-
-    def test_close_first_ci_head_pr_and_legacy_class(self):
-        runs = [
-            {"headSha": "zzz", "conclusion": "", "status": "in_progress", "createdAt": "2026-01-01T09:00:00Z"},
-            {"headSha": "bbb", "conclusion": "success", "status": "completed", "createdAt": "2026-01-01T11:00:00Z"},
-            {"headSha": "aaa", "conclusion": "success", "status": "completed", "createdAt": "2026-01-01T10:05:00Z"},
-            {"headSha": "aaa", "conclusion": "failure", "status": "completed", "createdAt": "2026-01-01T10:00:00Z"},
-        ]
-        write_file(self.runs, json.dumps(runs))
-        result = self.close("--rounds", "2", "--findings", "1")
-        event = self.last("cierre")
-        self.assertIs(event["ci_primer_intento"], False)
-        self.assertEqual(event["pr"], {"numero": 12, "url": "https://example.test/pull/12"})
-        self.assertEqual(tuple(event[key] for key in ("clase", "implementador", "rondas", "hallazgos", "comparacion")),
-                         ("normal", "sonnet", 2, 1, None))
-        self.assertIn("Closure recorded: task with spaces · class normal · sonnet", result.stdout)
-        self.assertEqual(self.fake_calls("gh")[1]["argv"][:4], ["run", "list", "--branch", "feat/metrics"])
-
-        runs[3]["conclusion"] = "skipped"
-        runs[1]["conclusion"] = "failure"
-        write_file(self.runs, json.dumps(runs))
-        result = self.close(clase="mecánico", implementer="director")
-        event = self.last("cierre")
-        self.assertIs(event["ci_primer_intento"], True)
-        self.assertEqual(event["clase"], "mecanico")
-        self.assertIsNone(event["rondas"])
-        self.assertIn("class mechanical", result.stdout)
-
-    def test_close_gh_failure_and_no_ci(self):
-        self.close(env_extra={"ORQUESTA_TEST_GH_FAIL": "1"})
-        event = self.last("cierre")
-        self.assertIsNone(event["pr"])
-        self.assertIsNone(event["ci_primer_intento"])
-        calls = self.fake_calls("gh")
-        self.close("--no-ci")
-        event = self.last("cierre")
-        self.assertIsNone(event["pr"])
-        self.assertIsNone(event["ci_primer_intento"])
-        self.assertEqual(self.fake_calls("gh"), calls)
-
-    def test_close_reviewer_findings_and_usage(self):
-        result = self.close("--findings", "1", "--reviewer-findings", "2", "--no-ci")
-        self.assertEqual(self.last("cierre")["hallazgos_revisor"], 2)
-        self.assertIn("findings 1 · reviewer findings 2 ·", result.stdout)
-        self.close("--reviewer-findings", "0", "--no-ci")
-        self.assertEqual(self.last("cierre")["hallazgos_revisor"], 0)
-        result = self.close("--no-ci")
-        self.assertIsNone(self.last("cierre")["hallazgos_revisor"])
-        self.assertIn("reviewer findings — ·", result.stdout)
-        self.close("--reviewer-findings", "many", status=64)
-        self.close(clase="unknown", status=64)
-        self.metrics("close", "--class", "normal", status=64)
-        self.close("--winner", "codex", status=64)
-        self.close("--no-ci", cwd=self.tmp, status=1)
-
-    def test_close_counts_implementation_rounds_and_preserves_disk_aliases(self):
-        records = [
-            {"v": 1, "ts": "2026-01-01T00:00:00Z", "evento": "codex", "tarea": str(self.task),
-             "worktree": worktree, "ronda": count}
-            for count, worktree in ((1, str(self.task)), (2, str(self.task)), (3, str(self.task)), (1, str(self.task) + "--codex"))
-        ]
-        write_file(self.log, "".join(json.dumps(row) + "\n" for row in records))
-        self.close("--no-ci", clase="hard", implementer="codex")
-        self.assertEqual(self.last("cierre")["rondas"], 2)
-        self.assertEqual(self.last("cierre")["clase"], "dificil")
-        self.close("--rounds", "5", "--no-ci", clase="dificil", implementer="codex")
-        self.assertEqual(self.last("cierre")["rondas"], 5)
-        self.close("--no-ci", clase="mechanical")
-        self.assertEqual(self.last("cierre")["clase"], "mecanico")
-
-    def test_close_comparison_removes_only_separate_worktree_and_decrements_active_key(self):
-        separate = str(self.task) + "--codex"
-        self.git("worktree", "add", "-q", "--detach", separate, "HEAD", cwd=self.repo)
-        self.git("worktree", "lock", "--reason", "orquesta-comparacion", separate, cwd=self.repo)
-        self.git("config", "--global", "orquesta.comparar", "2")
-
-        def compare(winner, sonnet="1", codex="1"):
-            return self.close("--winner", winner, "--sonnet-findings", sonnet, "--codex-findings", codex, "--no-ci")
-
-        compare("codex", "3", "0")
-        self.assertEqual(self.last("cierre")["comparacion"], {"ganador": "codex", "hallazgos_sonnet": 3, "hallazgos_codex": 0})
-        self.assertFalse(Path(separate).exists())
-        self.assertNotIn("--codex", self.git("worktree", "list", "--porcelain", cwd=self.repo))
-        self.assertTrue(self.task.is_dir())
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.comparar"), "1")
-        result = compare("tie")
-        self.assertEqual(self.last("cierre")["comparacion"]["ganador"], "empate")
-        self.assertIn("comparison winner tie", result.stdout)
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.comparar"), "0")
-        compare("sonnet")
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.comparar"), "0")
-        self.git("config", "--global", "orquesta.comparar", "4")
-        self.close("--no-ci")
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.comparar"), "4")
-        self.git("config", "--global", "orquesta.compare", "2")
-        compare("empate")
-        self.assertEqual(self.last("cierre")["comparacion"]["ganador"], "empate")
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.compare"), "1")
-        self.assertEqual(self.git("config", "--global", "--get", "orquesta.comparar"), "4")
-        comparisons = self.report()["comparaciones"]
-        self.assertEqual(comparisons["codex_empato"], 2)
-        self.assertIn("tie", {task["ganador"] for task in comparisons["tareas"]})
 
     def test_report_legacy_events_savings_quality_comparisons_and_quota(self):
         write_known_fixture(str(self.data), str(self.account_a), str(self.account_b), os.path.join(self.tmp, "work"))
@@ -563,5 +460,4 @@ class MetricsTests(OrquestaTestCase):
         self.assertEqual(self.report("--since", "0d")["muestra"]["tareas"], 0)
         self.assertEqual(self.report("--since", "2000-01-01")["muestra"]["tareas"], 5)
         self.metrics("report", "--since", "yesterday", status=64)
-        self.metrics("unknown", status=64)
         self.metrics("report", env_extra={"ORQUESTA_DATA": os.path.join(self.tmp, "empty")})

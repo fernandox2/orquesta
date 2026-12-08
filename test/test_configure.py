@@ -69,10 +69,8 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn('"language": "spanish"', output)
         self.assertEqual(self.config(), {
             "statusLine": {"type": "command", "command": self.statusline},
-            "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}},
-            "model": "opus",
         })
-        self.assertEqual(list(self.config()), ["statusLine", "modelSettings", "model"])
+        self.assertEqual(list(self.config()), ["statusLine"])
         self.assertFalse(self.backup.exists())
         self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
         self.assertFalse(self.explore.is_symlink())
@@ -184,18 +182,19 @@ class ConfigureTests(OrquestaTestCase):
             self.assertIn(expected, output)
         self.assertEqual(self.explore.read_text(encoding="utf-8"), "user's Explore\n")
         self.assertEqual(list(self.config())[:len(original)], list(original))
-        self.assertEqual(self.config(), {**original, "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}})
+        self.assertEqual(self.config(), original)
         self.assertIn("canción", self.settings.read_text(encoding="utf-8"))
-        self.assertEqual(self.backup.read_bytes(), before)
+        self.assertFalse(self.backup.exists())
         self.configure()
-        self.assertEqual(self.backup.read_bytes(), before)
+        self.assertEqual(self.settings.read_bytes(), before)
 
         self.assertIn("Orquesta status line", self.configure("--statusline"))
         self.assertEqual(self.config()["statusLine"]["command"], self.statusline)
+        self.assertEqual(self.backup.read_bytes(), before)
         self.configure("--remove")
         self.assertEqual(self.explore.read_text(encoding="utf-8"), "user's Explore\n")
         del original["statusLine"]
-        self.assertEqual(self.config(), {**original, "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}})
+        self.assertEqual(self.config(), original)
 
     def test_remove_dry_run_then_remove(self):
         self.configure("--auto-cleanup")
@@ -205,11 +204,7 @@ class ConfigureTests(OrquestaTestCase):
         output = self.configure("--remove")
         self.assertFalse(self.stable.exists())
         self.assertFalse(self.explore.exists())
-        self.assertEqual(self.config(), {
-            "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}},
-            "model": "opus",
-        })
-        self.assertIn("Remove model and effortLevel manually", output)
+        self.assertEqual(self.config(), {})
         self.assertIn("git config --global --unset orquesta.cleanup", output)
         self.assertEqual(self.git("config", "--global", "--get", "orquesta.cleanup"), "true")
         self.assertIn("No changes", self.configure("--remove"))
