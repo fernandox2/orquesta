@@ -1,0 +1,10 @@
+{
+  "kind": "logic",
+  "brief": "Fix parse_quantity in quantity.py. Accept positive ints (excluding bool) and strings containing only ASCII decimal digits after stripping surrounding whitespace. Leading zeros are allowed. Raise ValueError for everything else. Add regression tests.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

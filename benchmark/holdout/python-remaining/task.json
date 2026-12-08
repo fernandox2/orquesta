@@ -1,0 +1,10 @@
+{
+  "kind": "logic",
+  "brief": "Fix the remaining-time behavior across duration.py and label.py. minutes_remaining(seconds) accepts an integer number of seconds, returns 0 for zero or negative seconds and rounds positive partial minutes up. remaining_label(seconds) returns 'expired' for 0 minutes, '1 minute left' for one minute and '<n> minutes left' for more. Keep both function names and add regression tests.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

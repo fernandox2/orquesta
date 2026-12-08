@@ -1,0 +1,10 @@
+{
+  "kind": "logic",
+  "brief": "Fix take_window in window.py. Return a list containing up to count items starting at the zero-based offset. A count of zero or an offset at or past the end returns an empty list. Reject non-integer offsets and counts (including booleans) with TypeError and negative offsets or counts with ValueError. Accept list and tuple inputs without modifying them. Add regression tests.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}
