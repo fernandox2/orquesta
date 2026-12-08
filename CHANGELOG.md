@@ -2,6 +2,10 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## Codex 0.2.1 · 2026-12-08
+
+- Use the native manifest in the local Codex build so Codex 0.174 discovers the five bundled lifecycle hooks.
+
 ## 3.0.0-rc.2 · 2026-12-08
 
 - Claude starts Orquesta directors on the Opus alias, assigns independent review to Opus, routes edits to Sonnet, and sends investigations to Haiku.

@@ -153,6 +153,16 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(len(self.fake_calls("codex")), 2)
         self.assertEqual(self.payload("metrics", "report", "--json")["workflow"]["tokens_per_accepted"], 220)
 
+    def test_codex_rebuild_removes_manifest_that_shadows_native_hooks(self):
+        previous = Path(self.tmp) / "marketplace" / "orquesta-codex" / "plugin.json"
+        write_file(previous, '{"name":"orquesta-codex"}')
+        self.use_codex()
+        package = Path(self.plugin_root)
+        self.assertFalse(previous.exists())
+        self.assertTrue((package / ".codex-plugin" / "plugin.json").is_file())
+        hooks = json.loads((package / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(hooks["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"})
+
     def test_review_receipt_survives_commit_and_rejects_changed_content_and_policy_downgrade(self):
         write_file(self.root / "code.py", "ANSWER = 42\n")
         write_file(self.root / "new.py", "ADDED = 1\n")
