@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 from support import OrquestaTestCase, ROOT, write_file
@@ -295,7 +296,7 @@ class WorkflowTests(OrquestaTestCase):
     def test_old_attempts_keep_usage_and_gain_nullable_columns(self):
         data = Path(self.env["ORQUESTA_DATA"])
         data.mkdir(exist_ok=True)
-        with sqlite3.connect(data / ledger.DB_NAME) as db:
+        with closing(sqlite3.connect(data / ledger.DB_NAME)) as db, db:
             db.executescript(ledger.SCHEMA.replace(
                 ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER", "",
             ))
