@@ -1,0 +1,272 @@
+{
+  "purpose": "Confirm provider-specific role routing and the independent review gate",
+  "fixture": "python-page",
+  "max_retries": [
+    0,
+    1
+  ],
+  "runs": [
+    {
+      "revision": "664f5c7e938472a5423d056ff4f43d4ec745c8ef",
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "provider": "codex",
+      "status": "unverified",
+      "route": {
+        "strategy": "direct",
+        "implement": {
+          "model": "gpt-6.2-sol",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "gpt-6.2-astra",
+          "effort": "high"
+        },
+        "explore": {
+          "model": "gpt-6-luna",
+          "effort": "low"
+        },
+        "explorations": 1,
+        "parallel": false,
+        "signature": "84b2c3d6fd628a34",
+        "estimate": {
+          "n": 0,
+          "acceptance": null,
+          "tokens_per_acceptance": null,
+          "seconds_per_acceptance": null
+        }
+      },
+      "grader": {
+        "status": "pass",
+        "exit_code": 0,
+        "seconds": 0.037
+      },
+      "attempts": [
+        {
+          "role": "explore",
+          "requested_model": "gpt-6-luna",
+          "observed_model": "gpt-6-luna",
+          "effort": "low",
+          "observed_effort": "low",
+          "status": "passed",
+          "usage": {
+            "input": 7094,
+            "cached": 36736,
+            "cache_write": 0,
+            "output": 290
+          }
+        },
+        {
+          "role": "implement",
+          "requested_model": "gpt-6.2-sol",
+          "observed_model": "gpt-6.2-sol",
+          "effort": "medium",
+          "observed_effort": "medium",
+          "status": "passed",
+          "usage": {
+            "input": 8138,
+            "cached": 104960,
+            "cache_write": 0,
+            "output": 1196
+          }
+        },
+        {
+          "role": "review",
+          "requested_model": "gpt-6.2-astra",
+          "observed_model": "gpt-6.2-astra",
+          "effort": "high",
+          "observed_effort": "high",
+          "status": "passed",
+          "usage": {
+            "input": 5496,
+            "cached": 67840,
+            "cache_write": 0,
+            "output": 661
+          }
+        }
+      ]
+    },
+    {
+      "revision": "664f5c7e938472a5423d056ff4f43d4ec745c8ef",
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "provider": "codex",
+      "status": "unverified",
+      "route": {
+        "strategy": "direct",
+        "implement": {
+          "model": "gpt-6.2-sol",
+          "effort": "medium"
+        },
+        "review": {
+          "model": "gpt-6.2-astra",
+          "effort": "high"
+        },
+        "explore": {
+          "model": "gpt-6-luna",
+          "effort": "low"
+        },
+        "explorations": 1,
+        "parallel": false,
+        "signature": "84b2c3d6fd628a34",
+        "estimate": {
+          "n": 0,
+          "acceptance": null,
+          "tokens_per_acceptance": null,
+          "seconds_per_acceptance": null
+        }
+      },
+      "grader": {
+        "status": "pass",
+        "exit_code": 0,
+        "seconds": 0.041
+      },
+      "attempts": [
+        {
+          "stage": "explore",
+          "status": "passed",
+          "seconds": 9.281,
+          "session": "01a256ae-e549-7880-8db7-7676a98a16ba",
+          "requested_model": "gpt-6-luna",
+          "model": "gpt-6-luna",
+          "effort": "low",
+          "observed_effort": "low",
+          "rounds": null,
+          "native_turns": 1,
+          "usage": {
+            "input": 6816,
+            "cached": 36992,
+            "output": 275,
+            "cache_write": 0
+          }
+        },
+        {
+          "stage": "implement",
+          "status": "passed",
+          "seconds": 22.839,
+          "session": "01a256af-098f-7970-8bd3-f0056cd1f47e",
+          "requested_model": "gpt-6.2-sol",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "observed_effort": "medium",
+          "rounds": null,
+          "native_turns": 1,
+          "usage": {
+            "input": 11912,
+            "cached": 117120,
+            "output": 955,
+            "cache_write": 0
+          }
+        },
+        {
+          "stage": "review",
+          "status": "passed",
+          "seconds": 20.822,
+          "session": "01a256af-6344-7b70-9076-3fc81718d95c",
+          "requested_model": "gpt-6.2-astra",
+          "model": "gpt-6.2-astra",
+          "effort": "high",
+          "observed_effort": "high",
+          "rounds": null,
+          "native_turns": 1,
+          "usage": {
+            "input": 5595,
+            "cached": 84864,
+            "output": 593,
+            "cache_write": 0
+          }
+        },
+        {
+          "stage": "retry",
+          "status": "passed",
+          "seconds": 19.909,
+          "session": "01a256af-b4d7-7790-9fae-f8d6b0597701",
+          "requested_model": "gpt-6.2-sol",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "observed_effort": "medium",
+          "rounds": null,
+          "native_turns": 1,
+          "usage": {
+            "input": 6147,
+            "cached": 104448,
+            "output": 732,
+            "cache_write": 0
+          }
+        },
+        {
+          "stage": "review",
+          "status": "passed",
+          "seconds": 23.398,
+          "session": "01a256b0-031d-7663-8ca1-cb0dc11ce2d8",
+          "requested_model": "gpt-6.2-astra",
+          "model": "gpt-6.2-astra",
+          "effort": "high",
+          "observed_effort": "high",
+          "rounds": null,
+          "native_turns": 1,
+          "usage": {
+            "input": 5796,
+            "cached": 87808,
+            "output": 869,
+            "cache_write": 0
+          }
+        }
+      ],
+      "change": {
+        "tree": "b2d596a7a259ece0ef7a7ca5d04aa546a31917a4",
+        "patch_sha256": "6f119dd02a1fa71aabee03f25549345d09a39e944f28a60f5ae8f47be85d49bd",
+        "patch": "diff --git a/pages.py b/pages.py\nindex c06b4a0..68267e9 100644\n--- a/pages.py\n+++ b/pages.py\n@@ -1,3 +1,8 @@\n def paginate(items, page, size):\n-    start = page * size\n-    return items[start:start + size]\n+    for name, value in ((\"page\", page), (\"size\", size)):\n+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:\n+            raise ValueError(f\"{name} must be a positive integer\")\n+\n+    start = (page - 1) * size\n+    page_items = items[start:start + size]\n+    return page_items if page_items else []\ndiff --git a/test_pages.py b/test_pages.py\nindex 773f126..6224e20 100644\n--- a/test_pages.py\n+++ b/test_pages.py\n@@ -4,5 +4,24 @@ from pages import paginate\n \n \n class PageTests(unittest.TestCase):\n+    def test_pages_start_at_one(self):\n+        items = [1, 2, 3]\n+        self.assertEqual(paginate(items, 1, 2), [1, 2])\n+        self.assertEqual(paginate(items, 2, 2), [3])\n+\n     def test_page_past_end(self):\n-        self.assertEqual(paginate([1, 2], 5, 2), [])\n+        self.assertEqual(paginate([1, 2], 2, 2), [])\n+        self.assertEqual(paginate((1, 2), 5, 2), [])\n+        self.assertEqual(paginate([], 1, 2), [])\n+\n+    def test_paginate_large_range(self):\n+        items = range(2**64)\n+        self.assertEqual(paginate(items, 2**64, 1), range(2**64 - 1, 2**64))\n+        self.assertEqual(paginate(items, 2**64 + 1, 1), [])\n+\n+    def test_page_and_size_must_be_positive_integers(self):\n+        for value in (0, -1, 1.0, \"1\", True, None):\n+            with self.subTest(page=value), self.assertRaises(ValueError):\n+                paginate([1], value, 1)\n+            with self.subTest(size=value), self.assertRaises(ValueError):\n+                paginate([1], 1, value)\n"
+      },
+      "verification": {
+        "version": 1,
+        "risk": "logic",
+        "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+        "fingerprint": "03efcf378daf5aea2d3c245113be244fe027824b2f633850545cdfdf4d144bbc",
+        "paths": [
+          "pages.py",
+          "test_pages.py"
+        ],
+        "untracked": [],
+        "checks": [
+          {
+            "id": "git-diff",
+            "status": "pass",
+            "seconds": 0
+          },
+          {
+            "id": "unit",
+            "exit_code": 0,
+            "seconds": 0.035,
+            "status": "pass"
+          },
+          {
+            "id": "independent-review",
+            "status": "fail",
+            "reviewer": "gpt-6.2-astra",
+            "findings": 1
+          }
+        ],
+        "status": "fail",
+        "review": {
+          "version": 1,
+          "fingerprint": "03efcf378daf5aea2d3c245113be244fe027824b2f633850545cdfdf4d144bbc",
+          "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+          "risk": "logic",
+          "head": "c7181fea25d73059380932b7379244e39f25d8f7",
+          "provider": "codex",
+          "session": "01a256b0-031d-7663-8ca1-cb0dc11ce2d8",
+          "task": "d37f2626-e2da-4322-89a3-be1b15d1d9d3",
+          "model": "gpt-6.2-astra",
+          "blocking": [
+            {
+              "path": "pages.py",
+              "line": 8,
+              "message": "Testing the slice\u2019s truth value can discard a valid page or raise an exception. For example, a NumPy slice containing only zero becomes [], and a multi-element slice raises ValueError. Check emptiness independently of the elements\u2019 values."
+            }
+          ],
+          "mode": "full"
+        }
+      }
+    }
+  ]
+}

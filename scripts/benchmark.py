@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
 from orquesta_ledger import UNKNOWN, total_tokens
 from orquesta_policy import write_json
+from orquesta_usage import process_output
 
 
 def git(env, root, *args):
@@ -63,7 +64,11 @@ def attempts_for(launcher, project, env, task_id):
     if metrics.returncode:
         return None, {}
     out = json.loads(metrics.stdout)
-    row = next((item for item in out["tasks"] if item["id"] == task_id), {})
+    tasks = out["tasks"]
+    # Each arm has its own ledger even if the launcher exits without returning a task ID.
+    row = tasks[0] if task_id is None and len(tasks) == 1 else next(
+        (item for item in tasks if item["id"] == task_id), {},
+    )
     return out["provider"], row
 
 
@@ -116,20 +121,14 @@ def run_arm(args, project, env, base, case, task, name, settings):
     if name == "variant":
         argv.extend(["--variant", args.variant])
     start = time.monotonic()
-    try:
-        result = subprocess.run(argv, input=task["brief"], cwd=project, env=env, capture_output=True,
-                                encoding="utf-8", errors="replace", check=False, timeout=args.budget + 15)
-        exit_code = result.returncode
-        try:
-            run = json.loads(result.stdout)
-        except ValueError:
-            run = {}
-        if result.stderr.strip():
-            print(result.stderr.rstrip(), file=sys.stderr)
-    except subprocess.TimeoutExpired:
-        run = {}
-        exit_code = 124
+    exit_code, stdout, stderr = process_output(argv, project, task["brief"], args.budget + 15, env)
     seconds = round(time.monotonic() - start, 3)
+    try:
+        run = json.loads(stdout)
+    except ValueError:
+        run = {}
+    if stderr.strip():
+        print(stderr.rstrip(), file=sys.stderr)
     error = run.get("error")
     if error or not run:
         print(f"{case.name} {name}: {error or 'no task result'} (exit {exit_code})", file=sys.stderr)
@@ -187,7 +186,7 @@ def run_case(args, case, iteration, collection):
             provider_name = provider or provider_name
             results[name] = measurement
             print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
-                  f"· {measurement['seconds']:.2f}s", flush=True)
+                  f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
         if args.offline:
             print(f"{case.name}: reproducible base {expected_base} rejected by the grader")
             return None

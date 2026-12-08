@@ -6,9 +6,10 @@ Dos plugins autónomos para desarrollo. **Orquesta para Claude Code** usa modelo
 Claude. **Orquesta para Codex** usa modelos de Codex. Comparten el motor que
 elige cómo resolver una tarea y cómo verificar el cambio.
 
-Los cambios simples pueden resolverse en la sesión actual. Los cambios de lógica
-y los críticos pasan por una revisión independiente. Orquesta mide el trabajo
-completo, incluidos la coordinación, las verificaciones y los reintentos.
+Cada plugin asigna un director, un implementador y un modelo para las
+investigaciones. Los cambios de lógica y los críticos pasan por una revisión
+independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
+la revisión, los reintentos y los intentos que fallan.
 
 ## Mediciones históricas de Orquesta 2.x
 
@@ -42,7 +43,7 @@ Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de
 
 ## Requisitos
 
-- Claude Code 2.1.292 o posterior, o Codex CLI 0.174 o posterior para su plugin autónomo.
+- Claude Code 2.1.293 o posterior, o Codex CLI 0.174 o posterior para su plugin autónomo.
 - **macOS y Linux.** `git`, Python 3.8 o posterior y un shell POSIX.
 - **Windows.** Git for Windows es obligatorio. Incluye `git` y Git Bash, que ejecuta los hooks y la barra de estado. Instala Python 3.8 o posterior, disponible como `py -3`, `python` o `python3`. Puedes usar `orquesta` desde cmd, PowerShell o Git Bash.
 - Herramientas opcionales. `gh` para PR y CI, `lsof` para consultar worktrees en uso en macOS y Linux, y Docker para recursos etiquetados.

@@ -46,7 +46,8 @@ elif "Implement" in role:
     if os.environ.get("ORQUESTA_TEST_FOCUS"):
         assert "Start with these files" in brief and '"code.py"' in brief
         assert "Orquesta will run the listed project checks" in brief
-    Path("code.py").write_bytes(b"ANSWER = 42\n")
+    fail_first = os.environ.get("ORQUESTA_TEST_FAIL_FIRST") and "Fix the current diff" not in brief
+    Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
     if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
         Path("new.py").write_bytes(b"NEW = True\n")
     result = "Implemented."
@@ -269,6 +270,15 @@ class WorkflowTests(OrquestaTestCase):
                               env_extra={"ORQUESTA_TEST_FOCUS": "1"})
         self.assertEqual(result["verification"]["review"]["mode"], "compact")
         self.assertEqual(result["route"]["selected"]["implement"], {"model": "sonnet", "effort": "medium"})
+
+    def test_failed_check_keeps_retry_usage_and_starts_review_only_after_passing(self):
+        result = self.payload("run", "--variant", "compact", "--retries", "1", "--json", input="Fix it",
+                              env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"})
+        self.assertEqual(result["status"], "accepted")
+        row, = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual([item["role"] for item in row["attempts"]], ["implement", "retry", "review-compact"])
+        self.assertEqual(ledger.total_tokens(row), 330)
+        self.assertFalse(row["first_pass"])
 
     def test_compact_review_escalates_and_reuses_the_full_review_for_high_risk_or_new_files(self):
         for flags, env, expected in (

@@ -155,6 +155,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compare-reviews", action="store_true")
     args = parser.parse_args()
+    if args.results.resolve() == args.output.resolve():
+        parser.error("write the mutation report to a separate file")
     trial = next(pair for pair in json.loads(args.results.read_text(encoding="utf-8"))["pairs"]
                  if pair["trial"] == args.trial)
     arm = trial[args.arm]
@@ -169,7 +171,7 @@ def main():
     if hashlib.sha256(brief.encode("utf-8")).hexdigest() != trial["brief_hash"]:
         parser.error("the brief does not match the trial")
     with tempfile.TemporaryDirectory(prefix="orquesta-mutation-") as folder:
-        root = Path(folder)
+        root = Path(folder).resolve()
         project = root / "project"
         env = {
             **os.environ, "ORQUESTA_DATA": str(root / "measurements"),

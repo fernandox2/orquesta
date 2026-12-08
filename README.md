@@ -6,9 +6,9 @@ Orquesta provides two independent plugins for development. **Orquesta for Claude
 uses Claude models. **Orquesta for Codex** uses Codex models. Both support local task
 routing, worktree isolation, project checks, independent review, and usage measurement.
 
-Small changes can stay in the current session. Logic and critical changes receive
-independent review from a new session. Orquesta measures the whole job, including
-coordination, verification, review, retries and failed attempts.
+Each plugin assigns a director, an implementer and a model for investigations.
+Logic and critical changes receive independent review from a new session.
+Orquesta measures coordination, verification, review, retries and failed attempts.
 
 ## Historical measurements from Orquesta 2.x
 
@@ -42,7 +42,7 @@ The last two 2.0 rows ran on the release candidate, before the rules gained two 
 
 ## Requirements
 
-- Claude Code 2.1.292 or later, or Codex CLI 0.174 or later for the standalone Codex plugin.
+- Claude Code 2.1.293 or later, or Codex CLI 0.174 or later for the standalone Codex plugin.
 - **macOS and Linux.** `git`, Python 3.8 or later, and a POSIX shell.
 - **Windows.** Git for Windows is required. It provides `git` and Git Bash, which runs the hooks and status line. Install Python 3.8 or later, available as `py -3`, `python`, or `python3`. Run `orquesta` from cmd, PowerShell, or Git Bash.
 - Optional tools include `gh` for PRs and CI, `lsof` for worktree usage on macOS and Linux, and Docker for labeled resources.
