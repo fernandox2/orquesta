@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "python",
+      "paths": [
+        "**"
+      ],
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "test",
+        "-p",
+        "test_*.py"
+      ],
+      "timeout": 900
+    },
+    {
+      "id": "evals",
+      "paths": [
+        "plugin/evals/**",
+        "test/evals.test.sh"
+      ],
+      "command": [
+        "bash",
+        "test/evals.test.sh"
+      ]
+    },
+    {
+      "id": "shell",
+      "paths": [
+        "plugin/bin/**",
+        "plugin/shell/**"
+      ],
+      "command": [
+        "sh",
+        "-c",
+        "sh -n plugin/bin/orquesta && bash -n plugin/shell/orquesta.sh && zsh -n plugin/shell/orquesta.zsh"
+      ]
+    },
+    {
+      "id": "plugin",
+      "paths": [
+        ".claude-plugin/**",
+        "plugin/.claude-plugin/**",
+        "plugin/agents/**",
+        "plugin/hooks/**",
+        "plugin/skills/**"
+      ],
+      "command": [
+        "sh",
+        "-c",
+        "claude plugin validate . && claude plugin validate plugin"
+      ]
+    }
+  ],
+  "critical_paths": [
+    "**/migrations/**",
+    "**/auth/**",
+    "**/.github/workflows/**"
+  ],
+  "mechanical_paths": [],
+  "performance_paths": [],
+  "benchmarks": []
+}
