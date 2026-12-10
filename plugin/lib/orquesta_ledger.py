@@ -82,6 +82,15 @@ def repository_key(root, git_common):
     return os.path.normcase(str(git_common if git_common else root))
 
 
+def repositories():
+    path = Path(resolve_data_dir()) / DB_NAME
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=15)) as db:
+        keys = [row[0] for row in db.execute("SELECT DISTINCT repo FROM tasks ORDER BY repo")]
+    return [os.path.dirname(key) if os.path.basename(key) == ".git" else key for key in keys]
+
+
 def start_task(provider, repo, root, kind, variant="workflow", session=None, transcript=None, cursor=0):
     task = str(uuid.uuid4())
     with connect() as db, db:

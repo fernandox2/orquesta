@@ -6,8 +6,17 @@ import time
 
 from orquesta_platform import which
 
-USO = "usage: orquesta wait-ci <pr> [--sha <sha>] [--require <check>] [--interval <s>] [--max-minutes <m>]"
+USO = """usage: orquesta wait-ci <pr> [--sha <sha>] [--require <check>] [--interval <s>] [--max-minutes <m>]
+
+exit codes:
+  0   the checks pass
+  1   a check fails
+  2   timed out while waiting
+  3   gh cannot read the PR or its checks
+  64  invalid arguments"""
 SALIDA_USO = 64
+SALIDA_GH = 3
+FALLAS_SEGUIDAS = 3
 BUCKETS_FALLIDOS = ("fail", "cancel")
 
 
@@ -35,39 +44,57 @@ def leer_argumentos(argumentos):
     return opciones
 
 
+class GhAusente(Exception):
+    pass
+
+
+class GhFalla(Exception):
+    pass
+
+
 def ejecutar_gh(argumentos):
     gh = which("gh")
     if not gh:
-        return None
+        raise GhAusente("gh is not installed or not on PATH")
     try:
         resultado = subprocess.run(
             [gh, *argumentos], capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
         )
+    except OSError as error:
+        raise GhAusente(f"cannot run gh: {error}") from error
+    try:
         return json.loads(resultado.stdout)
-    except (OSError, ValueError):
-        return None
+    except ValueError:
+        detalle = resultado.stderr.strip() or resultado.stdout.strip()
+        raise GhFalla(detalle or f"gh exited with code {resultado.returncode}") from None
 
 
 def head_del_pr(pr):
     contenido = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid"])
     head = contenido.get("headRefOid") if isinstance(contenido, dict) else None
-    return head if isinstance(head, str) else None
+    if not isinstance(head, str):
+        raise GhFalla("unexpected output from gh pr view")
+    return head
 
 
 def checks_del_pr(pr):
-    contenido = ejecutar_gh(["pr", "checks", pr, "--json", "name,state,bucket,link"])
+    try:
+        contenido = ejecutar_gh(["pr", "checks", pr, "--json", "name,state,bucket,link"])
+    except GhFalla:
+        return None
     return contenido if isinstance(contenido, list) and all(isinstance(check, dict) for check in contenido) else None
 
 
 def evaluar(opciones):
+    head = None
     if opciones["sha"]:
         head = head_del_pr(opciones["pr"])
-        if head is None:
-            return None, "could not read the PR"
         if not head.startswith(opciones["sha"]):
             return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
     checks = checks_del_pr(opciones["pr"])
     if not checks:
+        if checks is None and head is None:
+            head_del_pr(opciones["pr"])
         return None, "PR has no checks yet"
     pendientes = [c for c in checks if c.get("bucket") == "pending"]
     if pendientes:
@@ -104,8 +131,20 @@ def main(argumentos):
         print(f"orquesta wait-ci: invalid arguments\n{USO}", file=sys.stderr)
         return SALIDA_USO
     limite = time.monotonic() + opciones["max_min"] * 60
+    fallas = 0
     while True:
-        checks, motivo = evaluar(opciones)
+        try:
+            checks, motivo = evaluar(opciones)
+            fallas = 0
+        except GhAusente as error:
+            print(f"orquesta wait-ci: {error}", file=sys.stderr)
+            return SALIDA_GH
+        except GhFalla as error:
+            fallas += 1
+            if fallas >= FALLAS_SEGUIDAS:
+                print(f"orquesta wait-ci: gh cannot read the PR or its checks: {error}", file=sys.stderr)
+                return SALIDA_GH
+            checks, motivo = None, f"gh failed: {error}"
         if checks is not None:
             return informar(checks)
         remaining = limite - time.monotonic()

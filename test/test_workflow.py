@@ -177,6 +177,14 @@ class WorkflowTests(OrquestaTestCase):
         hooks = json.loads((package / "hooks" / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(set(hooks["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"})
 
+    def test_codex_package_lists_and_bundles_tasks_clean_and_wait_ci(self):
+        self.use_codex()
+        help_text = self.call("--help").stdout
+        for name in ("tasks", "clean", "wait-ci"):
+            self.assertRegex(help_text, r"(?m)^  %s\s" % name)
+            self.assertTrue((Path(self.plugin_root) / "lib" / ("cmd_%s.py" % name.replace("-", "_"))).is_file())
+        self.assertEqual(self.call("tasks", "--json").stdout.strip(), "[]")
+
     def test_review_receipt_survives_commit_and_rejects_changed_content_and_policy_downgrade(self):
         write_file(self.root / "code.py", "ANSWER = 42\n")
         write_file(self.root / "new.py", "ADDED = 1\n")

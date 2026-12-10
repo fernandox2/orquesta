@@ -1,12 +1,14 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from orquesta_platform import processes_using_many, which
-from orquesta_registro import SUFIJO_APARTE, env_value, list_worktrees
+from orquesta_registro import env_value, list_worktrees
 
-USO = "usage: orquesta tasks [--json]"
+USO = "usage: orquesta tasks [--all] [--json]"
 SIN_DATO = "—"
 FALLAS = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PENDIENTES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
@@ -27,23 +29,25 @@ def git(argumentos, cwd=None):
     return resultado.stdout.strip() if resultado.returncode == 0 else None
 
 
-def listar_worktrees():
+def entradas_de(directorio=None):
     executable = which("git")
-    entries = list_worktrees(executable) if executable else None
-    if entries is None:
-        return None
+    entries = list_worktrees(executable, directorio) if executable else None
+    return entries or None
+
+
+def worktrees_vinculados(entries):
     return [
         {"ruta": entrada["worktree"], "rama": entrada.get("branch", "")[len("refs/heads/"):] or None}
         for entrada in entries[1:]
-        if not entrada["worktree"].endswith(SUFIJO_APARTE)
     ]
 
 
-def base_de_comparacion():
-    defecto = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+def base_de_comparacion(cwd=None):
+    defecto = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=cwd)
     if defecto is None:
-        defecto = "origin/main" if git(["rev-parse", "--verify", "--quiet", "origin/main"]) else "origin/master"
-    return defecto if git(["rev-parse", "--verify", "--quiet", defecto]) else None
+        origin_main = git(["rev-parse", "--verify", "--quiet", "origin/main"], cwd=cwd)
+        defecto = "origin/main" if origin_main else "origin/master"
+    return defecto if git(["rev-parse", "--verify", "--quiet", defecto], cwd=cwd) else None
 
 
 def commits_por_delante(ruta, base):
@@ -58,17 +62,24 @@ def tiene_cambios(ruta):
     return None if estado is None else bool(estado)
 
 
-def consultar_prs():
+def consultar_prs(ramas, cwd=None):
     gh = which("gh")
     if not gh:
         return None
     limite = env_value("ORQUESTA_PR_LIMIT", "300")
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(ramas)))) as pool:
+        listas = list(pool.map(lambda rama: prs_de_la_rama(gh, rama, limite, cwd), ramas))
+    return None if None in listas else [pr for lista in listas for pr in lista]
+
+
+def prs_de_la_rama(gh, rama, limite, cwd):
     try:
         resultado = subprocess.run(
             [
-                gh, "pr", "list", "--state", "all", "--limit", limite, "--json",
+                gh, "pr", "list", "--state", "all", "--head", rama, "--limit", limite, "--json",
                 "number,state,isDraft,headRefName,statusCheckRollup",
             ],
+            cwd=cwd,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -112,7 +123,7 @@ def estado_del_ci(pr):
     return "green" if valores else None
 
 
-def construir_fila(worktree, base, prs, uso):
+def construir_fila(worktree, base, prs, uso, repo=None):
     ruta = worktree["ruta"]
     existe = os.path.isdir(ruta)
     fila = {
@@ -124,6 +135,7 @@ def construir_fila(worktree, base, prs, uso):
         "pr": None,
         "ci": None,
         "en_uso": bool(uso[ruta]) if existe and uso is not None else None,
+        "repo": repo,
     }
     pr = pr_de_la_rama(prs, worktree["rama"]) if prs is not None and worktree["rama"] else None
     if pr:
@@ -138,11 +150,11 @@ def texto_de_pr(fila, hay_gh):
     return f"#{fila['pr']['numero']} {fila['pr']['estado']}" if fila["pr"] else "no PR"
 
 
-def textos_de(fila, hay_gh):
+def textos_de(fila, hay_gh, con_repo):
     cambios = SIN_DATO if fila["cambios"] is None else ("yes" if fila["cambios"] else "no")
     adelante = SIN_DATO if fila["adelante"] is None else str(fila["adelante"])
     uso = SIN_DATO if fila["en_uso"] is None else ("in use" if fila["en_uso"] else "")
-    return (
+    textos = (
         fila["nombre"],
         fila["rama"] or "(detached)",
         cambios,
@@ -151,35 +163,87 @@ def textos_de(fila, hay_gh):
         fila["ci"] or SIN_DATO,
         uso,
     )
+    return textos + (os.path.basename(fila["repo"].rstrip("/\\")),) if con_repo else textos
 
 
-def imprimir_tabla(filas, hay_gh):
-    renglones = [ENCABEZADOS] + [textos_de(fila, hay_gh) for fila in filas]
-    anchos = [max(len(renglon[i]) for renglon in renglones) for i in range(len(ENCABEZADOS))]
+def imprimir_tabla(filas, repos_con_gh, con_repo):
+    encabezados = ENCABEZADOS + (("REPO",) if con_repo else ())
+    renglones = [encabezados] + [textos_de(fila, fila["repo"] in repos_con_gh, con_repo) for fila in filas]
+    anchos = [max(len(renglon[i]) for renglon in renglones) for i in range(len(encabezados))]
     for renglon in renglones:
         linea = "  ".join(texto.ljust(ancho) for texto, ancho in zip(renglon, anchos)).rstrip()
         print(linea)
+
+
+def repositorios_registrados():
+    import orquesta_ledger
+
+    try:
+        return orquesta_ledger.repositories()
+    except (OSError, sqlite3.Error, ValueError):
+        print("orquesta tasks: could not read the task ledger; listing the current repository only", file=sys.stderr)
+        return []
+
+
+def repositorios_a_listar(todos):
+    actual = entradas_de()
+    candidatos = []
+    if actual is not None:
+        candidatos.append((actual[0]["worktree"], actual))
+    if todos:
+        candidatos += [(ruta, None) for ruta in repositorios_registrados()]
+    vistos = set()
+    unicos = []
+    for ruta, entradas in candidatos:
+        real = os.path.realpath(ruta)
+        if real in vistos or not os.path.isdir(ruta):
+            continue
+        vistos.add(real)
+        unicos.append((ruta, entradas))
+    return actual is not None, unicos
+
+
+def reunir(ruta, entradas):
+    entradas = entradas or entradas_de(ruta)
+    if not entradas:
+        return {"repo": ruta, "worktrees": [], "base": None, "prs": None}
+    repo = entradas[0]["worktree"]
+    worktrees = worktrees_vinculados(entradas)
+    if not worktrees:
+        return {"repo": repo, "worktrees": [], "base": None, "prs": None}
+    return {
+        "repo": repo, "worktrees": worktrees,
+        "base": base_de_comparacion(repo),
+        "prs": consultar_prs([worktree["rama"] for worktree in worktrees if worktree["rama"]], repo),
+    }
 
 
 def main(argumentos):
     if argumentos in (["--help"], ["-h"]):
         print(USO)
         return 0
-    if argumentos not in ([], ["--json"]):
+    opciones = set(argumentos)
+    if len(opciones) != len(argumentos) or not opciones <= {"--json", "--all"}:
         print(f"orquesta tasks: unknown option\n{USO}", file=sys.stderr)
         return 2
-    worktrees = listar_worktrees()
-    if worktrees is None:
+    todos = "--all" in opciones
+    en_repositorio, repositorios = repositorios_a_listar(todos)
+    if not todos and not en_repositorio:
         print("orquesta tasks: run this command inside a Git repository", file=sys.stderr)
         return 1
-    base = base_de_comparacion()
-    prs = consultar_prs()
-    uso = processes_using_many(worktree["ruta"] for worktree in worktrees)
-    filas = [construir_fila(worktree, base, prs, uso) for worktree in worktrees]
-    if argumentos == ["--json"]:
+    with ThreadPoolExecutor(max_workers=min(8, len(repositorios) or 1)) as pool:
+        grupos = list(pool.map(lambda par: reunir(*par), repositorios))
+    rutas = [worktree["ruta"] for grupo in grupos for worktree in grupo["worktrees"]]
+    uso = processes_using_many(rutas)
+    filas = [
+        construir_fila(worktree, grupo["base"], grupo["prs"], uso, grupo["repo"])
+        for grupo in grupos for worktree in grupo["worktrees"]
+    ]
+    if "--json" in opciones:
         print(json.dumps(filas, ensure_ascii=False, indent=2))
     elif not filas:
         print("No linked worktrees")
     else:
-        imprimir_tabla(filas, prs is not None)
+        con_gh = {grupo["repo"] for grupo in grupos if grupo["prs"] is not None}
+        imprimir_tabla(filas, con_gh, todos)
     return 0
