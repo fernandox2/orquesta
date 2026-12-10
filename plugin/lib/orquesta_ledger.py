@@ -14,8 +14,9 @@ from orquesta_registro import directorio_de_datos, resolve_data_dir
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
 ATTEMPT_COLUMNS = {
     "requested_model": "TEXT", "observed_model": "TEXT", "observed_effort": "TEXT", "rounds": "INTEGER",
-    "native_turns": "INTEGER",
+    "native_turns": "INTEGER", "review": "TEXT",
 }
+REVIEW_MODES = ("compact", "full", "full-fallback")
 FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
 DB_NAME = "workflows.sqlite3"
 SCHEMA = """
@@ -34,7 +35,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
     session TEXT, model TEXT, effort TEXT, usage TEXT,
     api_usd REAL, billed_usd REAL,
-    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER
+    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,
+    review TEXT
 );
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
@@ -147,6 +149,11 @@ def end_attempt(identifier, result, seconds, status):
              result.get("observed_model"), result.get("observed_effort"), result.get("rounds"),
              result.get("native_turns"), identifier),
         )
+
+
+def label_review(attempts, outcome):
+    with connect() as db, db:
+        db.executemany("UPDATE attempts SET review=? WHERE id=?", ((outcome, attempt) for attempt in attempts))
 
 
 def editor_sessions(task):
@@ -278,7 +285,7 @@ def task_rows(provider, since=0, repo=None):
         attempts = {}
         for row in db.execute(f"""
             SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd,
-                   requested_model, observed_model, observed_effort, rounds, native_turns
+                   requested_model, observed_model, observed_effort, rounds, native_turns, review
             FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
         """, args):
             attempt = dict(row)
@@ -313,6 +320,23 @@ def elapsed(task):
 
 def p95(values):
     return sorted(values)[math.ceil(len(values) * 0.95) - 1] if values else None
+
+
+def review_totals(rows):
+    groups = {mode: {"attempts": 0, "tokens": 0, "reasons": {}} for mode in REVIEW_MODES}
+    for task in rows:
+        for attempt in task["attempts"]:
+            mode, _, reason = (attempt.get("review") or "").partition(":")
+            if mode not in groups:
+                continue
+            group = groups[mode]
+            group["attempts"] += 1
+            if group["tokens"] is not None:
+                group["tokens"] = (group["tokens"] + sum(attempt["usage"][key] for key in UNKNOWN)
+                                   if accounted(attempt["usage"]) else None)
+            if reason and attempt["role"] == "review":
+                group["reasons"][reason] = group["reasons"].get(reason, 0) + 1
+    return groups
 
 
 def totals(rows):

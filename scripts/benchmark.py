@@ -120,6 +120,8 @@ def run_arm(args, project, env, base, case, task, name, settings):
             argv.extend(["--model", settings["implement"]["model"]])
     if name == "variant":
         argv.extend(["--variant", args.variant])
+    if name == "workflow" and args.variant:
+        argv.extend(["--variant", "full"])
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(argv, project, task["brief"], args.budget + 15, env)
     seconds = round(time.monotonic() - start, 3)

@@ -223,9 +223,14 @@ def review_command(args, root, repo, base, data, attached):
     ledger.record_quota(provider.NAME, account, windows)
     status = "failed"
     try:
-        with ledger.reserve(account, router.capacity(windows), 1, args.timeout + 60):
+        report = policy.check_change(root, current, data, risk, require_review=False,
+                                     cache=checks_cache_enabled(args))
+        failed = [item["id"] for item in report["checks"] if item["status"] == "fail"]
+        if failed:
+            raise policy.WorkflowError(f"Checks failed before review: {', '.join(failed)}")
+        with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + 60):
             receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
-                                             lambda: args.timeout, output=args.output)
+                                             lambda: args.timeout, output=args.output, report=report)
         status = "answered"
         if args.json:
             print_json(receipt)
@@ -251,7 +256,8 @@ def run_command(args, root, repo, base, data, attached):
         decision = stored
     else:
         decision = decision_for(args, root, repo, base, data, attached, baseline=args.baseline)
-    variant = getattr(args, "variant", None) or "full"
+    requested = getattr(args, "variant", None)
+    variant = requested if requested in ("compact", "focused") else "full"
     if variant != "full":
         decision = {**decision, "selected": {**decision["selected"], "variant": variant}}
         decision["selected"]["signature"] = router.signature(decision["selected"])
@@ -264,6 +270,7 @@ def run_command(args, root, repo, base, data, attached):
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
             baseline=args.baseline, budget=args.budget, variant=variant, cache=checks_cache_enabled(args),
+            review_variant="full" if requested == "full" else "compact",
         )
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
@@ -296,7 +303,8 @@ def report_metrics(args):
     report = {
         "version": 1, "provider": provider.NAME, "since_days": int(args.since[:-1]),
         "workflow": ledger.totals(changes), "unpaired_baseline": ledger.totals(baseline),
-        "quota_window_observations": ledger.quota_deltas(provider.NAME, since), "tasks": rows,
+        "quota_window_observations": ledger.quota_deltas(provider.NAME, since),
+        "reviews": ledger.review_totals(rows), "tasks": rows,
     }
     if args.json:
         print_json(report)
@@ -317,6 +325,12 @@ def report_metrics(args):
             print(f"Account quota {window['window']} · {window['points']:g} pp · {window['n']} observations")
     else:
         print("Account quota change unknown")
+    for mode, group in report["reviews"].items():
+        if group["attempts"]:
+            reasons = "".join(f" · {reason} {count}" for reason, count in sorted(group["reasons"].items()))
+            attempts = group["attempts"]
+            print(f"Reviews {mode} · {attempts} {'attempt' if attempts == 1 else 'attempts'} · "
+                  f"{known(group['tokens'])} tokens{reasons}")
     return 0
 
 
