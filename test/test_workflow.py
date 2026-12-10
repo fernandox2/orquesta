@@ -47,6 +47,8 @@ elif "Implement" in role:
     if os.environ.get("ORQUESTA_TEST_FOCUS"):
         assert "Start with these files" in brief and '"code.py"' in brief
         assert "Orquesta will run the listed project checks" in brief
+    if os.environ.get("ORQUESTA_TEST_BRIEFS") and "Fix the current diff" in brief:
+        Path(os.environ["ORQUESTA_TEST_BRIEFS"]).write_text(brief, encoding="utf-8")
     fail_first = os.environ.get("ORQUESTA_TEST_FAIL_FIRST") and "Fix the current diff" not in brief
     Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
     if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
@@ -409,6 +411,176 @@ class WorkflowTests(OrquestaTestCase):
         receipt = self.payload("review", "--task", task, "--json", "--brief", "-", input="Set the answer to 42")
         self.assertFalse(receipt["blocking"])
         self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+
+    def drop_tracked_policy(self):
+        self.git("rm", "-q", ".orquesta.json", cwd=self.root)
+        self.git("commit", "-qm", "drop policy", cwd=self.root)
+
+    def local_policy(self):
+        path = self.root / ".git" / "orquesta" / "policy.json"
+        self.call("prepare", "--local")
+        write_file(path, json.dumps(self.policy) + "\n")
+        return path
+
+    def verify_any(self, *args, cwd=None, env_extra=None):
+        result = self.run_orquesta("verify", "--json", *args, cwd=cwd or self.root, env_extra=env_extra)
+        return result, json.loads(result.stdout)
+
+    def counting_check(self):
+        counter = Path(self.tmp) / "executions"
+        self.policy["checks"][0]["command"] = [
+            "python", "-c", "import sys; open(sys.argv[1], 'a').write('x'); import code; assert code.ANSWER == 42",
+            str(counter),
+        ]
+        self.commit_policy()
+        return lambda: len(counter.read_text()) if counter.exists() else 0
+
+    def check_status(self, report, name="unit"):
+        return next(item for item in report["checks"] if item["id"] == name)
+
+    def test_local_policy_is_shared_by_worktrees_and_ignored_in_ci(self):
+        self.drop_tracked_policy()
+        self.assertIn("orquesta prepare --local", self.call("verify", status=1).stderr)
+        created = self.call("prepare", "--local")
+        path = self.root / ".git" / "orquesta" / "policy.json"
+        self.assertIn(str(path), created.stdout)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.root), "")
+        self.assertIn("already exists", self.call("prepare", "--local", status=1).stderr)
+        write_file(path, json.dumps(self.policy) + "\n")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.call("review", "--brief", "-", input="Set the answer")
+        result, report = self.verify_any()
+        self.assertEqual((result.returncode, report["status"], report["policy_source"]), (0, "pass", "local"))
+        self.assertIn("Policy: local", self.call("verify").stdout)
+        self.assertEqual(self.payload("route", "--json")["policy_source"], "local")
+        self.assertIn("Policy: local", self.call("route", "--explain").stdout)
+
+        second = Path(self.tmp) / "second"
+        self.git("worktree", "add", "-q", "-b", "other", str(second), cwd=self.root)
+        write_file(second / "code.py", "ANSWER = 42\n")
+        _, shared = self.verify_any(cwd=second)
+        self.assertEqual(shared["policy_source"], "local")
+        self.assertEqual(self.check_status(shared)["status"], "pass")
+
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "answer", cwd=self.root)
+        ci = self.call("verify", "--ci", "--base", base, status=1)
+        self.assertIn("Create .orquesta.json", ci.stderr)
+
+        self.policy = {"version": 1, "checks": []}
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 7\n")
+        _, tracked = self.verify_any()
+        self.assertEqual(tracked["policy_source"], "base")
+        self.assertNotIn("unit", [item["id"] for item in tracked["checks"]])
+
+    def test_stop_hook_accepts_a_change_verified_with_the_local_policy(self):
+        self.drop_tracked_policy()
+        self.local_policy()
+        transcript = Path(self.tmp) / "local.jsonl"
+        write_file(transcript, "")
+        hook = json.dumps({"cwd": str(self.root), "session_id": "local", "transcript_path": str(transcript)})
+        context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--json")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        self.call("track", "stop", input=hook)
+        self.assertEqual(self.payload("metrics", "report", "--json")["workflow"]["accepted"], 1)
+
+    def test_a_passing_check_runs_once_until_the_content_or_the_hour_changes(self):
+        executions = self.counting_check()
+        cache = self.root / ".git" / "orquesta" / "checks.json"
+        result = self.payload("run", "--json", "--brief", "-", input="Set the answer to 42")
+        self.assertEqual((result["status"], executions()), ("accepted", 1))
+        self.assertNotIn("cached", self.check_status(result["verification"]))
+        _, report = self.verify_any()
+        self.assertEqual((report["status"], executions()), ("pass", 1))
+        self.assertTrue(self.check_status(report)["cached"])
+        self.assertIn("unit cached", self.call("verify").stdout)
+
+        write_file(self.root / "code.py", "ANSWER = 42\nOTHER = 1\n")
+        self.verify_any()
+        self.assertEqual(executions(), 2)
+        self.verify_any()
+        self.assertEqual(executions(), 2)
+
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        stored["checks"]["unit"]["passed_at"] -= 3601
+        write_file(cache, json.dumps(stored))
+        self.verify_any()
+        self.assertEqual(executions(), 3)
+
+        write_file(cache, "{not json")
+        self.verify_any()
+        self.assertEqual(executions(), 4)
+        self.assertIn("unit", json.loads(cache.read_text(encoding="utf-8"))["checks"])
+
+        write_file(self.root / "code.py", "ANSWER = 43\n")
+        for expected in (5, 6):
+            _, failed = self.verify_any()
+            self.assertEqual((self.check_status(failed)["status"], executions()), ("fail", expected))
+
+    def test_a_check_that_changes_the_tree_is_not_cached(self):
+        self.policy["checks"][0]["command"] = [
+            "python", "-c", "import pathlib, sys; pathlib.Path('drift.txt').write_text('x'); "
+            "open(sys.argv[1], 'a').write('x')", str(Path(self.tmp) / "executions"),
+        ]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        cache = self.root / ".git" / "orquesta" / "checks.json"
+        counter = Path(self.tmp) / "executions"
+        self.verify_any()
+        self.assertEqual((len(counter.read_text()), cache.exists()), (1, False))
+        _, second = self.verify_any()
+        self.assertEqual((len(counter.read_text()), self.check_status(second).get("cached")), (2, None))
+        self.verify_any()
+        self.assertEqual(len(counter.read_text()), 2)
+
+    def test_ci_and_benchmark_runs_never_touch_the_checks_cache(self):
+        executions = self.counting_check()
+        cache = self.root / ".git" / "orquesta" / "checks.json"
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.call("review", "--brief", "-", input="Set the answer")
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        _, benchmark = self.verify_any(env_extra={"ORQUESTA_BENCHMARK": "1"})
+        self.assertEqual((executions(), cache.exists()), (1, False))
+        self.assertNotIn("cached", self.check_status(benchmark))
+        self.verify_any()
+        stored = cache.read_bytes()
+        self.assertEqual(executions(), 2)
+        self.verify_any(env_extra={"ORQUESTA_BENCHMARK": "1"})
+        self.assertEqual((executions(), cache.read_bytes()), (3, stored))
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "answer", cwd=self.root)
+        result, report = self.verify_any("--ci", "--base", base)
+        self.assertEqual((result.returncode, executions(), cache.read_bytes()), (0, 4, stored))
+        self.assertNotIn("cached", self.check_status(report))
+
+    def test_retry_brief_carries_the_failed_output_tail_and_the_exploration_notes(self):
+        self.policy["checks"][0]["command"] = [
+            "python", "-c", "import code, sys; code.ANSWER == 42 or sys.stdout.write('HEAD' + 'x' * 3000 + 'TAIL'); "
+            "sys.exit(code.ANSWER != 42)",
+        ]
+        self.commit_policy()
+        briefs = Path(self.tmp) / "retry-brief.txt"
+        env = {"ORQUESTA_TEST_FAIL_FIRST": "1", "ORQUESTA_TEST_BRIEFS": str(briefs)}
+        result = self.call("run", "--retries", "1", "--explore", "Find the tests", "--json", "--brief", "-",
+                           input="Set the answer to 42", env_extra=env)
+        self.assertEqual(json.loads(result.stdout)["status"], "accepted")
+        brief = briefs.read_text(encoding="utf-8")
+        self.assertIn("x" * 1996 + "TAIL", brief)
+        self.assertNotIn("x" * 1997, brief)
+        self.assertNotIn("HEAD", brief)
+        self.assertIn("Failed checks: unit", brief)
+        self.assertIn("Exploration notes:\nRead-only result.", brief)
+        self.assertNotIn("xxxTAIL", result.stdout)
+        self.assertNotIn("xxxTAIL", (self.root / ".git" / "orquesta" / "review.json").read_text(encoding="utf-8"))
+        for stored in Path(self.env["ORQUESTA_DATA"]).rglob("*"):
+            if stored.is_file():
+                self.assertNotIn(b"xxxTAIL", stored.read_bytes())
 
     def test_codex_quota_marks_unknown_and_normalizes_real_windows(self):
         self.use_codex()

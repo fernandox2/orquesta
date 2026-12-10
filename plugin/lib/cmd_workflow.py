@@ -46,6 +46,8 @@ def parser_for(command):
         parser.add_argument("prompt", nargs="?")
         return parser
     if command == "prepare":
+        parser.add_argument("--local", action="store_true",
+                            help="keep the policy in the Git common directory instead of the working tree")
         return parser
     if command == "track":
         parser.add_argument("event", choices=("start", "prompt", "stop", "interrupt"))
@@ -92,14 +94,17 @@ def print_json(data):
     print(json.dumps(data, ensure_ascii=True, indent=2, allow_nan=False))
 
 
-def print_report(report):
+def print_report(report, source=None):
     print(f"Verification {report['status']} · {report['risk']} · {report['fingerprint'][:12]}")
+    if source:
+        print(f"Policy: {source}")
     for entry in report["checks"]:
         details = entry.get("detail") or ", ".join(entry.get("paths", []))
-        print(f"  {entry['id']} {entry['status']}" + (f" · {details}" if details else ""))
+        state = "cached" if entry.get("cached") else entry["status"]
+        print(f"  {entry['id']} {state}" + (f" · {details}" if details else ""))
 
 
-def print_plan(decision):
+def print_plan(decision, source):
     selected = decision["selected"]
     workers = []
     for role, slot in (("director", decision.get("director")),
@@ -108,6 +113,7 @@ def print_plan(decision):
             workers.append(f"{role} {slot['model'] or 'current/default'} ({slot['effort'] or 'default effort'})")
     print(f"{decision['provider']} · {selected['strategy']} · {' · '.join(workers)}")
     print(decision["reason"])
+    print(f"Policy: {source}")
     quota = decision["quota"]
     print(f"Quota {quota['state']} · {quota['free_slots']} available agent slots")
     for item in decision["candidates"]:
@@ -130,8 +136,13 @@ def action_context(command, args):
     kind = getattr(args, "kind", None)
     # Use the base policy for every existing repository, including checks in CI.
     required = command not in ("route",) and not (command == "run" and kind == "query")
-    data = policy.read_policy(root, base, required=required)
-    return root, repo, base, data, attached
+    data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
+    return root, repo, base, data, attached, source
+
+
+def checks_cache_enabled(args):
+    return not (getattr(args, "ci", False) or getattr(args, "baseline", False)
+                or os.environ.get("ORQUESTA_BENCHMARK") == "1")
 
 
 def requested_kind(args):
@@ -153,14 +164,14 @@ def decision_for(args, root, repo, base, data, attached, baseline=False):
     return decision
 
 
-def route_command(args, root, repo, base, data, attached):
+def route_command(args, root, repo, base, data, attached, source):
     decision = decision_for(args, root, repo, base, data, attached)
     if attached:
         ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
     if args.json:
-        print_json(decision)
+        print_json({**decision, "policy_source": source})
     elif args.explain:
-        print_plan(decision)
+        print_plan(decision, source)
     else:
         selected = decision["selected"]
         print(f"{selected['strategy']} {selected['implement']['model'] or 'current/default'}")
@@ -174,19 +185,23 @@ def risk_for(args, attached, current, data):
     return policy.risk_for(current["paths"], data, minimum)
 
 
-def verify_command(args, root, base, data, attached):
+def verify_command(args, root, base, data, attached, source):
     if args.ci and not args.base:
         raise policy.WorkflowError("--ci requires the base revision supplied by CI")
     if args.ci and policy.git(root, "status", "--porcelain", "-z", "--untracked-files=normal"):
         raise policy.WorkflowError("CI verification requires a clean committed checkout")
     current = policy.snapshot(root, base, data)
     risk = risk_for(args, attached, current, data)
-    report = workflow.verify(root, data, current, risk, args.review_receipt)
+    report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args))
     if attached:
         ledger.record_check(args.task, provider.NAME, report)
+    report = {**report, "policy_source": source}
     if args.output:
         policy.write_json(args.output, report)
-    (print_json if args.json else print_report)(report)
+    if args.json:
+        print_json(report)
+    else:
+        print_report(report, source)
     return 0 if report["status"] == "pass" else 1
 
 
@@ -248,7 +263,7 @@ def run_command(args, root, repo, base, data, attached):
     try:
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
-            baseline=args.baseline, budget=args.budget, variant=variant,
+            baseline=args.baseline, budget=args.budget, variant=variant, cache=checks_cache_enabled(args),
         )
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
@@ -392,7 +407,7 @@ def main(command, argv):
         if command == "start":
             return provider.start_director(Path.cwd(), args.prompt)
         if command == "prepare":
-            path, created = policy.prepare(policy.repo_root())
+            path, created = policy.prepare(policy.repo_root(), local=args.local)
             print(f"{'Created' if created else 'Found'} {path}. Confirm the commands for each component.")
             return 0
         if command == "metrics":
@@ -430,11 +445,11 @@ def main(command, argv):
             return track(args.event)
         if command == "quota":
             return quota_command(args)
-        root, repo, base, data, attached = action_context(command, args)
+        root, repo, base, data, attached, source = action_context(command, args)
         if command == "route":
-            return route_command(args, root, repo, base, data, attached)
+            return route_command(args, root, repo, base, data, attached, source)
         if command == "verify":
-            return verify_command(args, root, base, data, attached)
+            return verify_command(args, root, base, data, attached, source)
         if command == "review":
             return review_command(args, root, repo, base, data, attached)
         return run_command(args, root, repo, base, data, attached)

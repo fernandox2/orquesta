@@ -179,7 +179,7 @@ def run_case(args, case, iteration, collection):
             if settings:
                 models = " ".join(settings[role]["model"] for role in ("implement", "review"))
                 git(env, project, "config", "orquesta.claudeModels", models)
-            arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}")}
+            arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
             provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
             if provider is not None and provider_name not in (None, provider):
                 raise RuntimeError("Every arm must use the same provider")

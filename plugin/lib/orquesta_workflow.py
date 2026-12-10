@@ -191,11 +191,11 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     return evidence
 
 
-def verify(root, data, current, risk, receipt=None):
+def verify(root, data, current, risk, receipt=None, cache=False):
     evidence = read_review(receipt or review_path(root))
     if evidence.get("provider") != provider.NAME:
         evidence = None
-    return policy.check_change(root, current, data, risk, evidence)
+    return policy.check_change(root, current, data, risk, evidence, cache=cache)
 
 
 def explore(root, task, selected, questions, time_left):
@@ -216,7 +216,7 @@ def explore(root, task, selected, questions, time_left):
 
 
 def execute(root, data, base, kind, decision, task, brief, questions, timeout, retries,
-            baseline=False, budget=None, variant="full"):
+            baseline=False, budget=None, variant="full", cache=False):
     selected = decision["selected"]
     if kind != "query":
         guard_worktree(root)
@@ -256,7 +256,8 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     raise failure("Question", result)
                 return "answered", result["text"], None
             notes = explore(root, task, selected, questions, time_left)
-            context = brief + ("\n\nExploration notes:\n" + "\n".join(notes) if any(notes) else "")
+            briefed = brief + ("\n\nExploration notes:\n" + "\n".join(notes) if any(notes) else "")
+            context = briefed
             if variant == "focused" and kind == "logic":
                 context += provider.implementation_context(root, brief, data)
             role = "implement"
@@ -270,7 +271,9 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     raise failure("Implementation", result)
                 current = policy.snapshot(root, base, data)
                 risk = policy.risk_for(current["paths"], data, kind)
-                report = policy.check_change(root, current, data, risk, deadline=deadline, require_review=not baseline)
+                failures = {}
+                report = policy.check_change(root, current, data, risk, deadline=deadline,
+                                             require_review=not baseline, cache=cache, failures=failures)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]
                 review = None
                 if not baseline and risk != "mechanical" and all(state == "pass" for state in check_states):
@@ -291,7 +294,9 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     return "unverified", result["text"], report
                 blocked = [item["id"] for item in report["checks"] if item["status"] == "fail"]
                 additions = json.dumps(review["blocking"]) if review and review["blocking"] else ""
-                context = brief + f"\n\nFix the current diff. Failed checks: {', '.join(blocked)}. {additions}"
+                evidence = "".join(f"\n\nLast {policy.FAILURE_TAIL} characters of {name} output:\n{failures[name]}"
+                                   for name in blocked if failures.get(name))
+                context = briefed + f"\n\nFix the current diff. Failed checks: {', '.join(blocked)}. {additions}{evidence}"
                 role = "retry"
     finally:
         ledger.record_quota(provider.NAME, account, provider.quota())

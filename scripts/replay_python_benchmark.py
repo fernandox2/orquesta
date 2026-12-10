@@ -32,7 +32,7 @@ def replay(project, case, trial, arm, env):
         raise ValueError("The replay does not match the saved tree")
     report = evidence.get("verification")
     if report:
-        current = snapshot(project, base, read_policy(project, base))
+        current = snapshot(project, base, read_policy(project, base, allow_local=False))
         if report["fingerprint"] != current["fingerprint"]:
             raise ValueError("The verification does not match the saved change")
         receipt = report.get("review")
