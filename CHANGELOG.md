@@ -2,6 +2,12 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.4 · 2026-12-10
+
+- `orquesta tokens --sessions` lists director sessions by the API-equivalent cost Claude Code saves for each one, with requests, median and first context, compactions and changed lines. `orquesta formats` also checks that saved cost.
+- When a Claude conversation's context reaches `orquesta.contextBudget` (150,000 tokens by default, `0` turns it off), the prompt hook reminds the director to delegate broad reading and multi-file implementation.
+- `orquesta configure` sets `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`, so subagents without a model stop inheriting the director's model. Run `/orquesta:configure` in each account to apply it. `--remove` takes it back if it is unchanged.
+
 ## 3.0.0-rc.3 · 2026-12-09
 
 - `route`, `run`, `review` and `verify` accept a task that already has a recorded route. They failed with `AttributeError: 'str' object has no attribute 'get'`.

@@ -64,7 +64,7 @@ O, dentro de una sesión:
 /plugin install orquesta@orquesta
 ```
 
-Después corre `/orquesta:configure`. Muestra lo que haría, pregunta y aplica. Un plugin no puede definir la barra de estado, ni reemplazar al `Explore` integrado, ni agregar comandos a la terminal: de eso se encarga `orquesta configure`, sin pisar lo que ya tengas. Abre una terminal nueva al terminar.
+Después corre `/orquesta:configure`. Muestra lo que haría, pregunta y aplica. Un plugin no puede definir la barra de estado ni el modelo de los subagentes, ni reemplazar al `Explore` integrado, ni agregar comandos a la terminal: de eso se encarga `orquesta configure`, sin pisar lo que ya tengas. Abre una terminal nueva al terminar.
 
 **Versiones.** El plugin declara `version`, y la rama `estable` avanza solo a versiones publicadas: una actualización llega cuando sale una versión, no con cada commit. Para recibirlas solas, activa la actualización automática: `/plugin`, pestaña Marketplaces, `orquesta`. Lo que trae cada versión está en `CHANGELOG.md`.
 
@@ -111,7 +111,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la
 | `orquesta handoff <nombre> [--to <cuenta>] [--dry-run]` | Terminal. Pasa la conversación de un worktree a otra de tus cuentas y la retoma con `claude --resume`. Sin `--to` elige la cuenta con más cuota libre, sin contar la de origen. Más abajo, en «Traspaso entre cuentas». |
 | `orquesta tasks [--json]` | Terminal. Tablero de los worktrees enlazados del repo: rama, cambios sin commitear, commits por delante de `origin/<rama por defecto>`, PR (abierto, borrador, fusionado o cerrado), CI del PR (verde, rojo o en curso) y si hay un proceso adentro (`in use`). Una sola llamada a `gh` para todos los PR. Con `--json` imprime los mismos datos como JSON. |
 | `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas y 2 si se acabó el tiempo. Es lo que usa `orquesta:task` para esperar el CI. |
-| `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <texto>] [--all] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. |
+| `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <texto>] [--all] [--sessions] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. Con `--sessions`, las sesiones del director ordenadas por costo (ver «Gasto del director»). |
 | `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
 | `orquesta quota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado). |
 | `orquesta formats` | Terminal. Revisa los formatos que usa Claude Code para conversar y guardar cuota. Sale con 1 si cambian. |
@@ -128,6 +128,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la
 - **Guardia.** Bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
+- **Aviso de contexto.** Si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `orquesta memory merge`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.cleanup true` (o con `/orquesta:configure --auto-cleanup`), y en un repo se apaga con `git config orquesta.cleanup false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`orquesta clean`) corre siempre.
 
@@ -248,6 +249,34 @@ Una ventana de cuota puede incluir uso concurrente. El
 [protocolo de evaluación](benchmark/README.md) compara el mismo encargo con
 cada herramienta directa y con su plugin. El piloto empezará con Claude.
 
+## Gasto del director
+
+La conversación del director suele ser el mayor gasto, porque cada petición
+vuelve a leer todo su contexto. `orquesta tokens --sessions` lista las
+sesiones del director desde las conversaciones guardadas, de la más cara a la
+más barata. Cada fila trae la fecha de inicio, la cuenta y el proyecto, el
+costo equivalente a API que Claude Code guardó para la sesión (incluye los
+subagentes), las peticiones del director, el contexto mediano y el inicial por
+petición, las compactaciones y las líneas agregadas y quitadas. Una sesión
+muestra el costo como `unknown` hasta que termina y Claude Code guarda su
+total. El texto muestra las 10 sesiones más caras y `--json`, todas. Con
+`--all`, una conversación traspasada entre cuentas aparece una sola vez.
+
+Para bajarlo:
+
+- El contexto inicial es la carga fija de cada petición: el prompt de sistema,
+  las herramientas, las skills y los conectores. Apaga con `/mcp`, en cada
+  proyecto, los conectores que ese proyecto no usa.
+- Delega las investigaciones largas y los cambios de varios archivos antes de
+  que el contexto crezca. El aviso de contexto de «Qué pasa solo» se lo
+  recuerda al director.
+- `orquesta configure` fija `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` en el
+  `settings.json` de la cuenta si ningún ajuste ni variable de entorno lo
+  define. Los subagentes sin modelo, incluidos los de Workflow y los de
+  equipos, usan entonces Sonnet en vez del modelo del director. Los agentes y
+  las llamadas que eligen modelo, como `Explore`, lo conservan. Con `inherit`
+  se mantiene el modelo del director.
+
 ## En equipo
 
 Para que todos los del repo reciban el plugin, corre una vez en el repo:
@@ -272,6 +301,8 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Modelo de `orquesta task` | `ORQUESTA_MODEL`, con el alias `opus` de Claude por defecto |
 | Cuántos PR consultan `orquesta clean` y `orquesta tasks` | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
 | Modelos habilitados | `orquesta.claudeModels` u `orquesta.codexModels` con nombres separados por espacios |
+| Umbral del aviso de contexto | `git config orquesta.contextBudget <tokens>` (global o por repo): 150000 por defecto, `0` lo apaga |
+| Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure`, `inherit` para el del director |
 | Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |
 | Archivo de arranque del shell en macOS y Linux | `ORQUESTA_SHELL_RC` |
 
@@ -294,7 +325,7 @@ Para desinstalar, primero deshaz lo que hizo `orquesta configure` y después qui
 claude plugin uninstall orquesta
 ```
 
-`--remove` saca la barra de estado y el `Explore` si son nuestros, la línea del archivo de arranque del shell (la entrada del PATH de usuario en Windows) y la carpeta `<cuenta>/orquesta/`. No toca `model` ni el esfuerzo de `settings.json` ni la config de git (para la limpieza: `git config --global --unset orquesta.cleanup`).
+`--remove` saca la barra de estado y el `Explore` si son nuestros, `CLAUDE_CODE_SUBAGENT_MODEL` si lo puso Orquesta y no cambió, la línea del archivo de arranque del shell (la entrada del PATH de usuario en Windows) y la carpeta `<cuenta>/orquesta/`. No toca `model` ni el esfuerzo de `settings.json` ni la config de git (para la limpieza: `git config --global --unset orquesta.cleanup`).
 
 ## Desarrollo
 
