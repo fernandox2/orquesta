@@ -2,6 +2,14 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.3 · 2026-12-09
+
+- `route`, `run`, `review` and `verify` accept a task that already has a recorded route. They failed with `AttributeError: 'str' object has no attribute 'get'` unless `--base` was given.
+
+## Codex 0.2.2 · 2026-12-09
+
+- Includes the 3.0.0-rc.3 fix for commands that reuse a task's recorded route.
+
 ## Codex 0.2.1 · 2026-12-08
 
 - Use the native manifest in the local Codex build so Codex 0.174 discovers the five bundled lifecycle hooks.
