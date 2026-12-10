@@ -37,10 +37,12 @@ CLAUDE_COMMANDS = {
     "statusline": ("cmd_statusline", "Claude Code status line"),
     "hook": ("cmd_hook", "hooks called by Claude Code"),
 }
-COMMANDS = {name: (None, description) for name, description in WORKFLOW_COMMANDS.items()}
-COMMANDS.update({
+CODEX_COMMANDS = {
     "quota": (None, "show Codex quota measurements"), "start": (None, "start an Astra director session"),
-} if CODEX_PACKAGE else CLAUDE_COMMANDS)
+    **{name: CLAUDE_COMMANDS[name] for name in ("tasks", "clean", "wait-ci")},
+}
+COMMANDS = {name: (None, description) for name, description in WORKFLOW_COMMANDS.items()}
+COMMANDS.update(CODEX_COMMANDS if CODEX_PACKAGE else CLAUDE_COMMANDS)
 
 LEGACY_NAMES = {
     "tarea": "task",

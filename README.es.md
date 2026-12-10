@@ -84,7 +84,8 @@ codex plugin add orquesta-codex@orquesta-native
 Reinicia Codex, revisa los hooks del plugin en el navegador de hooks y usa el
 skill `orquesta-task`. Desde la terminal se puede ejecutar
 `dist/codex/orquesta-codex/bin/orquesta` o el lanzador de la instalación.
-En Windows usa `orquesta.cmd`. El plugin de Codex está disponible como
+En Windows usa `orquesta.cmd`. Además de los comandos del flujo, el paquete
+trae `tasks`, `clean` y `wait-ci`. El plugin de Codex está disponible como
 vista previa para instalación local.
 
 ## Varias cuentas
@@ -109,13 +110,13 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la
 |---|---|
 | `orquesta task <nombre> ["<pedido>"] [-a\|--account <cuenta>]` | Terminal. Abre una sesión en el worktree `<nombre>`. Sin `--account` usa la cuenta con más cuota libre. Si el worktree ya existe, retoma la conversación. |
 | `orquesta handoff <nombre> [--to <cuenta>] [--dry-run]` | Terminal. Pasa la conversación de un worktree a otra de tus cuentas y la retoma con `claude --resume`. Sin `--to` elige la cuenta con más cuota libre, sin contar la de origen. Más abajo, en «Traspaso entre cuentas». |
-| `orquesta tasks [--json]` | Terminal. Tablero de los worktrees enlazados del repo: rama, cambios sin commitear, commits por delante de `origin/<rama por defecto>`, PR (abierto, borrador, fusionado o cerrado), CI del PR (verde, rojo o en curso) y si hay un proceso adentro (`in use`). Una sola llamada a `gh` para todos los PR. Con `--json` imprime los mismos datos como JSON. |
-| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas y 2 si se acabó el tiempo. Es lo que usa `orquesta:task` para esperar el CI. |
+| `orquesta tasks [--all] [--json]` | Terminal. Tablero de los worktrees enlazados del repo: rama, cambios sin commitear, commits por delante de `origin/<rama por defecto>`, PR (abierto, borrador, fusionado o cerrado), CI del PR (verde, rojo o en curso) y si hay un proceso adentro (`in use`). Consulta a `gh` por la rama de cada worktree, en paralelo. Con `--all` suma los repos donde Orquesta registró tareas, agrega la columna REPO y funciona desde cualquier carpeta. Con `--json` imprime los mismos datos como JSON, con el repo de cada entrada. |
+| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas, 2 si se acabó el tiempo y 3 si falta `gh` o no logra leer el PR tres veces seguidas, con el mensaje de `gh`. Es lo que usa `orquesta:task` para esperar el CI. |
 | `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <texto>] [--all] [--sessions] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. Con `--sessions`, las sesiones del director ordenadas por costo (ver «Gasto del director»). |
 | `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
 | `orquesta quota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado). |
 | `orquesta formats` | Terminal. Revisa los formatos que usa Claude Code para conversar y guardar cuota. Sale con 1 si cambian. |
-| `orquesta metrics report [--since 30d] [--json]` | Terminal. Resultados de verificación, consumo por tarea y tiempo. |
+| `orquesta metrics report [--since 30d] [--json]` | Terminal. Resultados de verificación, consumo por tarea y tiempo del trabajo con ruta; los demás prompts se cuentan aparte. Ver «Medir el ahorro de la versión nueva». |
 | `orquesta clean [--dry-run] [--remote]` | Terminal. Corre la limpieza a mano. Con `--remote` también borra en origin las ramas con PR fusionado. |
 | `/orquesta:task <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
 | `/orquesta:deep` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
@@ -267,6 +268,12 @@ cada herramienta directa y con su plugin. El piloto empezará con Claude.
 La sección `reviews` agrupa los intentos de revisión por modo (compacta,
 completa y completa tras una compacta insuficiente) con sus tokens y motivos.
 
+El hook abre una tarea por cada prompt. Los totales de `workflow` cuentan solo
+las tareas con ruta; las demás van a la sección `prompts` como respuestas,
+cambios sin ruta (el prompt modificó un archivo o hizo un commit en el repo),
+prompts interrumpidos o abiertos. Las observaciones de cuota dicen de qué
+cuenta son. Desde 3.0.0-rc.6 el JSON del informe tiene `version` 2.
+
 ## Gasto del director
 
 La conversación del director suele ser el mayor gasto, porque cada petición
@@ -317,7 +324,7 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Cuentas que ven `orquesta quota`, `orquesta task` y `orquesta memory` | `ORQUESTA_ACCOUNTS`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
 | Modo de permisos de `orquesta task` | `ORQUESTA_PERMISSION_MODE`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |
 | Modelo de `orquesta task` | `ORQUESTA_MODEL`, con el alias `opus` de Claude por defecto |
-| Cuántos PR consultan `orquesta clean` y `orquesta tasks` | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
+| Cuántos PR consulta `orquesta clean`, y `orquesta tasks` por rama | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
 | Modelos habilitados | `orquesta.claudeModels` u `orquesta.codexModels` con nombres separados por espacios |
 | Umbral del aviso de contexto | `git config orquesta.contextBudget <tokens>` (global o por repo): 150000 por defecto, `0` lo apaga |
 | Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure`, `inherit` para el del director |

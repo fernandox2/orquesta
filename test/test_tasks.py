@@ -9,6 +9,7 @@ from unittest import mock, skipIf, skipUnless
 from support import IS_WINDOWS, OrquestaTestCase, write_file
 
 import cmd_tasks
+import orquesta_ledger as ledger
 import orquesta_platform as platform
 
 
@@ -50,7 +51,8 @@ class TasksTests(OrquestaTestCase):
         self.fake("gh", f"""
             if os.environ.get("ORQUESTA_TEST_GH_FAIL"):
                 sys.exit(1)
-            print({data!r})
+            head = ARGV[ARGV.index("--head") + 1]
+            print(json.dumps([pr for pr in json.loads({data!r}) if pr["headRefName"] == head]))
             """)
         self.fake("lsof", f"""
             if not os.environ.get("ORQUESTA_TEST_USAGE_UNKNOWN"):
@@ -73,14 +75,23 @@ class TasksTests(OrquestaTestCase):
         row = next(line for line in output.splitlines() if line.startswith(name + " "))
         return " ".join(row.split())
 
-    def test_table_and_json_omit_primary_and_comparison_worktrees(self):
+    def record_repository(self, repo):
+        key = os.path.join(os.path.realpath(repo), ".git")
+        with self.patched_environ():
+            ledger.start_task("claude", key, repo, "logic")
+
+    def second_repository(self):
+        other = Path(self.git_repo(os.path.join(self.tmp, "second checkout")))
+        self.git("worktree", "add", "-qb", "feat/other-task", str(other / ".claude" / "worktrees" / "other task"), cwd=other)
+        self.record_repository(other)
+        return other
+
+    def test_table_and_json_omit_primary_worktree_and_list_old_comparison_suffix(self):
         output = self.tasks()
         self.assertEqual(" ".join(output.splitlines()[0].split()), "TASK BRANCH CHANGES AHEAD PR CI IN USE")
-        self.assertEqual(len(output.splitlines()), 6)
-        self.assertNotIn("--codex", output)
-        self.assertNotIn("--codex", self.tasks("--json"))
-        self.assertTrue(self.apart.is_dir())
-        self.assertIn("--codex", self.git("worktree", "list", cwd=self.repo))
+        self.assertEqual(len(output.splitlines()), 7)
+        self.assertIn("open task--codex", output)
+        self.assertIn("open task--codex", {row["nombre"] for row in self.rows().values()})
         usage = " —" if IS_WINDOWS else ""
         self.assertEqual(self.cells(output, "open task"), "open task feat/open-task no 2 #7 open green" + usage)
         self.assertEqual(self.cells(output, "draft"), "draft feat/draft no 0 #8 draft running" + usage)
@@ -89,14 +100,50 @@ class TasksTests(OrquestaTestCase):
         self.assertEqual(self.cells(output, "closed"), "closed feat/closed no 0 #10 closed —" + usage)
 
         rows = self.rows()
-        self.assertEqual(set(rows), {"open task", "draft", "merged", "no-pr", "closed"})
+        self.assertEqual(set(rows), {"open task", "draft", "merged", "no-pr", "closed", "open task--codex"})
         self.assertEqual(rows["open task"], {
             "nombre": "open task", "ruta": self.opened.as_posix(), "rama": "feat/open-task", "cambios": False,
             "adelante": 2, "pr": {"numero": 7, "estado": "open"}, "ci": "green",
-            "en_uso": None if IS_WINDOWS else False,
+            "en_uso": None if IS_WINDOWS else False, "repo": self.repo.as_posix(),
         })
         self.assertTrue(rows["no-pr"]["cambios"])
         self.assertIsNone(rows["no-pr"]["pr"])
+
+    def test_all_lists_recorded_repositories_and_skips_missing_ones(self):
+        other = self.second_repository()
+        gone = os.path.join(self.tmp, "gone")
+        self.record_repository(gone)
+        self.record_repository(self.repo)
+        output = self.tasks("--all")
+        self.assertEqual(" ".join(output.splitlines()[0].split()), "TASK BRANCH CHANGES AHEAD PR CI IN USE REPO")
+        self.assertTrue(self.cells(output, "other task").endswith("second checkout"))
+        self.assertTrue(self.cells(output, "draft").endswith("main checkout"))
+        self.assertEqual(len(output.splitlines()), 8)
+        rows = json.loads(self.tasks("--all", "--json"))
+        self.assertEqual({row["repo"] for row in rows}, {self.repo.as_posix(), other.as_posix()})
+        heads = sorted(call["argv"][call["argv"].index("--head") + 1] for call in self.fake_calls("gh"))
+        branches = ["feat/closed", "feat/draft", "feat/merged", "feat/no-pr", "feat/open-task", "feat/other-task"]
+        self.assertEqual(heads, sorted(branches * 2))
+
+    def test_all_works_outside_a_repository(self):
+        other = self.second_repository()
+        rows = json.loads(self.tasks("--all", "--json", cwd=self.tmp))
+        self.assertEqual([row["nombre"] for row in rows], ["other task"])
+        self.assertEqual(rows[0]["repo"], other.as_posix())
+        self.assertEqual(self.tasks("--all", cwd=self.tmp).splitlines()[0].split()[-1], "REPO")
+
+    def test_all_does_not_create_a_missing_ledger(self):
+        data = Path(self.env["ORQUESTA_DATA"])
+        self.assertEqual(len(self.tasks("--all").splitlines()), 7)
+        self.assertFalse(data.exists())
+
+    def test_all_with_an_unreadable_ledger_lists_the_current_repository_with_a_warning(self):
+        data = Path(self.env["ORQUESTA_DATA"])
+        write_file(data / ledger.DB_NAME, "not a database " * 100)
+        result = self.run_orquesta("tasks", "--all", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 7)
+        self.assertEqual(result.stderr.count("could not read the task ledger"), 1)
 
     @skipIf(IS_WINDOWS, "POSIX lsof reports cwd and unknown use independently")
     def test_busy_and_unknown_usage(self):
@@ -119,12 +166,12 @@ class TasksTests(OrquestaTestCase):
             self.env[key] = "42" if key.endswith("LIMITE_PR") else "43"
             self.tasks()
         calls = [call["argv"] for call in self.fake_calls("gh")]
-        self.assertEqual([args[args.index("--limit") + 1] for args in calls], ["300", "42", "43"])
+        self.assertEqual([args[args.index("--limit") + 1] for args in calls], ["300"] * 5 + ["42"] * 5 + ["43"] * 5)
         real_which = cmd_tasks.which
         with self.patched_environ(), mock.patch.object(
             cmd_tasks, "which", side_effect=lambda name: None if name == "gh" else real_which(name),
         ):
-            self.assertIsNone(cmd_tasks.consultar_prs())
+            self.assertIsNone(cmd_tasks.consultar_prs(["feat/draft"]))
             buf = io.StringIO()
             cwd = os.getcwd()
             try:

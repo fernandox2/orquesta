@@ -7,11 +7,11 @@ import uuid
 from pathlib import Path
 
 import orquesta_policy as policy
-from orquesta_cuenta import cuenta_actual, leer_cuota, ventanas_de_claude
+from orquesta_cuenta import cuenta_actual, etiqueta_de, leer_cuota, ventanas_de_claude
 from orquesta_platform import which
 from orquesta_policy import WorkflowError, number
 from orquesta_registro import config_value
-from orquesta_transcripciones import marca_de_tiempo, project_directory
+from orquesta_transcripciones import cuentas_claude, marca_de_tiempo, project_directory
 from orquesta_usage import (
     account_key, events, json_object, object_or_empty, process_output, tail_lines, token, valid_window,
 )
@@ -100,6 +100,10 @@ def implementation_context(root, brief, data):
 
 def account():
     return account_key(NAME, cuenta_actual())
+
+
+def account_labels():
+    return {account_key(NAME, path): etiqueta_de(path) for path in (*cuentas_claude(), cuenta_actual())}
 
 
 def quota():

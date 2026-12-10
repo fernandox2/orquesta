@@ -2,6 +2,17 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.6 · 2026-12-10
+
+- `orquesta tasks --all` lists the task worktrees of every repository where Orquesta recorded tasks, from any directory. Worktrees ending in the 2.x `--codex` suffix are no longer hidden.
+- `orquesta tasks` asks `gh` for each worktree's branch in parallel instead of reading the last 300 PRs with their CI, which took 20 seconds in a repository with many PRs.
+- `orquesta wait-ci` exits with 3 and shows `gh`'s message when `gh` is missing or cannot read the PR or its checks three times in a row, instead of waiting until the time limit.
+- `metrics report` (JSON `version` 2) counts only routed work in `workflow`. A new `prompts` section counts the hook's other prompts as answers, unrouted changes, interrupted or open, and quota observations name their account.
+
+## Codex 0.4.0 · 2026-12-10
+
+- Adds `orquesta tasks`, `orquesta clean` and `orquesta wait-ci`, and includes the report changes from 3.0.0-rc.6.
+
 ## 3.0.0-rc.5 · 2026-12-10
 
 - `orquesta prepare --local` keeps the policy in the repository's Git directory, shared by its worktrees, for repositories that should not receive `.orquesta.json`. CI never reads it. `route --explain` and `verify` name the policy they used.

@@ -83,7 +83,8 @@ codex plugin add orquesta-codex@orquesta-native
 Restart Codex, review the bundled hooks in its hook browser and use the
 `orquesta-task` skill. To run the CLI from a terminal, use
 `dist/codex/orquesta-codex/bin/orquesta` or the installed package's launcher.
-On Windows use `orquesta.cmd`. Each installation uses its corresponding
+On Windows use `orquesta.cmd`. Besides the workflow commands, the package
+includes `tasks`, `clean` and `wait-ci`. Each installation uses its corresponding
 provider's authentication and session files. The Codex package is currently a
 local preview.
 
@@ -109,13 +110,13 @@ Make a request in any session. The director classifies it, chooses a route and e
 |---|---|
 | `orquesta task <name> ["<request>"] [-a\|--account <account>]` | Terminal. Starts a session in worktree `<name>`. With no `--account`, it uses your account with the most remaining quota. If the worktree already exists, it resumes the conversation. |
 | `orquesta handoff <name> [--to <account>] [--dry-run]` | Terminal. Transfers a worktree's conversation to another of your accounts and resumes it with `claude --resume`. With no `--to`, it chooses the account with the most remaining quota, excluding the source. See “Handoff between accounts.” |
-| `orquesta tasks [--json]` | Terminal. Lists the repo's linked worktrees with branch, uncommitted changes, commits ahead of `origin/<default branch>`, PR status (open, draft, merged, or closed), PR CI (green, red, or pending), and whether a process is inside (`in use`). Uses one `gh` call for all PRs. With `--json`, it prints the same data as JSON. |
-| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Waits for PR CI and exits with 0 for green, 1 for failures, or 2 for timeout. Used by `orquesta:task` to wait for CI. |
+| `orquesta tasks [--all] [--json]` | Terminal. Lists the repo's linked worktrees with branch, uncommitted changes, commits ahead of `origin/<default branch>`, PR status (open, draft, merged, or closed), PR CI (green, red, or pending), and whether a process is inside (`in use`). Asks `gh` for each worktree's branch in parallel. With `--all`, it also lists the repositories where Orquesta recorded tasks, adds a REPO column and works from any directory. With `--json`, it prints the same data as JSON, including each entry's repository. |
+| `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Waits for PR CI and exits with 0 for green, 1 for failures, 2 for timeout, or 3 when `gh` is missing or cannot read the PR three times in a row, with `gh`'s message. Used by `orquesta:task` to wait for CI. |
 | `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <text>] [--all] [--sessions] [--json]` | Terminal. Shows token usage by model from saved conversations, with separate counts for the director and subagents. With `--sessions`, it lists director sessions by cost. See “Director spend.” |
 | `orquesta memory status`, `orquesta memory merge <source-account> <central-account> [--dry-run]`, `orquesta memory link` | Terminal. Shares a single memory per project across accounts. See “Shared memory across accounts.” |
 | `orquesta quota` | Terminal. Shows 5-hour and 7-day usage for each Claude account (`*` marks the current account and the data comes from the status line). |
 | `orquesta formats` | Terminal. Checks the Claude Code transcript and quota formats. Exits with 1 on a mismatch. |
-| `orquesta metrics report [--since 30d] [--json]` | Terminal. Reports verification outcomes, per-task token usage and elapsed time. |
+| `orquesta metrics report [--since 30d] [--json]` | Terminal. Reports verification outcomes, per-task token usage and elapsed time for routed work, and counts the other prompts apart. See “Measuring the new workflow.” |
 | `orquesta clean [--dry-run] [--remote]` | Terminal. Runs cleanup manually. With `--remote`, also deletes branches on origin with merged PRs. |
 | `/orquesta:task <request>` | In a session, runs the full procedure for a change. The director invokes it automatically. |
 | `/orquesta:deep` | Raises reasoning effort to maximum for the rest of the turn. The director invokes it for difficult work. |
@@ -270,6 +271,12 @@ failed work, review and rework. See the [benchmark protocol](benchmark/README.md
 The `reviews` section groups review attempts by mode (compact, full, and full
 after a compact fallback) with their tokens and reasons.
 
+The prompt hook opens a task for every prompt. The `workflow` totals count
+only tasks with a route; the others go to the `prompts` section as answers,
+unrouted changes (the prompt modified a file or committed in the repository),
+interrupted prompts or open ones. Quota observations name their account. The
+JSON report has `version` 2 since 3.0.0-rc.6.
+
 ## Director spend
 
 The director's own conversation is usually the largest cost, because each
@@ -318,7 +325,7 @@ Commit the `.claude/settings.json` written by the two commands. That file does n
 | Accounts visible to `orquesta quota`, `orquesta task`, and `orquesta memory` | `ORQUESTA_ACCOUNTS`, paths separated by `:` on macOS and Linux or `;` on Windows |
 | `orquesta task` permission mode | `ORQUESTA_PERMISSION_MODE`, such as `plan` or `acceptEdits`. When unset, no mode is passed. |
 | `orquesta task` model | `ORQUESTA_MODEL`, defaults to the Claude `opus` alias |
-| Number of PRs queried by `orquesta clean` and `orquesta tasks` | `ORQUESTA_PR_LIMIT`, 300 by default and 2000 for cleanup with `--remote` |
+| Number of PRs queried by `orquesta clean`, and per branch by `orquesta tasks` | `ORQUESTA_PR_LIMIT`, 300 by default and 2000 for cleanup with `--remote` |
 | Model allowlist | `orquesta.claudeModels` or `orquesta.codexModels` with space-separated model names |
 | Context notice threshold | `git config orquesta.contextBudget <tokens>` (global or per repo), 150000 by default, `0` turns it off |
 | Model for subagents without one | `CLAUDE_CODE_SUBAGENT_MODEL` in the `env` of the account's `settings.json`: `sonnet` from `orquesta configure`, `inherit` for the director's model |

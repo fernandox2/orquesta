@@ -110,6 +110,46 @@ class WaitCiTests(OrquestaTestCase):
         self.scenario()
         self.assertEqual(self.wait_ci(minutes="0").returncode, 2)
 
+    def test_checks_error_with_a_readable_pr_keeps_waiting(self):
+        self.fake("gh", """
+            if ARGV[1] == "view":
+                print(json.dumps({"headRefOid": "aaaa"}))
+            else:
+                with open(LOG, encoding="utf-8") as handle:
+                    seen = sum(json.loads(line)["argv"][1] == "checks" for line in handle)
+                if seen < 5:
+                    print("no checks reported", file=sys.stderr)
+                    sys.exit(1)
+                print(json.dumps([{"name": "build", "bucket": "pass", "link": ""}]))
+            """)
+        result = self.wait_ci()
+        self.assertEqual((result.returncode, result.stdout), (0, "Green: 1 checks\n"))
+        self.assertEqual(self.queries().count("checks"), 5)
+
+    def test_persistent_gh_failure_exits_with_3_and_shows_its_message(self):
+        self.fake("gh", """
+            print("HTTP 401: Bad credentials", file=sys.stderr)
+            sys.exit(1)
+            """)
+        result = self.wait_ci()
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("HTTP 401: Bad credentials", result.stderr)
+        self.assertEqual(self.queries(), ["checks", "view"] * 3)
+
+    def test_missing_gh_exits_with_3(self):
+        stderr = io.StringIO()
+        with mock.patch.object(cmd_wait_ci, "which", return_value=None), \
+                mock.patch.object(cmd_wait_ci.time, "sleep") as sleep, redirect_stderr(stderr):
+            code = cmd_wait_ci.main(["7", "--interval", "0"])
+        self.assertEqual(code, 3)
+        self.assertIn("gh is not installed", stderr.getvalue())
+        sleep.assert_not_called()
+
+    def test_usage_lists_exit_codes(self):
+        result = self.run_orquesta("wait-ci", "--help")
+        for code in ("0", "1", "2", "3"):
+            self.assertRegex(result.stdout, r"(?m)^\s+%s\s" % code)
+
     def test_invalid_arguments(self):
         for args in ((), ("7", "--interval", "abc"), ("7", "--interval", "nan"),
                      ("7", "--max-minutes", "-1"), ("7", "--max-minutes", "nan")):
