@@ -2,6 +2,16 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.5 · 2026-12-10
+
+- `orquesta prepare --local` keeps the policy in the repository's Git directory, shared by its worktrees, for repositories that should not receive `.orquesta.json`. CI never reads it. `route --explain` and `verify` name the policy they used.
+- `run` and `review` use the compact review by default for logic changes in any language when their checks pass. It also receives `AGENTS.md` and the guidance of the changed directories. Binary files, symlinks, submodules, large patches or guidance, and checks that did not pass lead to the full review, and `--variant full` requests it. `metrics report` groups reviews by mode and reason.
+- `orquesta review` runs the checks before reviewing and stops if one fails. `run`, `review` and `verify` reuse a check that passed in the last hour for the same content, and a retry receives the end of each failed check's output.
+
+## Codex 0.3.0 · 2026-12-10
+
+- Includes the local policy, the checks cache, retry evidence and checks before `review` from 3.0.0-rc.5. Reviews stay full.
+
 ## 3.0.0-rc.4 · 2026-12-10
 
 - `orquesta tokens --sessions` lists director sessions by the API-equivalent cost Claude Code saves for each one, with requests, median and first context, compactions and changed lines. `orquesta formats` also checks that saved cost.

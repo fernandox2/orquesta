@@ -173,7 +173,11 @@ Una vez que se unió, cada sesión nueva (solo al abrir, no en `/clear` ni al co
 ## Decisión y verificación
 
 Prepara el repositorio con `orquesta prepare`. Revisa `.orquesta.json` contra el
-CI del proyecto y versiona el archivo. Declara los comandos de la política como
+CI del proyecto y versiona el archivo. Si el repositorio no debe recibir ese
+archivo, `orquesta prepare --local` guarda la política en su directorio Git,
+compartida por todos sus worktrees. Orquesta lee la política del commit base,
+después la del árbol de trabajo y por último la local, y `route --explain` y
+`verify` indican cuál usaron. Declara los comandos de la política como
 listas de argumentos y acota sus rutas por componente. El código requiere un
 control aplicable. Los cambios de lógica también requieren una revisión
 independiente. En las rutas sensibles a rendimiento, mide la misma operación
@@ -183,7 +187,7 @@ antes y después con el umbral de la política.
 |---|---|
 | `orquesta route --kind mechanical --explain` | Muestra ruta, modelo, esfuerzo, cuota y tamaño de la muestra. `--json` permite automatizar. |
 | `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión según el riesgo. Ejecútalo dentro del worktree de la tarea. |
-| `orquesta review --brief -` | Revisa un cambio existente con su encargo original. |
+| `orquesta review --brief -` | Ejecuta los controles del cambio y lo revisa con su encargo original. Se detiene si un control falla. |
 | `orquesta verify --base <sha>` | Ejecuta los controles y valida la revisión para el contenido del cambio. |
 | `orquesta metrics report --json` | Exporta tokens, tiempo, resultados e intentos. |
 | `orquesta benchmark <pares.json>` | Compara corridas directas y de Orquesta hechas con la misma herramienta y el mismo encargo. |
@@ -210,6 +214,18 @@ El perfil equilibrado usa un margen de tiempo inicial del 10 %. Con cuota
 reciente y suficiente se pueden reservar hasta dos plazas por perfil de cuenta.
 Con cuota desconocida se reserva una. Desde el 95 % se pausan los lanzamientos.
 
+Claude revisa un cambio de lógica en modo compacto cuando sus controles
+pasan: una sola petición sin herramientas lleva el encargo, los controles, el
+parche y la guía que Claude Code no carga por su cuenta, que es el `AGENTS.md`
+de la raíz y la guía de los directorios cambiados. Un archivo binario, un
+enlace simbólico o un submódulo, un parche o una guía de más de 16 KB, o
+controles que no pasaron llevan a la revisión completa, que lee los archivos
+por su cuenta. También lleva a ella un revisor compacto que pide más
+contexto. Los cambios críticos y Codex siempre usan la revisión completa, y
+`--variant full` la solicita. `run`, `review` y `verify` reutilizan un
+control que pasó en la última hora con la misma base, contenido y política,
+y un reintento recibe el final de la salida de cada control fallido.
+
 Ejemplo para un proyecto Node con un benchmark de latencia:
 
 ```json
@@ -235,7 +251,7 @@ revisión base. Los cambios de política entran en vigor al integrarlos.
 Exporta evidencia con `orquesta review --base <sha> --output <evidencia> --brief -`.
 En CI usa un checkout limpio y
 `orquesta verify --ci --base <sha> --review-receipt <evidencia> --json` con el
-mismo plugin. Entrega la evidencia fuera del checkout desde un proceso de
+mismo plugin, que ignora la política local y la caché de controles. Entrega la evidencia fuera del checkout desde un proceso de
 revisión en el que confíe el equipo. Un CI requerido hace vinculante el veredicto
 para integrar. `orquesta wait-ci --require <check>` espera un resultado exitoso
 del control indicado.
@@ -248,6 +264,8 @@ estimado, el importe facturado y la variación observada por ventana de cuota.
 Una ventana de cuota puede incluir uso concurrente. El
 [protocolo de evaluación](benchmark/README.md) compara el mismo encargo con
 cada herramienta directa y con su plugin. El piloto empezará con Claude.
+La sección `reviews` agrupa los intentos de revisión por modo (compacta,
+completa y completa tras una compacta insuficiente) con sus tokens y motivos.
 
 ## Gasto del director
 
