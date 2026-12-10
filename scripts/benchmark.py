@@ -120,6 +120,8 @@ def run_arm(args, project, env, base, case, task, name, settings):
             argv.extend(["--model", settings["implement"]["model"]])
     if name == "variant":
         argv.extend(["--variant", args.variant])
+    if name == "workflow" and args.variant:
+        argv.extend(["--variant", "full"])
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(argv, project, task["brief"], args.budget + 15, env)
     seconds = round(time.monotonic() - start, 3)
@@ -179,7 +181,7 @@ def run_case(args, case, iteration, collection):
             if settings:
                 models = " ".join(settings[role]["model"] for role in ("implement", "review"))
                 git(env, project, "config", "orquesta.claudeModels", models)
-            arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}")}
+            arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
             provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
             if provider is not None and provider_name not in (None, provider):
                 raise RuntimeError("Every arm must use the same provider")

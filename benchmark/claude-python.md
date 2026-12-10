@@ -85,7 +85,9 @@ under adjusted grading. The paired 95% interval was **21.7% to 30.3%**,
 resampling by case. The original grading yielded **31.5%** savings with a
 95% interval of **23.7% to 49.7%**. The direct route used fewer tokens and
 had a lower median duration. The existing release gate did not qualify the
-variant, so `--variant compact` remains opt-in.
+variant. Since 3.0.0-rc.5 compact is the default by the maintainer's decision,
+and every review records its mode and reason for measurement. Changes in
+other languages, project guidance and new files have not been measured.
 [Saved holdout trials](results/claude-python-holdout.json) · [Regrade and paired intervals](results/claude-python-holdout-regrade.json)
 
 One additional trial used the clarified quantity brief at `571b5c6`.

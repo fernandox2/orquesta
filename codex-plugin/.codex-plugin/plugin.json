@@ -1,6 +1,6 @@
 {
   "name": "orquesta-codex",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Codex task routing, repository verification, independent code reviews, and local usage metrics.",
   "author": {"name": "fernandox2"},
   "homepage": "https://github.com/fernandox2/orquesta",

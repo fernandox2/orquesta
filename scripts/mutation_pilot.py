@@ -216,7 +216,7 @@ def main():
         policy.write_json(args.output, output)
         if args.compare_reviews:
             os.environ["ORQUESTA_DATA"] = env["ORQUESTA_DATA"]
-            data = policy.read_policy(project, base)
+            data = policy.read_policy(project, base, allow_local=False)
             current = policy.snapshot(project, base, data)
             report = policy.check_change(project, current, data, "logic")
             if any(check["status"] != "pass" for check in report["checks"] if check["id"] != "independent-review"):

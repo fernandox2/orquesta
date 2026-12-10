@@ -173,8 +173,12 @@ After merging, each new session runs `orquesta memory link --quiet` in the backg
 ## Routing and verification
 
 Prepare a repository once with `orquesta prepare`. Review `.orquesta.json`
-against your project's CI and commit it. Each check declares its command as an
-argument array and scopes it to file patterns. Changes to source files need a
+against your project's CI and commit it. When the repository should not
+receive that file, `orquesta prepare --local` writes the policy to its Git
+directory instead, where every worktree shares it. Orquesta reads the base
+commit's policy, then the working tree's, then the local one, and
+`route --explain` and `verify` name the one they used. Each check declares its
+command as an argument array and scopes it to file patterns. Changes to source files need a
 matching check. Critical paths and changed behavior require independent review.
 Use `performance_paths` and `benchmarks` to measure performance-sensitive
 changes with the same command on the base and the proposed tree.
@@ -183,7 +187,7 @@ changes with the same command on the base and the proposed tree.
 |---|---|
 | `orquesta route --kind mechanical --explain` | Inspect the route, effort, quota and sample size. Use `--json` for automation. |
 | `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review. Run it inside the task's linked worktree. |
-| `orquesta review --brief -` | Obtain review evidence for an existing change, using the original brief from stdin. |
+| `orquesta review --brief -` | Run the change's checks, then obtain review evidence for it, using the original brief from stdin. Stops if a check fails. |
 | `orquesta verify --base <sha>` | Execute the relevant checks and validate the review for that content. |
 | `orquesta metrics report --json` | Export attempts, elapsed time, token usage, quota observations and outcomes. |
 | `orquesta benchmark <pairs.json>` | Compare direct and routed runs on the same tasks. |
@@ -209,6 +213,17 @@ Use `--profile time` or `--profile tokens` to change the priority. In balanced
 routing, the default time margin is 10%. Available capacity comes from recent
 native measurements. A fresh observation leaves up to two slots per configured
 account profile. Unknown quota limits it to one. At 95% the plugin pauses worker launches.
+
+Claude reviews a logic change in compact mode when its checks pass: one
+request without tools carries the requirements, the check results, the patch
+and the guidance Claude Code does not load by itself, which is `AGENTS.md` at
+the root and the guidance files of the changed directories. A binary file,
+symlink or submodule, a patch or guidance over 16 KB, or checks that did not
+pass lead to a full review, which reads files itself. So does a compact
+reviewer that asks for more context. Critical changes and Codex always use
+the full review, and `--variant full` requests it. `run`, `review` and
+`verify` reuse a check that passed in the last hour for the same base,
+content and policy, and a retry receives the end of each failed check's output.
 
 To reuse existing commands and apply the same evidence in CI:
 
@@ -237,7 +252,8 @@ rules. Review policy changes before adopting them on the default branch.
 
 Generate a receipt with `orquesta review --base <sha> --output <receipt> --brief -`.
 Use the same base and a clean committed checkout for
-`orquesta verify --ci --base <sha> --review-receipt <receipt> --json`. Supply the
+`orquesta verify --ci --base <sha> --review-receipt <receipt> --json`, which
+ignores the local policy and the checks cache. Supply the
 receipt from a trusted review job or artifact outside the checkout and run the
 same provider's executable in CI. Evidence matches the base revision and the
 changed content. Running the command through a required CI job enforces its
@@ -251,6 +267,8 @@ It labels incomplete usage, estimated API cost, billed cost when available,
 and observed changes in account quota windows. Account quota may cover
 concurrent sessions. Validated savings come from paired trials, including
 failed work, review and rework. See the [benchmark protocol](benchmark/README.md).
+The `reviews` section groups review attempts by mode (compact, full, and full
+after a compact fallback) with their tokens and reasons.
 
 ## Director spend
 

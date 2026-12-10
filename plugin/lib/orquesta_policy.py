@@ -17,6 +17,8 @@ POLICY_FILE = ".orquesta.json"
 RISKS = ("mechanical", "logic", "critical")
 DOC_EXTENSIONS = {".md", ".rst", ".adoc"}
 CRITICAL_PATHS = ("**/migrations/**", "**/auth/**", "**/.github/workflows/**")
+CACHE_SECONDS = 3600
+FAILURE_TAIL = 2000
 RESERVED_IDS = {"git-diff", "change", "check-coverage", "performance-coverage", "snapshot", "independent-review"}
 
 
@@ -132,18 +134,45 @@ def validate_policy(policy):
     return policy
 
 
-def read_policy(root, base=None, required=True):
-    data = git(root, "show", f"{base}:{POLICY_FILE}", required=False) if base else None
+def local_policy_path(root):
+    return git_path(root, "--git-common-dir") / "orquesta" / "policy.json"
+
+
+def parse_policy(data, label):
     try:
-        if data is None:
-            data = (root / POLICY_FILE).read_bytes()
         return validate_policy(json.loads(data))
-    except FileNotFoundError:
-        if not required:
-            return {"version": 1, "checks": []}
-        raise WorkflowError(f"Create {POLICY_FILE} with orquesta prepare and confirm the required checks")
     except (ValueError, UnicodeError) as error:
-        raise WorkflowError(f"Invalid {POLICY_FILE}: {error}") from error
+        raise WorkflowError(f"Invalid {label}: {error}") from error
+
+
+def load_policy(root, base=None, required=True, allow_local=True):
+    tracked = git(root, "show", f"{base}:{POLICY_FILE}", required=False) if base else None
+    if tracked is not None:
+        return parse_policy(tracked, POLICY_FILE), "base"
+    try:
+        return parse_policy((root / POLICY_FILE).read_bytes(), POLICY_FILE), "working-tree"
+    except FileNotFoundError:
+        pass
+    if allow_local:
+        try:
+            path = local_policy_path(root)
+        except WorkflowError:
+            path = None
+        try:
+            if path:
+                return parse_policy(path.read_bytes(), str(path)), "local"
+        except FileNotFoundError:
+            pass
+    if not required:
+        return {"version": 1, "checks": []}, "none"
+    raise WorkflowError(
+        f"Create {POLICY_FILE} with orquesta prepare, or keep it out of the repository with "
+        "orquesta prepare --local, and confirm the required checks"
+    )
+
+
+def read_policy(root, base=None, required=True, allow_local=True):
+    return load_policy(root, base, required, allow_local)[0]
 
 
 def detect_checks(root):
@@ -179,26 +208,32 @@ def detect_checks(root):
     return checks
 
 
-def prepare(root):
-    path = root / POLICY_FILE
-    if path.exists():
-        read_policy(root)
+def prepare(root, local=False):
+    path = local_policy_path(root) if local else root / POLICY_FILE
+
+    def existing():
+        if local:
+            raise WorkflowError(f"{path} already exists. Edit it, or delete it to start over")
+        read_policy(root, allow_local=False)
         return path, False
-    policy = {
+
+    if path.exists():
+        return existing()
+    policy = validate_policy({
         "version": 1,
         "checks": detect_checks(root),
         "critical_paths": list(CRITICAL_PATHS),
         "mechanical_paths": [],
         "performance_paths": [],
         "benchmarks": [],
-    }
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as stream:
             json.dump(policy, stream, indent=2)
             stream.write("\n")
     except FileExistsError:
-        read_policy(root)
-        return path, False
+        return existing()
     return path, True
 
 
@@ -362,7 +397,40 @@ def run_benchmarks(root, base, entries_, deadline):
             git(root, "worktree", "remove", "--force", str(before))
 
 
-def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True):
+def checks_cache_file(root):
+    try:
+        return git_path(root, "--git-dir") / "orquesta" / "checks.json"
+    except WorkflowError:
+        return None
+
+
+def load_checks_cache(path):
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    stored = data.get("checks") if isinstance(data, dict) else None
+    if not isinstance(stored, dict):
+        return {}
+    return {name: item for name, item in stored.items() if isinstance(item, dict)
+            and isinstance(item.get("fingerprint"), str) and number(item.get("passed_at"))}
+
+
+def cached_pass(item, fingerprint, now):
+    return bool(item) and item["fingerprint"] == fingerprint and 0 <= now - item["passed_at"] < CACHE_SECONDS
+
+
+def save_checks_cache(path, stored):
+    now = time.time()
+    fresh = {name: item for name, item in stored.items() if 0 <= now - item["passed_at"] < CACHE_SECONDS}
+    try:
+        write_json(path, {"version": 1, "checks": fresh})
+    except OSError:
+        pass
+
+
+def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
+                 cache=False, failures=None):
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
     benchmarks = selected(policy.get("benchmarks", []), paths, risk)
@@ -378,13 +446,26 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                   and not any(in_scope(p, entry["paths"]) for entry in benchmarks)]
     if unmeasured:
         results.append({"id": "performance-coverage", "status": "pending", "paths": unmeasured})
+    cache_file = checks_cache_file(root) if cache else None
+    stored = load_checks_cache(cache_file) if cache_file else {}
+    passed = {}
     for entry in planned:
+        if cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time()):
+            results.append({"id": entry["id"], "exit_code": 0, "seconds": 0, "status": "pass", "cached": True})
+            continue
         code, output, seconds = run_check(root, entry, deadline)
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
         if code != 0 and output.strip():
             print(f"[{entry['id']}] {output.rstrip()}", file=sys.stderr)
+        if result["status"] == "fail" and failures is not None:
+            failures[entry["id"]] = output.rstrip()[-FAILURE_TAIL:]
+        if (cache_file and code == 0
+                and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
+            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time()}
         results.append(result)
+    if passed:
+        save_checks_cache(cache_file, {**stored, **passed})
     results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
     if snapshot(root, current["base"], policy)["fingerprint"] != current["fingerprint"]:
         results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})

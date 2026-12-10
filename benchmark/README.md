@@ -59,11 +59,14 @@ and retry calls use Sonnet at medium effort. The full workflow and variant use
 separate Opus sessions at high effort to review. The CLI runs the managed task
 directly. An interactive director session would add its own usage.
 
-The compact reviewer receives the requirements, patch, fingerprint and passing
-check evidence in one tool-free request. A critical, large or incomplete patch
-uses full review. A request for more context opens a full read-only review
+The compact reviewer receives the requirements, patch, fingerprint, passing
+check evidence and the guidance Claude Code does not load by itself, in one
+tool-free request. A critical change, a binary file, symlink or submodule, or a
+patch or guidance over 16 KB uses full review. A request for more context opens a full read-only review
 inside the remaining budget. Focused adds file, symbol and test hints derived
-from Git and Python syntax before editing.
+from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the
+default review. In a `--variant` experiment the `workflow` arm passes
+`--variant full` to remain the control; without one it measures the default.
 
 Freeze the chosen variant before running `--split holdout` without `--case`.
 This exercises the five reserved Python cases. Use a new results file for each
