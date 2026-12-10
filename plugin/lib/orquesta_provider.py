@@ -12,7 +12,9 @@ from orquesta_platform import which
 from orquesta_policy import WorkflowError, number
 from orquesta_registro import config_value
 from orquesta_transcripciones import marca_de_tiempo, project_directory
-from orquesta_usage import account_key, events, json_object, object_or_empty, process_output, token, valid_window
+from orquesta_usage import (
+    account_key, events, json_object, object_or_empty, process_output, tail_lines, token, valid_window,
+)
 
 NAME = "claude"
 PIN_KEY = "orquesta.claudeModel"
@@ -122,6 +124,41 @@ def claude_usage(value, keys=USAGE_KEYS):
         return {}
     result = {key: value.get(field) for key, field in keys.items()}
     return result if all(token(value) for value in result.values()) else {}
+
+
+def context_tokens(transcript):
+    for line in reversed(tail_lines(transcript)):
+        if b'"assistant"' not in line and b'"compact_boundary"' not in line:
+            continue
+        event = json_object(line)
+        if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
+            return None
+        if event.get("type") != "assistant":
+            continue
+        message = object_or_empty(event.get("message"))
+        usage = claude_usage(message.get("usage"))
+        if message.get("model") != "<synthetic>" and usage:
+            return usage["input"] + usage["cached"] + usage["cache_write"]
+    return None
+
+
+def context_notice(transcript, root):
+    if not transcript:
+        return ""
+    try:
+        tokens = context_tokens(transcript)
+        if tokens is None:
+            return ""
+        budget = int(config_value("orquesta.contextBudget", root, "150000", ("--type=int",)))
+    except (OSError, ValueError):
+        return ""
+    if budget <= 0 or tokens < budget:
+        return ""
+    return (
+        f" This conversation's context is {tokens:,} tokens. Delegate broad reading to Explore and"
+        " multi-file implementation to orquesta run; suggest /clear or a new orquesta task only if"
+        " this prompt starts unrelated work."
+    )
 
 
 def summarize_usage(rows):

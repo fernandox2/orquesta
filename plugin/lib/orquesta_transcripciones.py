@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 
 from orquesta_platform import native_path, split_path_list
+from orquesta_policy import number
 from orquesta_registro import env_value
 
 USO_DE_CAMPOS = (
@@ -151,20 +152,42 @@ def desconocidas_de(diagnostico, rol=None):
     return {"respuestas": len(elegidas), "falta": falta}
 
 
-def leer_respuestas(ruta, rol, desde, registros, diagnostico):
+def missing_cost_fields(event):
+    missing = []
+    cost = event.get("totalCostUSD")
+    if not (number(cost) and cost >= 0):
+        missing.append("totalCostUSD")
+    for field in ("totalLinesAdded", "totalLinesRemoved"):
+        value = event.get(field)
+        if not (es_entero(value) and value >= 0):
+            missing.append(field)
+    if not isinstance(event.get("hasUnknownModelCost"), bool):
+        missing.append("hasUnknownModelCost")
+    return missing
+
+
+def leer_respuestas(ruta, rol, desde, registros, diagnostico, sesion=None):
+    marcas = ('"assistant"', '"cost-state"', '"compact_boundary"') if sesion is not None else ('"assistant"',)
     try:
         archivo = open(ruta, encoding="utf-8", errors="replace")
     except OSError:
         return
     with archivo:
         for linea in archivo:
-            if '"assistant"' not in linea:
+            if not any(marca in linea for marca in marcas):
                 continue
             try:
                 evento = json.loads(linea)
             except ValueError:
                 continue
-            if not isinstance(evento, dict) or evento.get("type") != "assistant":
+            if not isinstance(evento, dict):
+                continue
+            if sesion is not None:
+                if evento.get("type") == "cost-state":
+                    sesion["cost"] = evento
+                elif evento.get("type") == "system" and evento.get("subtype") == "compact_boundary":
+                    sesion["compactions"] += 1
+            if evento.get("type") != "assistant":
                 continue
             mensaje = evento.get("message")
             momento = marca_de_tiempo(evento.get("timestamp"))

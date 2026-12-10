@@ -142,6 +142,120 @@ class TokensTests(OrquestaTestCase):
         del event["message"]["usage"]["input_tokens"]
         return json.dumps(event)
 
+    def cost_state(self, cost, added=10, removed=2, unknown=False):
+        return json.dumps({
+            "type": "cost-state", "sessionId": "s", "totalCostUSD": cost, "totalLinesAdded": added,
+            "totalLinesRemoved": removed, "hasUnknownModelCost": unknown, "modelUsage": {},
+        })
+
+    def compact(self):
+        return json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})
+
+    def with_cwd(self, line, cwd):
+        data = json.loads(line)
+        data["cwd"] = cwd
+        return json.dumps(data)
+
+    def seed_sessions(self):
+        self.session(
+            self.default, "-work-repo", "costly.jsonl",
+            self.with_cwd(self.event("a1", "big", (1, 100, 1000, 5), days=2), "/work/repo/.claude/worktrees/feature/plugin"),
+            self.with_cwd(self.event("a2", "big", (2, 200, 3000, 5), days=1), "/work/repo/.claude/worktrees/feature/plugin"),
+            self.event("a2", "big", (2, 200, 3000, 5), days=1, block=1),
+            self.event("a3", "big", (3, 300, 5000, 5)),
+            self.compact(), self.compact(),
+            self.cost_state(50.0, 1234, 56),
+        )
+        self.session(self.default, "-work-repo", "costly/subagents/agent-x.jsonl", self.event("s1", "big", (9, 9, 9, 9)))
+        self.session(self.default, "-work-repo", "costly/subagents/agent-x.meta.json", "{}")
+        self.session(self.default, "-work-beta", "cheap.jsonl",
+                     self.with_cwd(self.event("b1", "big", (1, 1, 1, 1)), "C:\\work\\beta\\.worktrees\\staging\\pr-b"), self.cost_state(5.5))
+        self.session(self.default, "-work-beta", "nocost.jsonl", self.event("c1", "big", (1, 1, 1, 1)),
+                     self.event("c2", "big", (1, 1, 1, 1)), self.event("c3", "big", (1, 1, 1, 1)))
+        self.session(self.default, "-work-beta", "unknowncost.jsonl",
+                     self.with_cwd(self.event("d1", "big", (1, 1, 1, 1)), "/work/delta/"),
+                     self.cost_state(99.0, unknown=True))
+
+    def test_sessions_rows_order_and_fields(self):
+        self.seed_sessions()
+        result = self.command("--sessions", "--json")
+        self.assertEqual(result["accounts"], ["default"])
+        self.assertIsNone(result["project"])
+        self.assertNotIn("unknown_format", result)
+        rows = result["sessions"]
+        self.assertEqual([row["session"] for row in rows], ["costly", "cheap", "nocost", "unknowncost"])
+        costly, cheap, nocost, unknowncost = rows
+        self.assertEqual(costly["project"], "repo/feature")
+        self.assertEqual(costly["api_usd"], 50.0)
+        self.assertEqual(costly["requests"], 3)
+        self.assertEqual(costly["context_p50"], 3202)
+        self.assertEqual(costly["context_first"], 1101)
+        self.assertEqual(costly["compactions"], 2)
+        self.assertEqual((costly["lines_added"], costly["lines_removed"]), (1234, 56))
+        self.assertEqual(costly["started"], (self.now - timedelta(days=2)).astimezone().strftime("%Y-%m-%d"))
+        self.assertEqual(cheap["project"], "beta/staging")
+        self.assertEqual(nocost["project"], "unknown")
+        self.assertEqual(unknowncost["project"], "delta")
+        self.assertIsNone(nocost["api_usd"])
+        self.assertIsNone(nocost["lines_added"])
+        self.assertIsNone(unknowncost["api_usd"])
+        self.assertEqual(unknowncost["lines_added"], 10)
+
+    def test_sessions_count_requests_older_than_since(self):
+        self.session(self.default, "-work-old", "long.jsonl",
+                     self.event("o1", "big", (1, 1, 1, 1), days=20), self.event("o2", "big", (1, 1, 1, 1)))
+        row = self.command("--sessions", "--since", "1d", "--json")["sessions"][0]
+        self.assertEqual(row["requests"], 2)
+        self.assertEqual(row["started"], (self.now - timedelta(days=20)).astimezone().strftime("%Y-%m-%d"))
+
+    def test_sessions_last_cost_state_wins(self):
+        self.session(self.default, "-work-repo", "resumed.jsonl", self.event("r1", "big", (1, 1, 1, 1)),
+                     self.cost_state(1.0, 1, 1), self.event("r2", "big", (1, 1, 1, 1)), self.cost_state(7.0, 5, 3))
+        row = self.command("--sessions", "--json")["sessions"][0]
+        self.assertEqual((row["api_usd"], row["lines_added"], row["lines_removed"]), (7.0, 5, 3))
+
+    def test_sessions_all_keeps_the_copy_with_more_requests(self):
+        self.session(self.default, "-work-repo", "same.jsonl", self.event("x1", "big", (1, 1, 1, 1)))
+        self.session(self.second, "-work-repo", "same.jsonl", self.event("x1", "big", (1, 1, 1, 1)),
+                     self.event("x2", "big", (1, 1, 1, 1)))
+        rows = self.command("--sessions", "--all", "--json")["sessions"]
+        self.assertEqual([(row["account"], row["requests"]) for row in rows], [("second", 2)])
+
+    def test_sessions_text_table(self):
+        self.seed_sessions()
+        text = self.command("--sessions", "--project", "repo")
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("Director sessions since "))
+        self.assertTrue(lines[0].endswith(" · default · project «repo»"))
+        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2].split(), ["started", "account", "project", "API", "USD", "requests", "context",
+                                            "p50", "first", "context", "compactions", "lines"])
+        self.assertEqual(lines[3].split()[1:], ["default", "repo/feature", "50.00", "3", "3,202", "1,101", "2", "+1,234", "-56"])
+        self.assertEqual(lines[-1], "1 session")
+        rows = [line.split() for line in self.command("--sessions").splitlines()[3:7]]
+        self.assertEqual([row[3] for row in rows], ["50.00", "5.50", "unknown", "unknown"])
+        self.assertEqual([row[-1] for row in rows[2:]], ["unknown", "-2"])
+        empty = self.command("--sessions", env={"CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "empty account")})
+        self.assertIn("\n  no sessions\n", empty)
+        self.assertTrue(empty.endswith("0 sessions\n"))
+
+    def test_sessions_text_shows_ten_rows_and_json_lists_all(self):
+        for index in range(11):
+            self.session(self.default, "-work-many", f"s{index}.jsonl",
+                         self.event(f"m{index}", "big", (1, 1, 1, 1)), self.cost_state(float(index)))
+        text = self.command("--sessions")
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 2 + 1 + 10 + 2)
+        self.assertEqual(lines[-1], "11 sessions · --json lists all")
+        self.assertEqual(len(self.command("--sessions", "--json")["sessions"]), 11)
+
+    def test_sessions_report_unknown_format(self):
+        self.session(self.default, "gamma", "session.jsonl", self.event("good", "big", (1, 1, 1, 1)), self.unknown("bad"))
+        result = self.command("--sessions", "--json")
+        self.assertEqual(result["unknown_format"], {"responses": 1, "missing": ["message.usage.input_tokens"]})
+        self.assertIn("Warning: 1 response with unknown format (missing message.usage.input_tokens)",
+                      self.command("--sessions"))
+
     def test_usage_errors(self):
         for args in (("--since", "never"), ("--other",), ("--project", "--json")):
             result = self.run_orquesta("tokens", *args)

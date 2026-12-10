@@ -57,6 +57,10 @@ def write_fixture(claude, *mutaciones):
         respuesta("nuevo"),
         {"type": "assistant", "timestamp": "2026-01-02T00:00:01.000Z", "requestId": "sintetico",
          "message": {"id": "msg_sintetico", "model": "<synthetic>", "usage": {}}},
+        mutado("costo", {
+            "type": "cost-state", "sessionId": "sesion", "totalCostUSD": 1.5, "totalLinesAdded": 3,
+            "totalLinesRemoved": 1, "hasUnknownModelCost": False, "modelUsage": {},
+        }),
     ], 2000000000)
     subagentes = os.path.join(proyecto, "sesion", "subagents")
     escribir(os.path.join(subagentes, "agent-a1.jsonl"), [respuesta("sub1")], 1900000000)
@@ -89,7 +93,7 @@ class FormatsTests(OrquestaTestCase):
         return [line.strip() for line in output.splitlines() if line.startswith("  ")]
 
     def assert_all_ok(self, output):
-        self.assertEqual(len(self.checks(output)), 3)
+        self.assertEqual(len(self.checks(output)), 4)
         self.assertTrue(all(line.endswith(": ok") for line in self.checks(output)), output)
 
     def fixture(self, *mutations):
@@ -153,6 +157,7 @@ class FormatsTests(OrquestaTestCase):
             ("meta:agentType", "subagent (agent-*.meta.json)", "agentType"),
             ("respuesta:message.model", "latest response", "message.model"),
             ("respuesta:timestamp", "latest response", "timestamp"),
+            ("costo:totalCostUSD", "session cost (cost-state)", "totalCostUSD"),
         ):
             with self.subTest(mutation=mutation):
                 self.fixture(mutation)
@@ -161,6 +166,26 @@ class FormatsTests(OrquestaTestCase):
                 self.assertIn(f"{label}: unknown format (missing {field})", self.checks(output))
                 if mutation.startswith("cuota:"):
                     self.assertEqual(sum("unknown format" in line for line in self.checks(output)), 1)
+
+    def test_cost_state_is_searched_in_recent_director_transcripts(self):
+        self.fixture()
+        project = self.claude / "projects" / "-proyecto"
+        newest = Path(write_file(project / "otra.jsonl", '{"type":"user","message":{"content":"hola"}}\n'))
+        os.utime(newest, (2100000000, 2100000000))
+        self.assertIn("session cost (cost-state): ok", self.checks(self.formats()))
+
+        self.fixture("costo:totalCostUSD")
+        newest = Path(write_file(project / "otra.jsonl", '{"type":"user","message":{"content":"hola"}}\n'))
+        os.utime(newest, (2100000000, 2100000000))
+        self.assertIn("session cost (cost-state): unknown format (missing totalCostUSD)", self.checks(self.formats(1)))
+
+    def test_missing_cost_state_is_no_data(self):
+        self.fixture()
+        session = self.claude / "projects" / "-proyecto" / "sesion.jsonl"
+        lines = [line for line in session.read_text(encoding="utf-8").splitlines() if "cost-state" not in line]
+        write_file(session, "\n".join(lines) + "\n")
+        os.utime(session, (2000000000, 2000000000))
+        self.assertIn("session cost (cost-state): no data", self.checks(self.formats()))
 
     def test_legacy_environment_config_and_usage(self):
         self.fixture()
@@ -181,5 +206,5 @@ class FormatsTests(OrquestaTestCase):
         write_fixture(other_claude)
         self.env["ORQUESTA_ACCOUNTS"] = os.pathsep.join(map(str, (self.claude, other_claude)))
         output = self.formats()
-        self.assertEqual(len(self.checks(output)), 6)
+        self.assertEqual(len(self.checks(output)), 8)
         self.assertIn("Claude · second account", output)
