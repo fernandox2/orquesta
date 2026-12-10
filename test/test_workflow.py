@@ -484,6 +484,85 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("Reviews compact · 1 attempt · 110 tokens\n", text)
         self.assertIn("Reviews full-fallback · 2 attempts · 220 tokens · additional-context 1", text)
 
+    def native_hook(self, event, session):
+        hook = json.dumps({"cwd": str(self.root), "session_id": session})
+        return self.call("track", event, input=hook)
+
+    def test_prompt_that_edits_a_tracked_file_closes_unverified(self):
+        self.native_hook("prompt", "edit")
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        self.native_hook("stop", "edit")
+        report = self.payload("metrics", "report", "--json")
+        self.assertEqual(report["tasks"][0]["status"], "unverified")
+        self.assertEqual(report["prompts"], {"answered": 0, "unrouted_changes": 1, "interrupted": 0, "open": 0})
+        self.assertIn("Prompts without a route · 0 answered · 1 with changes", self.call("metrics", "report").stdout)
+
+    def test_prompt_that_commits_closes_unverified(self):
+        self.native_hook("prompt", "commit")
+        later = f"@{int(time.time()) + 60} +0000"
+        self.env["GIT_COMMITTER_DATE"] = later
+        self.git("commit", "-q", "--allow-empty", "-m", "work", cwd=self.root)
+        self.native_hook("stop", "commit")
+        self.assertEqual(self.payload("metrics", "report", "--json")["prompts"]["unrouted_changes"], 1)
+
+    def test_dirty_file_older_than_the_prompt_counts_as_an_answer(self):
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        past = time.time() - 3600
+        os.utime(self.root / "code.py", (past, past))
+        self.native_hook("prompt", "answer")
+        self.native_hook("stop", "answer")
+        report = self.payload("metrics", "report", "--json")
+        self.assertEqual(report["tasks"][0]["status"], "answered")
+        self.assertEqual(report["prompts"], {"answered": 1, "unrouted_changes": 0, "interrupted": 0, "open": 0})
+
+    def test_report_version_two_separates_prompts_from_routed_work(self):
+        self.payload("run", "--json", input="Fix it")
+        self.native_hook("prompt", "interrupted")
+        self.native_hook("prompt", "interrupted")
+        self.native_hook("prompt", "pending")
+        report = self.payload("metrics", "report", "--json")
+        self.assertEqual(report["version"], 2)
+        self.assertEqual(report["workflow"]["tasks"], 1)
+        self.assertEqual(report["prompts"], {"answered": 0, "unrouted_changes": 0, "interrupted": 1, "open": 2})
+        self.assertEqual(len(report["tasks"]), 4)
+        self.assertEqual(set(report["tasks"][0]), {
+            "id", "kind", "route", "variant", "started", "ended", "status", "checks", "first_pass", "attempts",
+        })
+
+    def test_quota_observations_name_the_account(self):
+        main = Path(self.home) / ".claude"
+        second = Path(self.home) / ".claude-cuenta2"
+        for path in (main, second):
+            path.mkdir(exist_ok=True)
+        now = time.time()
+        unknown = "claude:0123456789abcdef"
+        with self.patched_environ():
+            import orquesta_usage
+            accounts = (orquesta_usage.account_key("claude", main), orquesta_usage.account_key("claude", second), unknown)
+            for account in accounts:
+                for step, used in enumerate((10, 22)):
+                    ledger.record_quota("claude", account, [{
+                        "window": "5h", "observed_at": now - 10 + step, "resets_at": now + 3600, "used": used,
+                    }])
+        env = {"ORQUESTA_ACCOUNTS": os.pathsep.join((str(main), str(second)))}
+        report = self.payload("metrics", "report", "--json", env_extra=env)
+        self.assertEqual(sorted(entry["account"] for entry in report["quota_window_observations"]),
+                         ["01234567", "cuenta2", "default"])
+        self.assertIn("Account quota cuenta2 5h · 12 pp · 2 observations", self.call("metrics", "report", env_extra=env).stdout)
+
+    def test_codex_quota_observations_are_labeled_default(self):
+        self.use_codex()
+        now = time.time()
+        with self.patched_environ():
+            import orquesta_usage
+            account = orquesta_usage.account_key("codex", self.env["CODEX_HOME"])
+            for step, used in enumerate((10, 22)):
+                ledger.record_quota("codex", account, [{
+                    "window": "5h", "observed_at": now - 10 + step, "resets_at": now + 3600, "used": used,
+                }])
+        entry, = self.payload("metrics", "report", "--json")["quota_window_observations"]
+        self.assertEqual(entry["account"], "default")
+
     def test_old_attempts_keep_usage_and_gain_nullable_columns(self):
         data = Path(self.env["ORQUESTA_DATA"])
         data.mkdir(exist_ok=True)

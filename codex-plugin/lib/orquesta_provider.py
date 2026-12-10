@@ -111,6 +111,10 @@ def account():
     return account_key(NAME, home())
 
 
+def account_labels():
+    return {account(): "default"}
+
+
 def recent_sessions(root):
     try:
         years = sorted((root / "sessions").iterdir(), reverse=True)

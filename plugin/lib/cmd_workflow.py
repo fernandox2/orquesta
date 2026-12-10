@@ -298,12 +298,25 @@ def report_metrics(args):
         raise policy.WorkflowError("--since expects a number of days, for example 30d")
     since = time.time() - int(args.since[:-1]) * 86400
     rows = ledger.task_rows(provider.NAME, since)
-    changes = [row for row in rows if row["variant"] == "workflow"]
+    workflow_rows = [row for row in rows if row["variant"] == "workflow"]
+    changes = [row for row in workflow_rows if row["route"]]
+    prompt_rows = [row for row in workflow_rows if not row["route"]]
     baseline = [row for row in rows if row["variant"] == "baseline"]
+    labels = provider.account_labels()
+    observations = []
+    for window in ledger.quota_deltas(provider.NAME, since):
+        account = window.pop("account")
+        observations.append({**window, "account": labels.get(account) or account.partition(":")[2][:8]})
     report = {
-        "version": 1, "provider": provider.NAME, "since_days": int(args.since[:-1]),
+        "version": 2, "provider": provider.NAME, "since_days": int(args.since[:-1]),
         "workflow": ledger.totals(changes), "unpaired_baseline": ledger.totals(baseline),
-        "quota_window_observations": ledger.quota_deltas(provider.NAME, since),
+        "prompts": {
+            "answered": sum(row["status"] == "answered" for row in prompt_rows),
+            "unrouted_changes": sum(row["status"] == "unverified" for row in prompt_rows),
+            "interrupted": sum(row["status"] == "abandoned" for row in prompt_rows),
+            "open": sum(row["ended"] is None for row in prompt_rows),
+        },
+        "quota_window_observations": observations,
         "reviews": ledger.review_totals(rows), "tasks": rows,
     }
     if args.json:
@@ -320,9 +333,13 @@ def report_metrics(args):
           f" · agent time {data['agent_seconds']:g}s · {data['first_pass']} accepted on first verification")
     print(f"API-equivalent USD {known(data['api_usd'])} · billed USD {known(data['billed_usd'])}"
           f" · across {data['cost_samples']['api_usd']} and {data['cost_samples']['billed_usd']} measured attempts")
+    prompts = report["prompts"]
+    print(f"Prompts without a route · {prompts['answered']} answered · {prompts['unrouted_changes']} with changes"
+          f" · {prompts['interrupted']} interrupted · {prompts['open']} open")
     if report["quota_window_observations"]:
         for window in report["quota_window_observations"]:
-            print(f"Account quota {window['window']} · {window['points']:g} pp · {window['n']} observations")
+            print(f"Account quota {window['account']} {window['window']} · {window['points']:g} pp"
+                  f" · {window['n']} observations")
     else:
         print("Account quota change unknown")
     for mode, group in report["reviews"].items():
@@ -347,12 +364,32 @@ def quota_command(args):
     return 0
 
 
+def changed_since(root, started):
+    try:
+        entries = policy.git(root, "status", "--porcelain", "-z", "--no-renames", required=False)
+        if entries is None:
+            return False
+        for entry in entries.split(b"\0"):
+            if len(entry) > 3:
+                try:
+                    if os.stat(os.path.join(os.fsdecode(root), os.fsdecode(entry[3:]))).st_mtime > started:
+                        return True
+                except OSError:
+                    continue
+        stamp = policy.git_text(root, "log", "-1", "--format=%ct", required=False)
+        return bool(stamp) and int(stamp) > started
+    except (policy.WorkflowError, ValueError, OSError):
+        return False
+
+
 def close_native(row, event, transcript):
     result = provider.session_usage(transcript or row["transcript"], row["cursor"], row["started"])
     state = "abandoned"
     if event == "stop":
-        if row["kind"] in ("query", "unclassified"):
+        if row["kind"] == "query":
             state = "answered"
+        elif row["kind"] == "unclassified":
+            state = "unverified" if changed_since(row["root"], row["started"]) else "answered"
         else:
             state = "unverified"
             if row["fingerprint"] and row["route"]:

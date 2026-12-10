@@ -258,7 +258,7 @@ def quota_deltas(provider, since):
         return []
     with connect() as db:
         rows = db.execute(
-            """SELECT window, resets, count(*) AS n, max(used)-min(used) AS points
+            """SELECT account, window, resets, count(*) AS n, max(used)-min(used) AS points
                FROM quota_samples WHERE provider=? AND observed>=?
                GROUP BY account, window, resets HAVING count(*)>1 ORDER BY resets, window""",
             (provider, since),
