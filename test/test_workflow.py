@@ -354,6 +354,20 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["workflow"]["answered"], 2)
         self.assertEqual([row["attempts"][0]["usage"]["input"] for row in report["tasks"]], [10, 20])
 
+    def test_commands_reuse_the_route_recorded_for_their_task(self):
+        transcript = Path(self.tmp) / "rerouted.jsonl"
+        write_file(transcript, "")
+        hook = json.dumps({"cwd": str(self.root), "session_id": "rerouted", "transcript_path": str(transcript)})
+        context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        first = self.payload("route", "--task", task, "--json")
+        self.assertEqual(self.payload("route", "--task", task, "--json")["base"], first["base"])
+        result = self.payload("run", "--task", task, "--json", "--brief", "-", input="Set the answer to 42")
+        self.assertEqual(result["route"]["selected"]["signature"], first["selected"]["signature"])
+        receipt = self.payload("review", "--task", task, "--json", "--brief", "-", input="Set the answer to 42")
+        self.assertFalse(receipt["blocking"])
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+
     def test_codex_quota_marks_unknown_and_normalizes_real_windows(self):
         self.use_codex()
         path = Path(self.env["CODEX_HOME"]) / "sessions" / "2026" / "12" / "08" / "rollout-account.jsonl"

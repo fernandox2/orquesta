@@ -109,7 +109,9 @@ def get_task(task, provider, repo=None):
         row = db.execute("SELECT * FROM tasks WHERE id=? AND provider=?", (task, provider)).fetchone()
     if row is None or (repo is not None and row["repo"] != repo):
         raise WorkflowError("Unknown task for this plugin and repository")
-    return dict(row)
+    record = dict(row)
+    record["route"] = json.loads(record["route"]) if record["route"] else None
+    return record
 
 
 def decide_task(task, provider, repo, root, kind, route):
