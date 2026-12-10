@@ -5,7 +5,7 @@ Releases follow [semver](https://semver.org/). The team receives releases from t
 ## 3.0.0-rc.3 · 2026-12-09
 
 - `route`, `run`, `review` and `verify` accept a task that already has a recorded route. They failed with `AttributeError: 'str' object has no attribute 'get'`.
-- `run` combines `--kind` and `--risk` the way `route` does before reusing a task's recorded route. A route recorded with `--risk critical` is reused, and a higher `--risk` than the recorded route is rejected instead of running at the recorded kind.
+- `run` combines `--kind` and `--risk` the way `route` does before reusing a task's recorded route. A `run` with the same flags as a `route --risk critical` now reuses that route, and a higher `--risk` than the recorded route is rejected instead of running at the recorded kind.
 
 ## Codex 0.2.2 · 2026-12-09
 
