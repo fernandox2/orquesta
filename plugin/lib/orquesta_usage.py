@@ -7,6 +7,8 @@ from pathlib import Path
 from orquesta_platform import popen_group, terminate_tree
 from orquesta_policy import number
 
+TAIL_BYTES = 1024 * 1024
+
 
 def object_or_empty(value):
     return value if isinstance(value, dict) else {}
@@ -47,6 +49,16 @@ def lines_from_end(path, end=None):
             rest = lines[0]
             yield from reversed(lines[1:])
         yield rest
+
+
+def tail_lines(path, limit=TAIL_BYTES):
+    with open(path, "rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - limit))
+        lines = stream.read(limit).split(b"\n")
+    if size > limit:
+        lines = lines[1:]
+    return [line for line in lines if line]
 
 
 def session_cursor(path):

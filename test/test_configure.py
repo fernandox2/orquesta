@@ -60,7 +60,9 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.settings.exists())
         for expected in ("Dry run", "Would apply: Stable copy created", "Would apply: Explore copied",
-                         "Would apply: settings.json: Orquesta status line", "orquesta.cleanup true"):
+                         "Would apply: settings.json: Orquesta status line",
+                         "Would apply: settings.json: subagents without a model use Sonnet (CLAUDE_CODE_SUBAGENT_MODEL)",
+                         "orquesta.cleanup true"):
             self.assertIn(expected, output)
 
         output = self.configure()
@@ -69,13 +71,15 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn('"language": "spanish"', output)
         self.assertEqual(self.config(), {
             "statusLine": {"type": "command", "command": self.statusline},
+            "env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"},
         })
-        self.assertEqual(list(self.config()), ["statusLine"])
+        self.assertEqual(list(self.config()), ["statusLine", "env"])
         self.assertFalse(self.backup.exists())
         self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
         self.assertFalse(self.explore.is_symlink())
         state = json.loads((self.stable / "estado.json").read_text(encoding="utf-8"))
         self.assertEqual(state["explore_sha256"], hashlib.sha256(self.source_explore.read_bytes()).hexdigest())
+        self.assertEqual(state["subagent_model"], "sonnet")
         shipped = {
             "bin": {"orquesta", "orquesta.cmd", "orquesta-barra"},
             "lib": {path.name for path in (Path(PLUGIN) / "lib").glob("*.py")},
@@ -171,7 +175,7 @@ class ConfigureTests(OrquestaTestCase):
             "model": "sonnet",
             "statusLine": {"type": "command", "command": "ccusage statusline"},
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo done"}]}]},
-            "env": {"GREETING": "canción"},
+            "env": {"GREETING": "canción", "CLAUDE_CODE_SUBAGENT_MODEL": "inherit"},
             "language": "spanish",
         }
         write_file(self.settings, json.dumps(original, ensure_ascii=False) + "\n")
@@ -195,6 +199,52 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.explore.read_text(encoding="utf-8"), "user's Explore\n")
         del original["statusLine"]
         self.assertEqual(self.config(), original)
+
+    def state(self):
+        return json.loads((self.stable / "estado.json").read_text(encoding="utf-8"))
+
+    def test_existing_subagent_model_is_neither_changed_nor_removed(self):
+        write_file(self.settings, json.dumps({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}}))
+        self.assertNotIn("subagents without a model", self.configure())
+        self.assertEqual(self.config()["env"], {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"})
+        self.assertNotIn("subagent_model", self.state())
+        self.configure("--remove")
+        self.assertEqual(self.config(), {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}})
+
+    def test_subagent_model_is_removed_with_other_env_keys_kept(self):
+        write_file(self.settings, json.dumps({"env": {"GREETING": "hola"}}))
+        self.configure()
+        self.assertEqual(self.config()["env"], {"GREETING": "hola", "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"})
+        output = self.configure("--remove")
+        self.assertIn("settings.json: CLAUDE_CODE_SUBAGENT_MODEL removed", output)
+        self.assertEqual(self.config(), {"env": {"GREETING": "hola"}})
+
+    def test_edited_subagent_model_survives_remove(self):
+        self.configure()
+        settings = self.config()
+        settings["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] = "haiku"
+        write_file(self.settings, json.dumps(settings))
+        self.configure("--remove")
+        self.assertEqual(self.config(), {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"}})
+
+    def test_subagent_model_in_the_process_environment_prevents_the_change(self):
+        result = self.run_orquesta("configure", env_extra={"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("env", self.config())
+        self.assertNotIn("subagent_model", self.state())
+
+    def test_subagent_model_remove_dry_run_changes_nothing(self):
+        self.configure()
+        before = self.snapshot()
+        output = self.configure("--remove", "--dry-run")
+        self.assertIn("Would apply: settings.json: CLAUDE_CODE_SUBAGENT_MODEL removed", output)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_subagent_model_with_unexpected_env_structure_is_reported(self):
+        write_file(self.settings, json.dumps({"env": ["not", "an", "object"]}))
+        output = self.configure()
+        self.assertIn("has an unexpected structure", output)
+        self.assertEqual(self.config()["env"], ["not", "an", "object"])
 
     def test_remove_dry_run_then_remove(self):
         self.configure("--auto-cleanup")

@@ -12,6 +12,9 @@ from orquesta_registro import config_key_in_use, config_value, env_value
 RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 OPCIONES = ("--dry-run", "--auto-cleanup", "--no-explore", "--statusline", "--remove")
 USO = "usage: orquesta configure [--dry-run] [--auto-cleanup] [--no-explore] [--statusline] [--remove]"
+SUBAGENT_MODEL = "CLAUDE_CODE_SUBAGENT_MODEL"
+SUBAGENT_MODEL_VALUE = "sonnet"
+SUBAGENT_MODEL_STATE = "subagent_model"
 PATRON_CARGA_DEL_SHELL = re.compile(
     r"""(?:^|&&\s*)(?:source|\.)\s+(?:"([^"]+)"|'([^']+)'|([^\s;]+))(?:\s+#.*)?\s*$"""
 )
@@ -242,7 +245,32 @@ def quitar_barra(ajustes, ctx, hechos):
             ctx.avisar("The custom status line command will stop working after the stable copy is removed")
 
 
-def procesar_ajustes(ctx, transformar):
+def merge_subagent_model(ajustes, ctx, hechos):
+    env = ajustes.get("env", {})
+    if not isinstance(env, dict):
+        raise TypeError("env is not an object")
+    if SUBAGENT_MODEL in env or SUBAGENT_MODEL in os.environ:
+        return
+    ajustes["env"] = {**env, SUBAGENT_MODEL: SUBAGENT_MODEL_VALUE}
+    hechos.append(f"settings.json: subagents without a model use Sonnet ({SUBAGENT_MODEL})")
+    if ctx.aplicar:
+        estado = cuenta_lib.leer_estado(ctx.cuenta)
+        estado[SUBAGENT_MODEL_STATE] = SUBAGENT_MODEL_VALUE
+        cuenta_lib.guardar_estado(ctx.cuenta, estado)
+
+
+def remove_subagent_model(ajustes, ctx, hechos):
+    env = ajustes.get("env")
+    owned = cuenta_lib.leer_estado(ctx.cuenta).get(SUBAGENT_MODEL_STATE)
+    if not isinstance(env, dict) or owned is None or env.get(SUBAGENT_MODEL) != owned:
+        return
+    del env[SUBAGENT_MODEL]
+    if not env:
+        del ajustes["env"]
+    hechos.append(f"settings.json: {SUBAGENT_MODEL} removed")
+
+
+def procesar_ajustes(ctx, *transformaciones):
     ruta = os.path.join(ctx.cuenta, "settings.json")
     ajustes = cargar_ajustes(ruta, ctx)
     if ajustes is None:
@@ -250,7 +278,8 @@ def procesar_ajustes(ctx, transformar):
     original = copy.deepcopy(ajustes)
     hechos = []
     try:
-        transformar(ajustes, ctx, hechos)
+        for transformar in transformaciones:
+            transformar(ajustes, ctx, hechos)
     except (TypeError, AttributeError):
         ctx.avisar(f"{ruta} has an unexpected structure")
         return
@@ -263,7 +292,7 @@ def procesar_ajustes(ctx, transformar):
 
 
 def configurar_ajustes(ctx):
-    procesar_ajustes(ctx, mezclar_barra)
+    procesar_ajustes(ctx, mezclar_barra, merge_subagent_model)
 
 
 def limpieza_global_activada():
@@ -318,7 +347,7 @@ def quitar_copia_estable(ctx):
 
 def quitar_todo(ctx):
     quitar_explore(ctx)
-    procesar_ajustes(ctx, quitar_barra)
+    procesar_ajustes(ctx, quitar_barra, remove_subagent_model)
     quitar_linea_de_shell_rc(ctx)
     quitar_copia_estable(ctx)
     cleanup_key = config_key_in_use("orquesta.cleanup", args=("--global",))

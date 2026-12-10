@@ -354,6 +354,41 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["workflow"]["answered"], 2)
         self.assertEqual([row["attempts"][0]["usage"]["input"] for row in report["tasks"]], [10, 20])
 
+    def prompt_context(self, *lines, path=None):
+        transcript = Path(path or Path(self.tmp) / "context.jsonl")
+        if lines:
+            write_file(transcript, "".join(line + "\n" for line in lines))
+        hook = json.dumps({"cwd": str(self.root), "session_id": "context", "transcript_path": str(transcript)})
+        context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(context.startswith("Orquesta task ID for this turn: "))
+        return context
+
+    def assistant_line(self, input_tokens=1, cached=150000, cache_write=49999):
+        return json.dumps({"type": "assistant", "requestId": "big", "message": {
+            "model": "opus", "usage": {"input_tokens": input_tokens, "output_tokens": 1,
+                                       "cache_read_input_tokens": cached, "cache_creation_input_tokens": cache_write},
+        }})
+
+    def test_prompt_hook_reports_large_contexts_only_for_claude(self):
+        self.assertIn("context is 200,000 tokens", self.prompt_context(self.assistant_line()))
+        self.assertNotIn("context is", self.prompt_context(self.assistant_line(1, 1000, 1000)))
+        for value, notice in (("0", False), ("300000", False), ("abc", True), ("100000", True)):
+            with self.subTest(budget=value):
+                self.git("config", "orquesta.contextBudget", value, cwd=self.root)
+                self.assertEqual("context is 200,000 tokens" in self.prompt_context(self.assistant_line()), notice)
+        self.git("config", "--unset", "orquesta.contextBudget", cwd=self.root)
+
+    def test_prompt_hook_ignores_compacted_stale_and_missing_transcripts(self):
+        compact = json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})
+        self.assertNotIn("context is", self.prompt_context(self.assistant_line(), compact))
+        filler = json.dumps({"type": "user", "message": {"content": "x" * 1000}})
+        self.assertNotIn("context is", self.prompt_context(self.assistant_line(), *([filler] * 1100)))
+        self.assertNotIn("context is", self.prompt_context(path=Path(self.tmp) / "missing.jsonl"))
+
+    def test_prompt_hook_prints_no_context_notice_for_codex(self):
+        self.use_codex()
+        self.assertNotIn("context is", self.prompt_context(self.assistant_line()))
+
     def test_commands_reuse_the_route_recorded_for_their_task(self):
         transcript = Path(self.tmp) / "rerouted.jsonl"
         write_file(transcript, "")

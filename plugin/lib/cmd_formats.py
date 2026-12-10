@@ -8,7 +8,7 @@ import orquesta_cuenta as cuenta_lib
 import orquesta_registro as registro_lib
 import orquesta_transcripciones as transcripciones_lib
 from orquesta_platform import which
-from orquesta_usage import lines_from_end
+from orquesta_usage import json_object, lines_from_end, tail_lines
 
 USO = "usage: orquesta formats"
 SALIDA_USO = 64
@@ -101,6 +101,28 @@ def revisar_respuesta(cuenta):
     return sin_datos()
 
 
+def last_cost_state(ruta):
+    try:
+        lineas = tail_lines(ruta)
+    except OSError:
+        return None
+    for linea in reversed(lineas):
+        evento = json_object(linea) if b'"cost-state"' in linea else {}
+        if evento.get("type") == "cost-state":
+            return evento
+    return None
+
+
+def check_cost_state(cuenta):
+    proyectos = glob.escape(os.path.join(cuenta, "projects"))
+    rutas = mas_recientes([os.path.join(proyectos, "*", "*.jsonl")], TRANSCRIPCIONES_A_REVISAR)
+    for ruta in rutas:
+        evento = last_cost_state(ruta)
+        if evento is not None:
+            return segun_faltas(transcripciones_lib.missing_cost_fields(evento))
+    return sin_datos()
+
+
 def revisar_meta(cuenta):
     proyectos = glob.escape(os.path.join(cuenta, "projects"))
     rutas = mas_recientes([os.path.join(proyectos, "*", "*", "subagents", "agent-*.meta.json")], 1)
@@ -117,6 +139,7 @@ def revisar_meta(cuenta):
 def revisar_cuenta_de_claude(cuenta):
     return [
         ("latest response", revisar_respuesta(cuenta)),
+        ("session cost (cost-state)", check_cost_state(cuenta)),
         ("subagent (agent-*.meta.json)", revisar_meta(cuenta)),
         ("orquesta-cuota.json", cuenta_lib.formato_de_cuota(cuenta_lib.leer_cuota(cuenta))),
     ]

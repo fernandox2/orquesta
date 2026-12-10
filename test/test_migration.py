@@ -165,7 +165,9 @@ class MigrationTests(OrquestaTestCase):
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         self.assertEqual(result.stdout.decode("utf-8").strip(), "prueba │ Sonnet")
         self.run_orquesta("configure", cwd=self.repo)
-        self.assertEqual(self.settings.read_bytes(), before)
+        configured = self.read_settings()
+        self.assertEqual(configured.pop("env"), {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"})
+        self.assertEqual(configured, settings)
 
     def test_configure_migrates_unquoted_command_and_keeps_rc(self):
         settings = self.read_settings()
@@ -183,6 +185,7 @@ class MigrationTests(OrquestaTestCase):
         result = self.run_orquesta("configure", cwd=self.repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         settings["statusLine"]["command"] = f'"{self.stable}/bin/orquesta" statusline'
+        settings["env"] = {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}
         self.assertEqual(self.read_settings(), settings)
         self.assertEqual(self.rc.read_bytes(), original_rc)
         self.assertFalse((self.stable / "bin" / "orquesta-cuota").exists())

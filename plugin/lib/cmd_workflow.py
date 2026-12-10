@@ -371,6 +371,8 @@ def track(event):
         model = payload.get("model")
         if isinstance(model, str) and provider.valid_model(model):
             context += f" Current model: {model}."
+        if provider.NAME == "claude":
+            context += provider.context_notice(transcript, root)
         print_json({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}})
         return 0
     active = ledger.active_task(provider.NAME, session)
