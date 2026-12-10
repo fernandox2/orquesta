@@ -362,8 +362,15 @@ class WorkflowTests(OrquestaTestCase):
         task = context.split()[6].strip(".")
         first = self.payload("route", "--task", task, "--json")
         self.assertEqual(self.payload("route", "--task", task, "--json")["base"], first["base"])
-        result = self.payload("run", "--task", task, "--json", "--brief", "-", input="Set the answer to 42")
-        self.assertEqual(result["route"]["selected"]["signature"], first["selected"]["signature"])
+        for flags in (("--kind", "mechanical"), ("--risk", "critical")):
+            mismatch = self.call("run", "--task", task, *flags, "--json", "--brief", "-",
+                                 input="Set the answer to 42", status=1)
+            self.assertIn("must match the recorded kind", mismatch.stderr)
+        critical = self.payload("route", "--task", task, "--risk", "critical", "--json")
+        result = self.payload("run", "--task", task, "--risk", "critical", "--json", "--brief", "-",
+                              input="Set the answer to 42")
+        self.assertEqual(result["route"]["kind"], "critical")
+        self.assertEqual(result["route"]["selected"]["signature"], critical["selected"]["signature"])
         receipt = self.payload("review", "--task", task, "--json", "--brief", "-", input="Set the answer to 42")
         self.assertFalse(receipt["blocking"])
         self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")

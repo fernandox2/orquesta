@@ -134,12 +134,16 @@ def action_context(command, args):
     return root, repo, base, data, attached
 
 
+def requested_kind(args):
+    if args.risk == "mechanical" or args.kind == "query":
+        return args.kind
+    return max((args.kind, args.risk), key=router.KINDS.index)
+
+
 def decision_for(args, root, repo, base, data, attached, baseline=False):
     if len(args.explore) > 4:
         raise policy.WorkflowError("Use up to four independent investigations")
-    kind = args.kind if args.risk == "mechanical" or args.kind == "query" else max(
-        (args.kind, args.risk), key=router.KINDS.index
-    )
+    kind = requested_kind(args)
     visual = getattr(args, "visual", False)
     if visual and kind != "query" and not args.explore:
         raise policy.WorkflowError("--visual needs a query or an exploration question")
@@ -227,7 +231,7 @@ def run_command(args, root, repo, base, data, attached):
     brief = workflow.brief_from(args.brief)
     stored = attached["route"] if attached else None
     if stored and not args.model and not args.current_model and not args.base and not getattr(args, "visual", False):
-        if args.kind != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
+        if requested_kind(args) != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
             raise policy.WorkflowError("Run must match the recorded kind and exploration count")
         decision = stored
     else:
