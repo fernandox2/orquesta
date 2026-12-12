@@ -399,7 +399,7 @@ def rehearse(root, edits, configuration=None):
             result = {"id": entry["id"], "status": "pass", "seconds": seconds, "exit_code": code}
             results.append(result)
             if code != 0 or zero_tests:
-                reason = "no tests ran" if zero_tests and code == 0 else (f"exit {code}" if code is not None else "unavailable")
+                reason = "no tests ran" if zero_tests else (f"exit {code}" if code is not None else "unavailable")
                 result["status"] = "fail"
                 raise CheckFailure(f"Rename check {entry['id']} {reason} in the private checkout.\n{output.strip()[-1500:]}", results)
             if any(_version(checkout, name) != expected for name, expected in candidate.items()):

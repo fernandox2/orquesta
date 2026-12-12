@@ -220,10 +220,14 @@ class RenameVerificationTests(OrquestaTestCase):
             verification.rehearse(self.repo, edits)
 
     def test_unavailable_timed_out_and_empty_checks_fail(self):
+        discovery = [sys.executable, "-m", "unittest", "discover"]
+        # unittest reports empty discovery with different exit codes across
+        # supported Python versions. Preserve the native code in the evidence.
+        empty = subprocess.run(discovery, cwd=self.repo, capture_output=True, env=self.env)
         for command, timeout, reason, code in (
             (["orquesta-verification-missing-executable"], 10, "is missing", None),
             ([sys.executable, "-c", "import time; time.sleep(30)"], 1, "timed out", None),
-            ([sys.executable, "-m", "unittest", "discover"], 10, "no tests ran", 0),
+            (discovery, 10, "no tests ran", empty.returncode),
         ):
             with self.subTest(command=command):
                 edits = self.candidate_check(command, timeout=timeout)
