@@ -981,9 +981,6 @@ def pytest_collection_hook(name):
 
 def python_apply_boundary(tree, symbol, new_name, affected_modules):
     nodes = list(ast.walk(tree))
-    _, escaped = python_namespace_use(nodes, affected_modules)
-    if escaped:
-        return "The affected Python module namespace or an imported member escapes direct use"
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
                for alias in node.names}
@@ -1018,6 +1015,9 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules):
             return "Dynamically expanded keyword arguments"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in dynamic:
             return "Dynamic Python namespace"
+    _, escaped = python_namespace_use(nodes, affected_modules)
+    if escaped:
+        return "The affected Python module namespace or an imported member escapes direct use"
     return None
 
 
