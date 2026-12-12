@@ -749,17 +749,44 @@ function analyze(input) {
       // TypeScript suppresses generated-module binding collisions when noEmit is
       // set. Ask the same compiler about JavaScript emission over identical
       // source snapshots, without writing any output or altering the project.
-      if (options.noEmit || options.emitDeclarationOnly) {
-        const emitOptions = {...options, noEmit: false, emitDeclarationOnly: false};
+      let validationSource = program;
+      const suppressedLines = editableFiles.some(file => file.commentDirectives?.length);
+      if (options.noEmit || options.emitDeclarationOnly || options.noCheck || (options.allowJs && !options.checkJs) || suppressedLines) {
+        const emitOptions = {...options, noEmit: false, emitDeclarationOnly: false, noCheck: false};
+        if (options.allowJs) emitOptions.checkJs = true;
         emitService = ts.createLanguageService({...host, getCompilationSettings: () => emitOptions,
           getScriptSnapshot: p => {
-            const text = proposed.get(key(p)) ?? program.getSourceFile(p)?.text;
-            return text === undefined ? host.getScriptSnapshot(p) : ts.ScriptSnapshot.fromString(text);
+            const original = program.getSourceFile(p);
+            const edited = proposed.has(key(p));
+            let text = edited ? proposed.get(key(p)) : original?.text;
+            if (text === undefined) return host.getScriptSnapshot(p);
+            if (original?.commentDirectives?.length && editable.has(key(p))) {
+              // Preserve offsets and every other part of the comment. The compiler
+              // supplies the ranges in each snapshot, including after a longer rename.
+              const file = validationSource.getSourceFile(p);
+              const chunks = [];
+              let end = 0;
+              for (const {range} of file.commentDirectives || []) {
+                chunks.push(text.slice(end, range.pos), text.slice(range.pos, range.end)
+                  .replace(/@(?=ts-(?:ignore|expect-error)\b)/gi, " "));
+                end = range.end;
+              }
+              text = chunks.join("") + text.slice(end);
+            }
+            return ts.ScriptSnapshot.fromString(text);
           }});
       }
       const diagnostics = (p, file, emission) => {
         const found = [...p.getSyntacticDiagnostics(file), ...p.getSemanticDiagnostics(file)];
-        if (emission) found.push(...emission.getSemanticDiagnostics(emission.getSourceFile(file.fileName)));
+        if (emission) {
+          const emitted = emission.getSourceFile(file.fileName);
+          if (!emitted || emitted.commentDirectives?.length) {
+            incomplete = true;
+            warnings.push("Cannot verify unsuppressed compiler diagnostics in " + path.relative(root, file.fileName) + ".");
+          } else {
+            found.push(...emission.getSyntacticDiagnostics(emitted), ...emission.getSemanticDiagnostics(emitted));
+          }
+        }
         return found.filter(d => d.category === ts.DiagnosticCategory.Error);
       };
       const signature = (d, offset) => JSON.stringify([d.code, offset, ts.flattenDiagnosticMessageText(d.messageText, " ")]);
@@ -768,6 +795,12 @@ function analyze(input) {
         new Set(diagnostics(program, file, originalEmission).map(d => signature(d, d.start)))]));
       for (const file of editableFiles) {
         const id = key(file.fileName);
+        // A file-wide opt-out overrides even explicit compiler checking options.
+        if (file.checkJsDirective?.enabled === false) {
+          incomplete = true;
+          warnings.push("TypeScript diagnostic suppression in " + path.relative(root, file.fileName) +
+            " prevents full compiler validation of the proposed rename.");
+        }
         if (!edits.has(id)) continue;
         if (/\.[cm]?jsx?$/i.test(file.fileName) && !options.checkJs && !file.checkJsDirective?.enabled) {
           incomplete = true;
@@ -793,6 +826,7 @@ function analyze(input) {
         return position - shift;
       }
       const checked = service.getProgram();
+      validationSource = checked;
       const proposedEmission = emitService?.getProgram();
       for (const file of checked.getSourceFiles()) {
         const id = key(file.fileName);

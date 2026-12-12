@@ -544,3 +544,72 @@ class PythonSymbolContextTests(OrquestaTestCase):
         applied = self.rename("--apply")
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertEqual(self.execute(client.name).returncode, 0)
+
+    def test_dynamic_builtin_aliases_reexports_and_callbacks_are_traced(self):
+        helper, bridge, client = (self.repo / p for p in ("helpers.py", "bridge.py", "client.py"))
+        prefix = "from pricing import price\nassert price() == 7\n"
+        for export, forward, use, assertion in (
+                ("from builtins import eval as run", "from helpers import run as use",
+                 "from bridge import use as perform", "assert perform('pri' + 'ce()') == 7"),
+                ("from builtins import exec as run", "from helpers import run as use",
+                 "import bridge", "bridge.use('assert pri' + 'ce() == 7')"),
+                ("from builtins import eval as run", "from helpers import run\ndef callback(): return run",
+                 "from bridge import callback", "assert callback()('pri' + 'ce()') == 7"),
+                ("import builtins as api", "from helpers import api as engine",
+                 "from bridge import engine", "assert engine.eval('pri' + 'ce()') == 7"),
+                ("from builtins import __dict__ as bindings", "from helpers import bindings as objects",
+                 "from bridge import objects", "assert objects['e'+'val']('pri'+'ce()') == 7")):
+            with self.subTest(export=export, call=assertion):
+                helper.write_text(export + "\n")
+                bridge.write_text(forward + "\n")
+                client.write_text(prefix + use + "\n" + assertion + "\n")
+                self.assertEqual(self.execute(client.name).returncode, 0)
+                original = client.read_text()
+                client.write_text(original.replace("import price", "import price as subtotal")
+                                  .replace("assert price()", "assert subtotal()"))
+                self.assertIn("NameError", self.execute(client.name).stderr)
+                client.write_text(original)
+                preview = self.rename("--json")
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertTrue(json.loads(preview.stdout)["incomplete"], preview.stdout)
+                blocked = self.rename("--apply")
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("Runtime name lookup", blocked.stderr)
+                self.assertEqual(self.execute(client.name).returncode, 0)
+        # Both module and member are assembled at runtime, independently of the
+        # static import graph. The real builtin still executes the expression.
+        helper.write_text("from builtins import eval as run\n")
+        bridge.write_text("from helpers import run as use\n")
+        client.write_text("from bridge import use\nassert use(\"__import__('pric\"+\"ing').pri\"+\"ce()\") == 7\n")
+        self.assertEqual(self.execute(client.name).returncode, 0)
+        self.assertIn("Runtime name lookup", self.rename("--apply").stderr)
+        helper.write_text("from builtins import sum as run\n")
+        bridge.write_text("from helpers import run as use\n")
+        client.write_text(prefix + "from bridge import use\nassert use([3, 4]) == 7\n")
+        applied = self.rename("--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(self.execute(client.name).returncode, 0)
+
+    def test_reexported_dynamic_lookup_and_mutation_share_the_same_guard(self):
+        helper, client = self.repo / "helpers.py", self.repo / "client.py"
+        cases = [
+            ("builtins", "compile", "action('1', '<fixture>', 'eval')"),
+            ("builtins", "getattr", "assert action(2, 'real') == 2"),
+            ("builtins", "hasattr", "assert action(2, 'real')"),
+            ("builtins", "setattr", "action(Item, 'count', 2)"),
+            ("builtins", "delattr", "action(Item, 'count')"),
+            ("builtins", "__import__", "assert action('math').pi > 3"),
+            ("builtins", "__getattribute__", "assert action('len')([2]) == 1"),
+            ("importlib", "import_module", "assert action('math').pi > 3"),
+        ]
+        for provider, member, statement in cases:
+            with self.subTest(provider=provider, member=member):
+                helper.write_text(f"from {provider} import {member} as operate\n")
+                client.write_text("from helpers import operate as action\nfrom pricing import price\n"
+                                  "class Item: count = 1\nassert price() == 7\n" + statement + "\n")
+                self.assertEqual(self.execute(client.name).returncode, 0)
+                result = self.rename("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertTrue(report["incomplete"], report)
+                self.assertIn("Runtime name lookup", " ".join(report["warnings"]))

@@ -1671,16 +1671,21 @@ def pytest_collection_hook(name):
 class NamespaceObservers:
     """Track the builtin namespace observers through project imports and reexports."""
 
-    names = frozenset(("dir", "vars", "locals", "globals"))
+    namespace_queries = frozenset(("dir", "vars", "locals", "globals"))
+    dynamic_builtins = frozenset(("eval", "exec", "compile", "getattr", "setattr", "delattr",
+                                 "hasattr", "__import__", "__dict__", "__getattribute__"))
+    names = namespace_queries | dynamic_builtins
 
     def __init__(self, identities):
         self.identities = identities
-        self.modules = {"builtins"}
+        self.modules = {"builtins", "importlib"}
         for identity in identities.values():
             parts = identity.split(".")
             self.modules.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
-        self.functions = {"builtins." + name for name in self.names}
         self.members = {("builtins", name): {"builtins." + name} for name in self.names}
+        self.members["importlib", "import_module"] = {"importlib.import_module"}
+        self.functions = set().union(*self.members.values())
+        self.dynamic = self.functions - {"builtins." + name for name in self.namespace_queries}
         for module in self.modules:
             parent, _, name = module.rpartition(".")
             if parent:
@@ -1691,6 +1696,8 @@ class NamespaceObservers:
         destination = (self.identities[path], alias.asname or alias.name.split(".")[0])
         if isinstance(node, ast.ImportFrom):
             self.imports.setdefault((base, alias.name), set()).add(destination)
+            if base in self.modules and alias.name == "__builtins__":
+                self.members.setdefault(destination, set()).add("builtins")
             module = ".".join(filter(None, (base, alias.name)))
         else:
             module = alias.name if alias.asname else alias.name.split(".")[0]
@@ -1712,12 +1719,16 @@ class NamespaceObservers:
         for (module, _), values in self.members.items():
             for value in values:
                 parents.setdefault(value, set()).add(module)
-        self.carriers = set()
-        pending = list(self.functions)
-        while pending:
-            additions = parents.get(pending.pop(), set()) - self.carriers
-            self.carriers.update(additions)
-            pending.extend(additions)
+        def carriers(functions):
+            found = set()
+            pending = list(functions)
+            while pending:
+                additions = parents.get(pending.pop(), set()) - found
+                found.update(additions)
+                pending.extend(additions)
+            return found
+        self.carriers = carriers(self.functions)
+        self.dynamic_carriers = carriers(self.dynamic)
 
     def resolve(self, path, node):
         attrs = []
@@ -1729,12 +1740,15 @@ class NamespaceObservers:
         values = set(self.members.get((self.identities[path], node.id), ()))
         if node.id in self.names:
             values.add("builtins." + node.id)
+        if node.id == "__builtins__":
+            values.add("builtins")
         for attribute in reversed(attrs):
-            values = {member for value in values for member in self.members.get((value, attribute), ())}
+            implicit = {"builtins"} if attribute == "__builtins__" and self.modules.intersection(values) else set()
+            values = implicit | {member for value in values for member in self.members.get((value, attribute), ())}
         return values
 
 
-def enumerates_changed_bindings(tree, symbol, rows, defining, observers, path):
+def uses_dynamic_namespace(tree, symbol, rows, defining, observers, path, reachable):
     owners, changed, edited_values = {}, {tree} if defining else set(), set()
     sorted_rows = sorted(rows)
     pending = [(tree, tree)]
@@ -1756,16 +1770,23 @@ def enumerates_changed_bindings(tree, symbol, rows, defining, observers, path):
     # An escaped first-class observer could be called in any affected scope.
     called = {node.func for node in owners if isinstance(node, ast.Call)}
     qualified = {node.value for node in owners if isinstance(node, ast.Attribute)}
+    # Dynamic execution can load the project from an assembled string even
+    # when the ordinary import graph has no edge back to an edited source.
+    escaped_functions = observers.functions if reachable else observers.dynamic
+    escaped_modules = observers.carriers if reachable else observers.dynamic_carriers
     for node, owner in owners.items():
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) and node not in called:
             targets = observers.resolve(path, node)
-            if targets & observers.functions:
+            if targets & escaped_functions:
                 return True
-            if node not in qualified and targets & observers.carriers:
+            if node not in qualified and targets & escaped_modules:
                 return True
-        if (isinstance(node, ast.Call) and all(isinstance(arg, ast.Starred) for arg in node.args)
-                and all(kw.arg is None for kw in node.keywords)):
+        if isinstance(node, ast.Call):
             kinds = observers.resolve(path, node.func)
+            if kinds & observers.dynamic:
+                return True
+            if any(not isinstance(arg, ast.Starred) for arg in node.args) or any(kw.arg is not None for kw in node.keywords):
+                continue
             if "builtins.globals" in kinds and (tree in changed or tree in edited_values):
                 return True
             if owner in changed and kinds.intersection({"builtins.dir", "builtins.vars", "builtins.locals"}):
@@ -1984,7 +2005,7 @@ def observes_python_frames(nodes):
 
 
 def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, changed_calls, callable_attrs, observers, path, defining=False):
-    if changed_calls is not None and enumerates_changed_bindings(tree, symbol, rows, defining, observers, path):
+    if uses_dynamic_namespace(tree, symbol, rows, defining, observers, path, reachable=changed_calls is not None):
         return "Runtime name lookup or code execution"
     nodes = list(ast.walk(tree))
     if changed_calls is not None and observes_python_frames(nodes):
@@ -1992,8 +2013,7 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, change
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
                for alias in node.names}
-    dynamic = {"eval", "exec", "compile", "getattr", "setattr", "delattr",
-               "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
+    dynamic = NamespaceObservers.dynamic_builtins | {"__all__", "__getattr__", "import_module"}
     name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
     example_names = re.compile(r"(?<!\w)(?:" + re.escape(symbol) + "|" + re.escape(new_name) + r")(?!\w)")
     for node in nodes:

@@ -590,3 +590,50 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
                     self.assertIn("TS2441", applied.stderr)
                 self.assertEqual(source.read_text(), original if collides else proposed)
                 source.unlink()
+
+    def test_suppressed_diagnostics_cannot_approve_a_broken_commonjs_wrapper(self):
+        config = self.repo / "tsconfig.json"
+        output = Path(self.tmp) / "emit"
+        tsc = ["node", str(self.compiler), "-p", str(config), "--outDir", str(output)]
+        source_text = "const price = 7;\nexport function render() { return price; }\n"
+        for ext, no_check, directive, warning in (
+                ("cts", True, "", "TS2441"),
+                ("cts", False, "//   @TS-NOCHECK generated\n", "diagnostic suppression"),
+                ("cjs", False, "// @ts-nocheck\n", "diagnostic suppression"),
+                ("cts", False, "// @ts-ignore generated\n", "TS2441"),
+                ("cts", False, "// @ts-expect-error generated\n", "TS2441")):
+            with self.subTest(ext=ext, directive=directive, no_check=no_check):
+                for previous in self.repo.glob("pricing.*"):
+                    previous.unlink()
+                source = self.repo / ("pricing." + ext)
+                config.write_text(json.dumps({"compilerOptions": {"module": "NodeNext", "noCheck": no_check,
+                                                                   "allowJs": True, "checkJs": True, "skipLibCheck": True}}))
+                body = source_text.replace("price =", "price: string =") if "expect-error" in directive else source_text
+                original = directive + body
+                for trial, works in ((original, True), (original.replace("price", "exports"), False)):
+                    source.write_text(trial)
+                    compiled = subprocess.run(tsc, cwd=self.repo, capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                    result = subprocess.run(["node", "-e", "if (require(process.argv[1]).render() !== 7) process.exit(2)",
+                                             str(output / "pricing.cjs")], capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, works, result.stderr)
+                    if not works:
+                        self.assertIn("has already been declared", result.stderr)
+                source.write_text(original)
+                args = ["rename", source.name + (":2:7" if directive else ":1:7"), "--to", "exports"]
+                preview = self.run_orquesta(*args, "--json", cwd=self.repo)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                report = json.loads(preview.stdout)
+                self.assertTrue(report["incomplete"], report["warnings"])
+                self.assertIn(warning, " ".join(report["warnings"]))
+                self.assertNotEqual(self.run_orquesta(*args, "--apply", cwd=self.repo).returncode, 0)
+                self.assertEqual(source.read_text(), original)
+                source.unlink()
+        config.write_text(json.dumps({"compilerOptions": {"module": "NodeNext", "noCheck": True, "skipLibCheck": True}}))
+        source = self.repo / "pricing.cts"
+        source.write_text(source_text + 'const description = "// @ts-nocheck";\n')
+        applied = self.run_orquesta("rename", "pricing.cts:1:7", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        subprocess.run(tsc, check=True, cwd=self.repo, capture_output=True)
+        subprocess.run(["node", "-e", "if (require(process.argv[1]).render() !== 7) process.exit(2)",
+                        str(output / "pricing.cjs")], check=True)
