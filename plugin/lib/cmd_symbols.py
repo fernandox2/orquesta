@@ -42,13 +42,20 @@ def location(value):
 
 def sources(root, suffixes):
     entries = policy.split_paths(policy.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))
-    return sorted({p for p in entries if Path(p).suffix in suffixes
-                   and not {"node_modules", ".venv", "__pycache__"}.intersection(Path(p).parts) and (root / p).is_file()
-                   and (root / p).resolve() == root / p})
+    result = set()
+    for p in entries:
+        file = root / p
+        if file.suffix not in suffixes or {"node_modules", ".venv", "__pycache__"}.intersection(Path(p).parts):
+            continue
+        if file.suffix == ".pyi" and file.is_symlink():
+            result.add(p)  # Its target is outside Rope's verified sources.
+        elif file.is_file() and file.resolve() == file:
+            result.add(p)
+    return sorted(result)
 
 
 def file_stamp(path):
-    info = path.stat()
+    info = path.lstat()
     return info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_ctime_ns
 
 
@@ -150,6 +157,9 @@ def rope_report(root, request):
                             and node.lineno < definition.lineno <= node.end_lineno):
                         member = True
                 if isinstance(node, ast.ImportFrom):
+                    if (name and name.startswith("_") != symbol.startswith("_")
+                            and any(alias.name == "*" for alias in node.names)):
+                        warnings.append(f"Wildcard import at {path}:{node.lineno} may change the public Python bindings.")
                     for alias in node.names:
                         if alias.name == symbol and alias.asname and alias.asname != symbol:
                             alias_locations.append({"path": path, "line": node.lineno, "alias": alias.asname})
@@ -172,6 +182,8 @@ def rope_report(root, request):
                             "are outside Rope's verified rename locations.")
         if name and class_occurrence and any(n.startswith("__") and not n.endswith("__") for n in (symbol, name)):
             warnings.append("Python class name mangling changes this binding's runtime contract.")
+        if name and any(n.startswith("__") and n.endswith("__") for n in (symbol, name)):
+            warnings.append("Python special names can be invoked implicitly by the runtime.")
         if member:
             for path in other_bindings:
                 warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
@@ -448,14 +460,23 @@ def recover_target(target, original, candidate, displaced, published, replacemen
     return True
 
 
+def new_archive(root):
+    parent = policy.git_path(root, "--git-common-dir") / "orquesta"
+    if parent.resolve() != parent:
+        raise policy.WorkflowError("Rename requires a regular private Git recovery directory.")
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="rename-", dir=parent))
+
+
 def recover(root, journal):
     transaction = json.loads(journal.read_text(encoding="utf-8"))
-    if not isinstance(transaction, dict) or transaction.get("version") != 2:
+    if not isinstance(transaction, dict) or transaction.get("version") not in (2, 3):
         raise policy.WorkflowError(f"Earlier rename recovery needs manual inspection. Original copies are in {journal}.")
     directory = transaction["directory"]
     if not isinstance(directory, str) or not re.fullmatch(r"rename-[A-Za-z0-9_-]+", directory):
         raise policy.WorkflowError(f"Invalid rename recovery directory in {journal}.")
-    storage = journal.parent / directory
+    parent = policy.git_path(root, "--git-common-dir") / "orquesta" if transaction["version"] == 3 else journal.parent
+    storage = parent / directory
     if storage.resolve() != storage or not storage.is_dir():
         raise policy.WorkflowError(f"Inspect the missing or moved rename recovery directory for {journal}.")
     if transaction["git"] != git_state(root):
@@ -478,8 +499,20 @@ def recover(root, journal):
     if preserved:
         raise policy.WorkflowError("Concurrent edits preserved in " + ", ".join(preserved)
                                    + f". Inspect private recovery copies in {storage} and journal {journal}.")
+    if transaction["version"] == 2:
+        archive = storage
+        if storage.parent != policy.git_path(root, "--git-common-dir") / "orquesta":
+            # A legacy linked-worktree journal is deleted by git worktree remove.
+            # Preserve opened inodes in the common Git directory before releasing it.
+            archive = new_archive(root)
+            for i in range(len(transaction["targets"])):
+                for suffix in (".before", ".new", ".rollback"):
+                    file = storage / f"{i}{suffix}"
+                    if present(file):
+                        link_exclusive(file, archive / file.name)
+        policy.write_json(archive / "manifest.json", {**transaction, "directory": archive.name, "worktree": str(root)})
+    # Restored or temporarily published files may still have open writers.
     journal.unlink()
-    shutil.rmtree(storage)
 
 
 def verify_configuration(inputs):
@@ -494,10 +527,12 @@ def verify_configuration(inputs):
 
 def write_changes(root, edits, journal, configuration=None):
     journal.parent.mkdir(parents=True, exist_ok=True)
-    storage = Path(tempfile.mkdtemp(prefix="rename-", dir=journal.parent))
-    records = [{"path": path, "replacement": hashlib.sha256(after).hexdigest(), "mode": mode}
-               for path, _, after, mode in edits]
-    transaction = {"version": 2, "directory": storage.name, "git": git_state(root), "targets": records}
+    storage = new_archive(root)
+    records = [{"path": path, "original": hashlib.sha256(before).hexdigest(),
+                "replacement": hashlib.sha256(after).hexdigest(), "mode": mode}
+               for path, before, after, mode in edits]
+    transaction = {"version": 3, "directory": storage.name, "worktree": str(root), "git": git_state(root), "targets": records}
+    started = False
     try:
         for i, (path, _, after, mode) in enumerate(edits):
             if (root / path).stat().st_dev != storage.stat().st_dev:
@@ -509,7 +544,9 @@ def write_changes(root, edits, journal, configuration=None):
                 raise policy.WorkflowError(f"Rename could not preserve source metadata (owner, attributes or ACL) of {path}.")
             records[i]["metadata"] = metadata
         verify_configuration(configuration or {})
+        policy.write_json(storage / "manifest.json", transaction)
         policy.write_json(journal, transaction)
+        started = True
         for i, (path, before, _, mode) in enumerate(edits):
             target = root / path
             if target.resolve() != target:
@@ -528,10 +565,12 @@ def write_changes(root, edits, journal, configuration=None):
     except BaseException:
         if journal.exists():
             recover(root, journal)
-        else:
+        elif not started:
             shutil.rmtree(storage)
         raise
-    shutil.rmtree(storage)
+    # The displaced inodes remain linked here. A writer can finish even after
+    # this process exits or the linked worktree is removed.
+    return storage
 
 
 def analyze(command, args):
@@ -542,7 +581,7 @@ def analyze(command, args):
         raise policy.WorkflowError("Choose a regular repository file without symlinks.")
     file = target.relative_to(root).as_posix()
     python = target.suffix == ".py"
-    suffixes = {".py"} if python else JS_EXTENSIONS
+    suffixes = {".py", ".pyi"} if python else JS_EXTENSIONS
     new_name = getattr(args, "to", None)
     if command == "rename" and not new_name:
         raise policy.WorkflowError("Choose a nonempty identifier.")
@@ -561,7 +600,8 @@ def analyze(command, args):
         raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
     stamps = {p: file_stamp(root / p) for p in paths} if apply else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
-                                  "to": new_name, "files": paths, "impact": command == "impact"}, python)
+                                  "to": new_name, "files": [p for p in paths if not p.endswith(".pyi")],
+                                  "impact": command == "impact"}, python)
     configuration = report.pop("configuration_inputs", {})
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
@@ -582,6 +622,21 @@ def analyze(command, args):
     other_mentions = []
     old_word = re.compile(r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])")
     for p in paths:
+        if python and p.endswith(".pyi"):
+            # Rope edits .py sources only. A sibling stub or a separate stub
+            # package can publish the same name independently of that source.
+            stub = None
+            if not (root / p).is_symlink():
+                try:
+                    with tokenize.open(str(root / p)) as stream:
+                        stub = unicodedata.normalize("NFKC", stream.read())
+                except (LookupError, OSError, SyntaxError, UnicodeError):
+                    pass
+            if (stub is None or Path(p).with_suffix(".py").as_posix() in by_file
+                    or old_word.search(stub) or re.search(r"\bimport\s+\*", stub)):
+                report["incomplete"] = True
+                report["warnings"].append(f"Python type stub {p} may publish the renamed API independently.")
+            continue
         data = (root / p).read_bytes()
         if python:
             try:
@@ -622,7 +677,7 @@ def analyze(command, args):
                 raise policy.WorkflowError("Repository sources changed during analysis. Run the command again.")
             if journal.exists():
                 raise policy.WorkflowError("A previous rename needs recovery. Run the command again.")
-            write_changes(root, edits, journal, configuration)
+            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration))
         report["status"] = "applied"
     return report
 
@@ -657,6 +712,7 @@ def main(command, argv):
         if command == "rename":
             print(result["patch"], end="")
             if result["status"] == "applied":
+                print(f"Original files retained in {result['recovery_directory']} (see manifest.json).")
                 print("Run the project's checks and orquesta verify for this change.")
     return 0
 

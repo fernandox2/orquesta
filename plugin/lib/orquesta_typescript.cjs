@@ -96,6 +96,10 @@ function analyze(input) {
     const locations = service.findRenameLocations(target, offset, false, false, true) || [];
     const definitions = service.getDefinitionAtPosition(target, offset) || [];
     const references = [];
+    if (input.to && [...definitions, ...locations].some(loc => program.getSourceFile(loc.fileName)?.isDeclarationFile)) {
+      incomplete = true;
+      warnings.push("A TypeScript declaration file may describe a separate runtime export; update both contracts manually.");
+    }
     const editStarts = new Map();
     function describe(file, start, extra = {}) {
       const { line: row } = file.getLineAndCharacterOfPosition(start);
@@ -164,6 +168,10 @@ function analyze(input) {
         // Comments and unrelated, bound homonyms are harmless. A name on an any-typed
         // receiver cannot be linked to a declaration and may be an actual consumer.
         if (ts.isIdentifier(node) && node.text === name && !editStarts.has(spanKey(file.fileName, node.getStart()))) {
+          if (input.to && file.isDeclarationFile) {
+            incomplete = true;
+            warnings.push("A TypeScript declaration file may publish the old name independently of the runtime export.");
+          }
           const bound = checker.getSymbolAtLocation(node);
           if (!bound || !bound.declarations?.length) {
             incomplete = true;

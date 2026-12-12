@@ -478,3 +478,125 @@ class SymbolTests(OrquestaTestCase):
         self.assertTrue(proposed["incomplete"])
         self.assertIn("compiler validation", self.invoke(*args, "--apply").stderr)
         self.assertEqual(source.read_text(), "class Meter {}")
+
+    def test_late_writes_to_displaced_inode_survive_publication_and_worktree_removal(self):
+        if os.name == "nt":
+            self.skipTest("POSIX open descriptors survive renaming and unlinking")
+        Path("price.py").write_bytes(b"old")
+        self.git("add", "price.py", cwd=self.repo)
+        self.git("commit", "-qm", "Original price", cwd=self.repo)
+        checkout = (Path(self.tmp) / "linked").resolve()
+        self.git("worktree", "add", "-b", "price-task", str(checkout), cwd=self.repo)
+        source = checkout / "price.py"
+        journal = cmd_symbols.policy.git_path(checkout, "--git-dir") / "orquesta" / "rename-transaction.json"
+        mode = stat.S_IMODE(source.stat().st_mode)
+        checks = []
+        with source.open("r+b", buffering=0) as editor:
+            def write_after_hashes(_inputs):
+                checks.append(True)
+                if len(checks) == 2:
+                    editor.seek(0)
+                    editor.write(b"editor before journal unlink")
+            with mock.patch.object(cmd_symbols, "verify_configuration", side_effect=write_after_hashes):
+                archive = cmd_symbols.write_changes(checkout, [("price.py", b"old", b"new", mode)], journal)
+            self.assertEqual(source.read_bytes(), b"new")
+            self.assertFalse(journal.exists())
+            self.assertEqual(archive.parent, cmd_symbols.policy.git_path(checkout, "--git-common-dir") / "orquesta")
+            self.assertEqual(json.loads((archive / "manifest.json").read_bytes())["targets"][0]["path"], "price.py")
+            self.assertEqual((archive / "0.before").read_bytes(), b"editor before journal unlink")
+            self.git("worktree", "remove", "--force", str(checkout), cwd=self.repo)
+            editor.seek(0, os.SEEK_END)
+            editor.write(b" and after removal")
+        self.assertEqual((archive / "0.before").read_bytes(), b"editor before journal unlink and after removal")
+
+    def test_legacy_recovery_retains_open_inodes_outside_the_linked_worktree(self):
+        if os.name == "nt":
+            self.skipTest("POSIX open descriptors survive renaming and unlinking")
+        Path("price.py").write_bytes(b"old")
+        self.git("add", "price.py", cwd=self.repo)
+        self.git("commit", "-qm", "Original price", cwd=self.repo)
+        checkout = (Path(self.tmp) / "legacy").resolve()
+        self.git("worktree", "add", "-b", "legacy-task", str(checkout), cwd=self.repo)
+        source = checkout / "price.py"
+        git_dir = cmd_symbols.policy.git_path(checkout, "--git-dir")
+        journal = git_dir / "orquesta" / "rename-transaction.json"
+        storage = journal.parent / "rename-legacy"
+        storage.mkdir(parents=True)
+        with source.open("r+b", buffering=0) as editor:
+            source.rename(storage / "0.before")
+            # A v2 process died between moving the original and publishing the replacement.
+            cmd_symbols.policy.write_json(journal, {"version": 2, "directory": storage.name,
+                "git": cmd_symbols.git_state(checkout), "targets": [
+                    {"path": "price.py", "replacement": "unused", "mode": stat.S_IMODE((storage / "0.before").stat().st_mode)}]})
+            cmd_symbols.recover(checkout, journal)
+            self.assertEqual(source.read_bytes(), b"old")
+            self.git("worktree", "remove", "--force", str(checkout), cwd=self.repo)
+            editor.write(b"late")
+        common = cmd_symbols.policy.git_path(self.repo, "--git-common-dir")
+        retained, = (common / "orquesta").glob("rename-*/0.before")
+        self.assertEqual(retained.read_bytes(), b"late")
+
+    def test_typescript_declarations_and_separate_runtime_exports_need_manual_review(self):
+        self.require_typescript()
+        Path("package.json").write_text('{"type":"module"}')
+        for label, declaration, runtime in (("common", ".d.cts", ".cjs"), ("es", ".d.mts", ".mjs"), ("module", ".d.ts", ".js")):
+            with self.subTest(declaration=declaration):
+                typings = Path(label + declaration)
+                implementation = Path(label + runtime)
+                typings.write_text("export declare function total(): number;\n")
+                implementation.write_text("exports.total = () => 9;\n" if runtime == ".cjs" else "export const total = () => 9;\n")
+                args = ["rename", f"{typings}:1:25", "--to", "subtotal"]
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"])
+                self.assertIn("subtotal", preview["patch"])
+                result = self.invoke(*args, "--apply")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("declaration file", result.stderr)
+                self.assertIn("total()", typings.read_text())
+                subprocess.run(["node", "--input-type=module", "-e",
+                                f'import {{total}} from "./{implementation}"; if (total() !== 9) throw Error();'],
+                               check=True, capture_output=True)
+
+    def test_python_special_methods_and_public_wildcard_exports_need_manual_review(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        model = Path("catalog.py")
+        model.write_text("class Shelf:\n    def __len__(self): return 7\n")
+        args = ["rename", "catalog.py:2:9", "--to", "size"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("special names", self.invoke(*args, "--apply").stderr)
+        subprocess.run([sys.executable, "-B", "-c", "from catalog import Shelf; assert len(Shelf()) == 7"],
+                       check=True, capture_output=True)
+        model.write_text("def total(): return 7\n")
+        consumer = Path("consumer.py")
+        consumer.write_text("from catalog import *\nassert total() == 7\n")
+        args = ["rename", "catalog.py:1:5", "--to", "_total"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("Wildcard import", self.invoke(*args, "--apply").stderr)
+        subprocess.run([sys.executable, "-B", str(consumer)], check=True, capture_output=True)
+
+    def test_python_stub_cannot_diverge_from_runtime_on_apply(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("catalog.py").write_text("def total(): return 7\n")
+        args = ["rename", "catalog.py:1:5", "--to", "subtotal"]
+        for stub in (Path("catalog.pyi"), Path("typings/catalog.pyi")):
+            with self.subTest(stub=stub):
+                stub.parent.mkdir(exist_ok=True)
+                stub.write_text("def total() -> int: ...\n")
+                self.assertTrue(self.payload(*args)["incomplete"])
+                self.assertIn(str(stub.as_posix()), self.invoke(*args, "--apply").stderr)
+                self.assertIn("def total()", stub.read_text())
+                self.assertIn("def total()", Path("catalog.py").read_text())
+                stub.unlink()
+        if os.name != "nt":
+            link = Path("catalog.pyi")
+            link.symlink_to("missing-external-api.pyi")
+            self.assertIn("type stub", self.invoke(*args, "--apply").stderr)
+            link.unlink()
+        Path("unrelated.pyi").write_text("size: int\n")
+        applied = self.payload(*args, "--apply")
+        archive = Path(applied["recovery_directory"])
+        self.assertEqual((archive / "0.before").read_text(), "def total(): return 7\n")
+        subprocess.run([sys.executable, "-B", "-c", "from catalog import subtotal; assert subtotal() == 7"],
+                       check=True, capture_output=True)
