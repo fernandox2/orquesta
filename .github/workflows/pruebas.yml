@@ -32,11 +32,11 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install symbol engines for the Linux test suite
+      - name: Install symbol engines and test dependencies for Linux
         if: runner.os == 'Linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/symbol-python"
-          "$RUNNER_TEMP/symbol-python/bin/python" -m pip install rope==1.14.0
+          "$RUNNER_TEMP/symbol-python/bin/python" -m pip install rope==1.14.0 markdown-it-py==2.2.0 pytest==9.0.3
           npm install --prefix "$RUNNER_TEMP/symbol-node" --no-audit --no-fund --ignore-scripts typescript@6.0.3
           echo "$RUNNER_TEMP/symbol-python/bin" >> "$GITHUB_PATH"
           echo "ORQUESTA_TEST_TYPESCRIPT=$RUNNER_TEMP/symbol-node/node_modules/typescript" >> "$GITHUB_ENV"
