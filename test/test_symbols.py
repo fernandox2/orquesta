@@ -272,7 +272,9 @@ class SymbolTests(OrquestaTestCase):
         self.assertIn("Unresolved code reference", denied.stderr)
         subprocess.run(["node", consumer.name], check=True, capture_output=True)
         consumer.write_text('// Old API was getValue.\n')
-        self.payload("rename", "model.ts:1:21", "--to", "readValue", "--apply")
+        self.assertEqual(self.payload("impact", "model.ts:1:21")["uncertain_references"], [])
+        method = self.payload("rename", "model.ts:1:21", "--to", "readValue")
+        self.assertIn("member renames", " ".join(method["warnings"]))
 
     def test_rope_declared_encoding_and_unresolved_consumer(self):
         if not importlib.util.find_spec("rope"):
@@ -421,3 +423,58 @@ class SymbolTests(OrquestaTestCase):
             cmd_symbols.recover(self.repo, journal)
         self.assertEqual(first.read_bytes(), b"newA")
         self.assertEqual(after, cmd_symbols.metadata_state(first))
+
+    def test_python_subclass_collision_mangling_and_alias_scope(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        base, child = Path("base.py"), Path("child.py")
+        base.write_text("class Base:\n    def total(self): return 1\n")
+        child.write_text("from base import Base\nclass Child(Base):\n    def count(self): return 2\n")
+        for name, reason in [("count", "hierarchy collision"), ("__hidden", "name mangling")]:
+            args = ["rename", "base.py:2:9", "--to", name]
+            self.assertTrue(self.payload(*args)["incomplete"])
+            self.assertIn(reason, self.invoke(*args, "--apply").stderr)
+            self.assertIn("def total", base.read_text())
+        base.write_text("def total(): return 1\n")
+        child.write_text("from base import total as public_total\n")
+        Path("test_child.py").write_text("from child import public_total\nassert public_total() == 1\n")
+        impact = self.payload("impact", "base.py:1:5")
+        self.assertTrue(impact["incomplete"])
+        self.assertIn({"path":"child.py", "line":1, "alias":"public_total"}, impact["unresolved_aliases"])
+        self.assertIn("alias public_total", self.invoke("rename", "base.py:1:5", "--to", "quantity", "--apply").stderr)
+        subprocess.run([sys.executable, "-B", "test_child.py"], check=True, capture_output=True)
+
+    def test_typescript_member_collisions_structural_keys_and_strict_bindings(self):
+        self.require_typescript()
+        base = Path("model.ts")
+        base.write_text("export class Base { total() { return 1; } }\n")
+        Path("child.ts").write_text('import {Base} from "./model.ts";\nexport class Child extends Base { count() {return 2;} }')
+        args = ["rename", "model.ts:1:21", "--to", "count"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("member renames", self.invoke(*args, "--apply").stderr)
+        base.write_text("export interface Row { price: number }\nexport const get = (r: Row) => r.price;")
+        Path("child.ts").write_text('import {get} from "./model.ts";\nconst literal = {price: 25};\n'
+                                    'if (get(literal) !== 25) throw Error();')
+        args = ["rename", "model.ts:1:24", "--to", "cost"]
+        self.assertIn("member renames", self.invoke(*args, "--apply").stderr)
+        self.assertIn("price", base.read_text())
+        subprocess.run(["node", "child.ts"], check=True, capture_output=True)
+        base.write_text("export const total = 5;")
+        Path("child.ts").write_text("")
+        for name in ("arguments", "eval"):
+            args = ["rename", "model.ts:1:14", "--to", name]
+            self.assertTrue(self.payload(*args)["incomplete"])
+            self.assertIn("strict-mode binding", self.invoke(*args, "--apply").stderr)
+            self.assertEqual(base.read_text(), "export const total = 5;")
+
+    def test_typescript_compiler_validates_the_proposed_program(self):
+        self.require_typescript()
+        Path("tsconfig.json").write_text('{"compilerOptions":{"module":"ESNext","moduleDetection":"legacy"}}')
+        source = Path("meter.ts")
+        source.write_text("class Meter {}")
+        args = ["rename", "meter.ts:1:7", "--to", "Object"]
+        proposed = self.payload(*args)
+        self.assertIn("class Object", proposed["patch"])
+        self.assertTrue(proposed["incomplete"])
+        self.assertIn("compiler validation", self.invoke(*args, "--apply").stderr)
+        self.assertEqual(source.read_text(), "class Meter {}")

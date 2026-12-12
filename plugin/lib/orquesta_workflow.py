@@ -122,13 +122,12 @@ def review_response(result):
     return response
 
 
-def validate_review_session(root, task, data, current, result):
+def validate_review_session(root, task, data, current, head, result):
     if not isinstance(result.get("session"), str) or not result["session"]:
         raise policy.WorkflowError("Review did not return a session")
     if result["session"] in ledger.editor_sessions(task):
         raise policy.WorkflowError("The reviewer must use a separate session")
-    effective = policy.read_policy(root, current["base"])
-    if effective != data or policy.snapshot(root, current["base"], effective)["fingerprint"] != current["fingerprint"]:
+    if not policy.verification_state_matches(root, data, current, head):
         raise policy.WorkflowError("Change was modified during review")
 
 
@@ -269,6 +268,13 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     response = {}
     attempts = []
     outcome = None
+    verified_head = report["head"] if report else policy.git_text(root, "rev-parse", "HEAD")
+
+    def invoke_reviewer(role, instructions, prompt):
+        if not policy.verification_state_matches(root, data, current, verified_head):
+            raise policy.WorkflowError("Change or effective policy was modified before review. Run verification again.")
+        return invoke(root, task, role, chosen, instructions, prompt, time_left(), attempts)
+
     try:
         compact = None
         if delta:
@@ -288,8 +294,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         if compact:
             role = "review-compact" if "compact" in provider.REVIEW_VARIANTS else "review"
             reviewer = DELTA_REVIEW if delta else COMPACT_REVIEW
-            result = invoke(root, task, role, chosen, reviewer + instructions, f"{context}{compact}",
-                            time_left(), attempts)
+            result = invoke_reviewer(role, reviewer + instructions, f"{context}{compact}")
             if not result["code"]:
                 parsed = review_response(result)
                 if parsed.get("needs_full_review") is False or parsed.get("blocking"):
@@ -297,7 +302,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
                     mode = "delta" if delta else "compact"
                     outcome = mode
                 else:
-                    validate_review_session(root, task, data, current, result)
+                    validate_review_session(root, task, data, current, verified_head, result)
                     reason = "additional-context" if parsed.get("needs_full_review") is True else "invalid-response"
             else:
                 reason = "review-failed"
@@ -313,7 +318,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             outcome = f"full:{reason}"
         if not response:
             diff = policy.git(root, *DIFF_ARGS, "--unified=3", current["base"], "--").decode("utf-8", "replace")
-            result = invoke(root, task, "review", chosen, REVIEW + instructions, f"{context}\n{diff}", time_left(), attempts)
+            result = invoke_reviewer("review", REVIEW + instructions, f"{context}\n{diff}")
             if result["code"]:
                 raise failure("Review", result)
             response = review_response(result)
@@ -324,8 +329,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             ledger.label_review(attempts, outcome)
     evidence = {
         "version": 1, "fingerprint": current["fingerprint"], "base": current["base"], "risk": risk,
-        "head": policy.git_text(root, "rev-parse", "HEAD"),
-        "provider": provider.NAME, "session": result["session"], "task": task,
+        "head": verified_head, "provider": provider.NAME, "session": result["session"], "task": task,
         "model": result.get("model") or chosen["model"] or "host default", "blocking": response["blocking"],
         "mode": mode,
     }
@@ -337,7 +341,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             evidence["reviewed_commit"] = evidence["head"]
         if comparison:
             evidence["comparison"] = comparison
-    validate_review_session(root, task, data, current, result)
+    validate_review_session(root, task, data, current, verified_head, result)
     if reason:
         evidence["reason"] = reason
     if mode == "full-fallback":

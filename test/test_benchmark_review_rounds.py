@@ -58,10 +58,14 @@ class ReviewRoundsBenchmarkTests(OrquestaTestCase):
         package = Path(self.tmp) / "marketplace"
         subprocess.run([sys.executable, str(Path(ROOT) / "scripts" / "build_codex.py"), "--output", str(package)],
                        check=True, capture_output=True, timeout=30)
-        providers = (("claude", FAKE_CLAUDE, "claude-opus-fixture", Path(ROOT) / "plugin", 110),
+        frozen_claude = Path(self.tmp) / "frozen-claude"
+        shutil.copytree(Path(ROOT) / "plugin", frozen_claude)
+        providers = (("claude", FAKE_CLAUDE, "claude-opus-fixture", frozen_claude, 110),
                      ("codex", FAKE_CODEX, "gpt-6.2-astra", package / "orquesta-codex", 110))
         for provider, fake, model, plugin, tokens in providers:
             with self.subTest(provider=provider):
+                if provider == "codex":
+                    (plugin / "lib" / "foreign_checkout.py").write_text("# Absent from the recorded revision\n", encoding="utf-8")
                 self.fake(provider, version + fake.replace('result = json.dumps({"blocking": []})',
                                                            f"result = json.dumps({claim!r})"))
                 launcher = plugin / "bin" / ("orquesta.cmd" if IS_WINDOWS else "orquesta")
@@ -69,6 +73,11 @@ class ReviewRoundsBenchmarkTests(OrquestaTestCase):
                 self.benchmark("--provider", provider, "--launcher", launcher, "--model", model,
                                "--results", output, "--case", "py-time-units", "--timeout", "10")
                 result = json.loads(output.read_text(encoding="utf-8"))
+                if provider == "codex":
+                    package_meta = result["provenance"]["runtime_package"]
+                    self.assertEqual(package_meta["verification"], "unverified-collection")
+                    self.assertIn("lib/foreign_checkout.py", package_meta["mismatched_files"])
+                    self.assertIn("unverified-runtime-package", result["summary"][provider]["qualification"]["blockers"])
                 pair, = result["pairs"]
                 seed = pair["arms"]["full-pr"]["rounds"][0]
                 self.assertEqual(seed["tokens"], tokens, seed)

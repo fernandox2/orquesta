@@ -130,17 +130,53 @@ def rope_report(root, request):
                 raise policy.WorkflowError("Module and resource renames are outside this command's scope.")
             if {change.resource.path: change.new_contents for change in planned.changes} != expected:
                 raise policy.WorkflowError("Rope requires edits beyond the validated references.")
-        affected = set(grouped(references))
+        by_file = grouped(references)
+        member = rename.is_method()
+        class_occurrence = False
+        alias_locations = []
+        other_bindings = []
         for path in request["files"]:
             try:
-                line = dynamic_python_access(source_text(project.get_file(path)), path, symbol, path in affected)
+                tree = ast.parse(source_text(project.get_file(path)), filename=path)
             except SyntaxError:
-                warnings.append(f"Cannot inspect runtime symbol lookups in {path}.")
+                warnings.append(f"Cannot inspect symbol bindings in {path}.")
                 continue
+            rows = {ref["line"] for ref in by_file.get(path, [])}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    if any(node.lineno <= row <= node.end_lineno for row in rows):
+                        class_occurrence = True
+                    if (definition and definition.resource and path == definition.resource.path
+                            and node.lineno < definition.lineno <= node.end_lineno):
+                        member = True
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == symbol and alias.asname and alias.asname != symbol:
+                            alias_locations.append({"path": path, "line": node.lineno, "alias": alias.asname})
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Name):
+                    if node.value.id == symbol and node.value.lineno in rows:
+                        bindings = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        alias_locations.extend({"path": path, "line": node.lineno, "alias": target.id}
+                                               for target in bindings if isinstance(target, ast.Name) and target.id != symbol)
+            line = dynamic_python_access(tree, symbol, bool(rows))
             if line:
                 warnings.append(f"Runtime name lookup at {path}:{line} needs manual review.")
+            if name and not rows:
+                text = source_text(project.get_file(path))
+                if name in unicodedata.normalize("NFKC", text):
+                    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+                    if any(t.type == tokenize.NAME and unicodedata.normalize("NFKC", t.string) == name for t in tokens):
+                        other_bindings.append(path)
+        for alias in alias_locations:
+            warnings.append(f"Possible consumers through alias {alias['alias']} at {alias['path']}:{alias['line']} "
+                            "are outside Rope's verified rename locations.")
+        if name and class_occurrence and any(n.startswith("__") and not n.endswith("__") for n in (symbol, name)):
+            warnings.append("Python class name mangling changes this binding's runtime contract.")
+        if member:
+            for path in other_bindings:
+                warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
-                "incomplete": bool(warnings), "warnings": warnings}
+                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations}
     except (exceptions.RopeError, SyntaxError) as exc:
         raise policy.WorkflowError(str(exc)) from exc
     finally:
@@ -198,9 +234,8 @@ def is_test(path):
         any(p in ("test", "tests", "__tests__") for p in Path(path).parts[:-1]))
 
 
-def dynamic_python_access(text, path, symbol, affected):
+def dynamic_python_access(tree, symbol, affected):
     """Flag runtime lookups which the static engine cannot bind to an identifier."""
-    tree = ast.parse(text, filename=path)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue

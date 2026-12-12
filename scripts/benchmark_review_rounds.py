@@ -449,7 +449,7 @@ def rescore(args):
             providers = {p["provider"] for p in document["pairs"]}
             if document["source"] != "live" or len(providers) != 1 or document["provenance"].get("composition"):
                 raise ValueError("Bind the frozen archive to a raw live campaign from one provider")
-            review_runtime.bind_archive(document["provenance"], directory, providers.pop(), ROOT)
+            review_runtime.bind_package(document["provenance"], directory, providers.pop(), ROOT)
     if args.replace_from:
         rerun = args.replace_from.read_bytes()
         replacement = json.loads(rerun)
@@ -518,13 +518,18 @@ def rescore(args):
         seed, final = pair["arms"]["reusable-evidence"]["rounds"]
         pair["consumer_evidence"] = evidence_status(seed, final, history)
     digest = hashlib.sha256(raw).hexdigest()
+    blind_entries = {key: {**entry, "findings": [{field: finding[field] for field in ("path", "line", "message")}
+                                                 for finding in entry["findings"]]} for key, entry in entries.items()}
     if args.export_adjudication:
-        cards = [{**entries[key], "decision": "", "finding": None, "witness": None, "reason": ""} for key in sorted(entries)]
-        write_json(args.export_adjudication, {"version": 1, "campaign_sha256": digest, "assessor": "",
+        cards = [{**blind_entries[key], "decision": "", "finding": None, "witness": None, "reason": ""} for key in sorted(entries)]
+        write_json(args.export_adjudication, {"version": 2, "campaign_sha256": digest, "assessor": "",
                                               "cases": case_evidence, "entries": cards})
         return
     if args.adjudication:
         sheet = json.loads(args.adjudication.read_bytes())
+        if sheet.get("version") not in (1, 2):
+            raise ValueError("Unknown adjudication sheet version")
+        expected_cards = blind_entries if sheet["version"] == 2 else entries
         assessor = sheet["assessor"]
         if (sheet["campaign_sha256"] != digest or sheet["cases"] != case_evidence
                 or not isinstance(assessor, str) or not assessor.strip()):
@@ -534,7 +539,7 @@ def rescore(args):
             raise ValueError("Missing, duplicate or foreign adjudication card")
         for card in cards:
             key = card["id"]
-            if any(card[k] != v for k, v in entries[key].items()):
+            if any(card[k] != v for k, v in expected_cards[key].items()):
                 raise ValueError(f"Findings or case changed on card {key}")
             decision = card["decision"]
             if not decision:
@@ -620,9 +625,6 @@ def main():
                       "cases": names, "runs": args.runs}
         if not args.offline:
             package_dir = args.launcher.parent.parent
-            package = review_runtime.identify(package_dir, args.provider)
-            package["verification"] = "recorded-at-collection"
-            provenance["runtime_package"] = package
             with tempfile.TemporaryDirectory(prefix="orquesta-review-preflight-") as folder:
                 help_text = subprocess.run([str(args.launcher), "review", "--help"], cwd=folder, env=env,
                                            check=True, capture_output=True, encoding="utf-8", timeout=15).stdout
@@ -636,6 +638,8 @@ def main():
                               cli_version=subprocess.run([args.provider, "--version"], env=env, check=True,
                                                          capture_output=True, encoding="utf-8", timeout=15).stdout.strip(),
                               timeout_seconds=args.timeout)
+            review_runtime.bind_package(provenance, package_dir, args.provider, ROOT, at_collection=True)
+            package = provenance["runtime_package"]
         with tempfile.TemporaryDirectory(prefix="orquesta-review-oracles-") as folder:
             histories = {name: qualify_case(Path(folder) / name, env, name, cases[name], oracles[name]) for name in names}
         pairs = []
@@ -651,10 +655,14 @@ def main():
                         observed_package = review_runtime.identify(package_dir, provider)
                         changed = observed_package["sha256"] != package["sha256"]
                         if changed:
-                            package.update(verification="changed-during-run", observed_sha256=observed_package["sha256"])
+                            files, current_files = package["files"], observed_package["files"]
+                            changed_files = sorted(name for name in files.keys() | current_files.keys()
+                                                   if files.get(name) != current_files.get(name))
+                            package.update(verification="changed-during-run", observed_sha256=observed_package["sha256"],
+                                           changed_files=changed_files)
                         write_json(args.results, make_report(args, providers, pairs, provenance))
                         if changed:
-                            raise ValueError("Packaged runtime changed during collection; saved completed observations")
+                            raise ValueError("Saved observations; runtime changed during collection: " + ", ".join(changed_files))
                         print(f"{provider} · {name} · repeat {iteration + 1}/{args.runs}", file=sys.stderr, flush=True)
         report = make_report(args, providers, pairs, provenance)
         if args.results:

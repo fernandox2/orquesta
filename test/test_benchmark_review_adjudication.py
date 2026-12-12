@@ -44,9 +44,11 @@ class ReviewAdjudicationTests(unittest.TestCase):
         args = SimpleNamespace(offline=False, runs=1)
 
         package = bench.review_runtime.identify(ROOT / "plugin", "claude")
-        package["verification"] = "recorded-at-collection"
+        revision = "a" * 40
+        package.update(verification="verified-at-collection", revision=revision)
         def summary():
-            return bench.make_report(args, ["claude"], pairs, {"cases": list(cases), "runtime_package": package})["summary"]["claude"]
+            return bench.make_report(args, ["claude"], pairs, {"cases": list(cases), "revision": revision,
+                                                               "runtime_package": package})["summary"]["claude"]
 
         result = summary()
         self.assertEqual(result["qualification"], {"complete": True, "reduction_percent": 40, "blockers": [],
@@ -109,11 +111,22 @@ class ReviewAdjudicationTests(unittest.TestCase):
                 baseline = {"revision": revision, "launcher_sha256": manifest["files"]["bin/orquesta"]}
                 self.assertFalse(bench.review_runtime.verified(baseline, provider))
                 verified = dict(baseline)
-                bench.review_runtime.bind_archive(verified, package, provider, repo)
+                bench.review_runtime.bind_package(verified, package, provider, repo)
                 self.assertTrue(bench.review_runtime.verified(verified, provider), verified)
+                collected = dict(baseline)
+                bench.review_runtime.bind_package(collected, package, provider, repo, at_collection=True)
+                self.assertEqual(collected["runtime_package"]["verification"], "verified-at-collection")
+                self.assertTrue(bench.review_runtime.verified(collected, provider))
+                collecting_legacy = {**baseline, "runtime_package": {**manifest, "verification": "recorded-at-collection"}}
+                self.assertFalse(bench.review_runtime.verified(collecting_legacy, provider))
+                (package / "lib" / "cmd_follow.py").write_text("foreign checkout module", encoding="utf-8")
+                divergent = dict(baseline)
+                bench.review_runtime.bind_package(divergent, package, provider, repo, at_collection=True)
+                self.assertFalse(bench.review_runtime.verified(divergent, provider))
+                self.assertEqual(divergent["runtime_package"]["mismatched_files"], ["lib/cmd_follow.py"])
                 (package / "lib" / "common.cjs").write_text("different helper", encoding="utf-8")
                 leaked = dict(baseline)
-                bench.review_runtime.bind_archive(leaked, package, provider, repo)
+                bench.review_runtime.bind_package(leaked, package, provider, repo)
                 self.assertFalse(bench.review_runtime.verified(leaked, provider))
                 self.assertNotEqual(verified["runtime_package"]["sha256"], leaked["runtime_package"]["sha256"])
 
@@ -131,16 +144,20 @@ class ReviewAdjudicationTests(unittest.TestCase):
                     review["exit_code"] = 1
                     finding = ({"path": "job_clock.py", "line": 4, "message": "Dividing seconds by 60 here rounds twice."}
                                if arm == "full-pr" else {"path": "view.py", "line": 1, "message": "Reorder imports."})
+                    finding["dependencies"] = [{"path": "view.py", "role": "consumer"}]
+                    finding["check"] = "smoke"
                     review["receipt"]["blocking"] = [finding]
             raw.write_text(json.dumps(prior), encoding="utf-8")
             subprocess.run([*cli, "--rescore", str(raw), "--export-adjudication", str(sheet)], check=True)
             packet = json.loads(sheet.read_bytes())
+            self.assertEqual(packet["version"], 2)
             self.assertEqual(len(packet["entries"]), 2)
             self.assertIn({"input": 61, "expected": 2, "observed": 1}, packet["cases"]["py-time-units"]["witnesses"])
             packet["assessor"] = "test-assessor"
             for card in packet["entries"]:
                 self.assertNotIn("provider", card)
                 self.assertNotIn("arm", card)
+                self.assertEqual(set(card["findings"][0]), {"path", "line", "message"})
                 correct = card["findings"][0]["path"] == "job_clock.py"
                 card.update(decision="detected" if correct else "unsupported",
                             reason="Identifies the extra division." if correct else "Import order cannot affect rounding.")
@@ -155,6 +172,14 @@ class ReviewAdjudicationTests(unittest.TestCase):
                 self.assertEqual(report["reusable-evidence"]["unsupported_blocks"], 1)
                 self.assertEqual(report["compared_to_full_pr"]["reusable-evidence"]["known_misses_delta"], 1)
                 self.assertEqual(report["compared_to_full_pr"]["reusable-evidence"]["new_misses"], 1)
+            # Receipts keep the provider metadata, so historical sheet IDs still identify the same raw evidence.
+            packet["version"] = 1
+            for card in packet["entries"]:
+                card["findings"][0].update(dependencies=[{"path": "view.py", "role": "consumer"}], check="smoke")
+            sheet.write_text(json.dumps(packet), encoding="utf-8")
+            legacy = Path(folder) / "legacy-graded.json"
+            subprocess.run([*cli, "--rescore", str(raw), "--adjudication", str(sheet), "--results", str(legacy)], check=True)
+            self.assertEqual(result["summary"], json.loads(legacy.read_bytes())["summary"])
 
     def test_replace_only_named_complete_pairs_and_label_mixed_sources(self):
         def document(revision, names):

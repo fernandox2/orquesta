@@ -58,13 +58,14 @@ function analyze(input) {
       warnings.push("Other source files or referenced projects are outside this TypeScript configuration.");
     }
   }
+  const proposed = new Map();
   const host = {
     ...ts.sys, readFile, fileExists,
     getCompilationSettings: () => options,
     getScriptFileNames: () => roots,
-    getScriptVersion: () => "0",
+    getScriptVersion: p => proposed.has(key(p)) ? "1" : "0",
     getScriptSnapshot: p => {
-      const text = readFile(p);
+      const text = proposed.get(key(p)) ?? readFile(p);
       return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
     },
     getCurrentDirectory: () => root,
@@ -136,6 +137,18 @@ function analyze(input) {
       }
     }
     const checker = program.getTypeChecker();
+    const kinds = ts.ScriptElementKind;
+    const memberKinds = new Set([kinds.memberFunctionElement, kinds.memberVariableElement, kinds.memberGetAccessorElement,
+      kinds.memberSetAccessorElement, kinds.indexSignatureElement, kinds.enumMemberElement]);
+    const structuralMember = memberKinds.has(info.kind);
+    if (input.to && structuralMember) {
+      incomplete = true;
+      warnings.push("TypeScript member renames require manual review of subclasses and structural object types.");
+    }
+    if (input.to && ["arguments", "eval"].includes(input.to)) {
+      incomplete = true;
+      warnings.push("The proposed name can be an illegal strict-mode binding in a TypeScript or JavaScript module.");
+    }
     const isSelectedProperty = property => {
       if (!property) return false;
       if (property.flags & ts.SymbolFlags.Alias) property = checker.getAliasedSymbol(property);
@@ -188,6 +201,61 @@ function analyze(input) {
       const file = program.getSourceFile(d.fileName);
       return file && !ts.isExternalModule(file);
     });
+    if (input.to && !incomplete) {
+      // Validate the exact edit spans returned by the Language Service. No generated files are written.
+      const edits = new Map();
+      for (const loc of locations) {
+        const id = key(loc.fileName);
+        if (!edits.has(id)) edits.set(id, []);
+        edits.get(id).push({start: loc.textSpan.start, end: loc.textSpan.start + loc.textSpan.length,
+          text: (loc.prefixText || "") + input.to + (loc.suffixText || "")});
+      }
+      const editableFiles = program.getSourceFiles().filter(f => editable.has(key(f.fileName)));
+      const diagnostics = (p, file) => [...p.getSyntacticDiagnostics(file), ...p.getSemanticDiagnostics(file)]
+        .filter(d => d.category === ts.DiagnosticCategory.Error);
+      const signature = (d, offset) => JSON.stringify([d.code, offset, ts.flattenDiagnosticMessageText(d.messageText, " ")]);
+      const before = new Map(editableFiles.map(file => [key(file.fileName),
+        new Set(diagnostics(program, file).map(d => signature(d, d.start)))]));
+      for (const file of editableFiles) {
+        const id = key(file.fileName);
+        if (!edits.has(id)) continue;
+        if (/\.[cm]?jsx?$/i.test(file.fileName) && !options.checkJs && !file.checkJsDirective?.enabled) {
+          incomplete = true;
+          warnings.push("JavaScript edits require checkJs or a file-level @ts-check for validation.");
+        }
+        const patches = edits.get(id).sort((a, b) => a.start - b.start);
+        let end = 0;
+        const parts = [];
+        for (const patch of patches) {
+          parts.push(file.text.slice(end, patch.start), patch.text);
+          end = patch.end;
+        }
+        parts.push(file.text.slice(end));
+        proposed.set(id, parts.join(""));
+      }
+      function originalOffset(position, patches) {
+        let shift = 0;
+        for (const patch of patches) {
+          if (position < patch.start + shift) break;
+          if (position < patch.start + shift + patch.text.length) return patch.start;
+          shift += patch.text.length - (patch.end - patch.start);
+        }
+        return position - shift;
+      }
+      const checked = service.getProgram();
+      for (const file of checked.getSourceFiles()) {
+        const id = key(file.fileName);
+        if (!editable.has(id)) continue;
+        for (const d of diagnostics(checked, file)) {
+          const offset = d.start === undefined ? undefined : originalOffset(d.start, edits.get(id) || []);
+          if (!before.get(id)?.has(signature(d, offset))) {
+            incomplete = true;
+            const row = d.start === undefined ? 1 : file.getLineAndCharacterOfPosition(d.start).line + 1;
+            warnings.push(`Proposed rename failed compiler validation at ${path.relative(root, file.fileName)}:${row} (TS${d.code}).`);
+          }
+        }
+      }
+    }
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
       warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration), incomplete };
   } finally {

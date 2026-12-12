@@ -313,6 +313,12 @@ def snapshot(root, base, policy):
     return {"base": base, "fingerprint": fingerprint, "paths": paths, "untracked": untracked}
 
 
+def verification_state_matches(root, data, current, head):
+    effective = read_policy(root, current["base"])
+    return (effective == data and snapshot(root, current["base"], effective) == current
+            and git_text(root, "rev-parse", "HEAD") == head)
+
+
 def risk_for(paths, policy, minimum="mechanical"):
     risk = RISKS.index(minimum)
     for path in paths:
@@ -491,6 +497,7 @@ def invalidate_cached_check(root, name, fingerprint):
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
                  cache=False, failures=None, force_checks=False):
+    verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
     benchmarks = selected(policy.get("benchmarks", []), paths, risk)
@@ -534,17 +541,17 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
             passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(), "generation": generation}
         results.append(result)
-    if passed:
-        save_checks_cache(cache_file, {**stored, **passed})
     results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
     if cache_file:
         for item in results:
             name = item["id"]
             if name in generations and item["status"] == "pass" and check_generation(cache_file, name) != generations[name]:
                 item.update(status="pending", detail="a newer failure invalidated the check during verification")
-    if snapshot(root, current["base"], policy)["fingerprint"] != current["fingerprint"]:
+    if not verification_state_matches(root, policy, current, verified_head):
         results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
-    report = {"version": 1, "risk": risk, "head": git_text(root, "rev-parse", "HEAD"),
+    elif passed:
+        save_checks_cache(cache_file, {**stored, **passed})
+    report = {"version": 1, "risk": risk, "head": verified_head,
               **current, "checks": results}
     return apply_review(report, review, require_review)
 

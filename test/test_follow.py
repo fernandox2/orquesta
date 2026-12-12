@@ -145,6 +145,55 @@ class FollowTests(OrquestaTestCase):
             result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
         self.assertEqual((result["sha"], result["decision"]), (TWO, "waiting-checks"))
 
+    def test_newer_worker_reconciles_after_older_resume_reaches_its_goal(self):
+        self.set_state(observation(status="IN_PROGRESS"))
+        self.cli("follow", "7", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET owner='worker', monitor=1")
+        with self.patched_environ():
+            self.set_state(observation())
+            completed = cmd_follow.observe(URL)
+            self.set_state(observation(TWO, status="IN_PROGRESS"))
+            pending = cmd_follow.observe(URL)
+        resume_started = threading.Event()
+        poll_started = threading.Event()
+        resume_saved = threading.Event()
+        result = {}
+
+        def resume():
+            result.update(cmd_follow.run("resume", cmd_follow.parse("resume", ["7"])))
+            resume_saved.set()
+
+        reader = threading.Thread(target=resume, daemon=True)
+
+        def observe(_):
+            if threading.current_thread() is reader:
+                resume_started.set()
+                self.assertTrue(poll_started.wait(5))
+                return completed
+            poll_started.set()
+            self.assertTrue(resume_saved.wait(5))
+            return pending
+
+        def stop_after_observation(_):
+            with closing(cmd_follow.connect(dbfile)) as db:
+                row = cmd_follow.select(db, URL)
+                result["new_owner"] = row["owner"]
+                db.execute("UPDATE follows SET monitor=0")
+
+        with mock.patch.object(cmd_follow, "observe", side_effect=observe), \
+                mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow.time, "sleep", side_effect=stop_after_observation):
+            reader.start()
+            self.assertTrue(resume_started.wait(5))
+            cmd_follow.worker(dbfile, URL, "worker")
+            reader.join(5)
+        self.assertEqual(result["decision"], "goal-met")
+        self.assertTrue(result["new_owner"])
+        with closing(cmd_follow.connect(dbfile)) as db:
+            self.assertEqual(json.loads(cmd_follow.select(db, URL)["snapshot"])["sha"], TWO)
+
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [
             ("approval", observation(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"), "blocked"),

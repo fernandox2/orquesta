@@ -186,9 +186,7 @@ def compare(root, current, data, brief, previous, report, time_left):
             if code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
-            effective = policy.read_policy(root, current["base"])
-            if (effective != data or policy.git_text(root, "rev-parse", "HEAD") != report["head"]
-                    or policy.snapshot(root, current["base"], effective) != current):
+            if not policy.verification_state_matches(root, data, current, report["head"]):
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"

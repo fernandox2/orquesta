@@ -193,12 +193,17 @@ def worker(path, url, owner):
                 interval = max(interval, 30)
             db.execute("BEGIN IMMEDIATE")
             latest = select(db, url)
-            if latest["owner"] != owner:
+            # A foreground reader that started earlier may have seen its goal met
+            # and released this lease while the worker was already reading a newer head.
+            if not latest["monitor"] or latest["owner"] not in (None, owner):
                 return
-            if snap and latest["observed"] == row["observed"]:
+            newer = snap and started >= latest["observed"]
+            if not latest["owner"] and not newer:
+                return
+            if newer:
                 payload = json.dumps(snap)
-                done = decision(snap, row["goal"], json.loads(row["required"]))[2]
-                if payload != row["snapshot"]:
+                done = decision(snap, latest["goal"], json.loads(latest["required"]))[2]
+                if payload != latest["snapshot"]:
                     db.execute("INSERT INTO transitions(url,observation) VALUES(?,?)", (url, payload))
                     db.execute("""DELETE FROM transitions WHERE url=? AND id NOT IN
                                 (SELECT id FROM transitions WHERE url=? ORDER BY id DESC LIMIT 30)""", (url, url))

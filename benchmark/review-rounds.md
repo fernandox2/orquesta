@@ -117,8 +117,10 @@ python3 scripts/benchmark_review_rounds.py --rescore claude-review-rounds.json \
   --adjudication claude-blind.json --results claude-scored.json
 ```
 
-Give an independent assessor only the blind sheet. It omits arm, model,
-iteration and provider labels. Identical findings on the same commit share
+Give an independent assessor only the blind sheet. It shows the path, line
+and message for each finding. The raw receipt keeps optional provider and
+evidence fields. The sheet omits arm, model, iteration and provider labels.
+Identical raw findings on the same commit share
 a card. The sheet supplies the reviewed source, the original brief, and
 failing inputs with expected and actual outputs reproduced from the frozen
 fixtures. Enter an anonymous ID in `assessor` and grade each card.
@@ -149,8 +151,11 @@ usage or lack of evidence coverage leaves `meets_target` null. Inspect
 live campaign.
 
 Live collection records a SHA-256 manifest of the package's `bin`, `lib`,
-and plugin manifest files, its provider, and its plugin version. Each completed
-pair rechecks the contents. For an older live run, supply the frozen plugin
+and plugin manifest files, its provider, and its plugin version. It verifies
+the full inventory and contents against Git at the collection revision before
+calling a model. Each completed pair rechecks the byte digest. A different
+checkout qualifies only when its runtime files match the recorded revision.
+For an older live run, supply the frozen plugin
 directory actually used with `--frozen-package DIRECTORY` when rescoring.
 The scorer checks the launcher hash and every runtime file against the recorded
 Git revision, including the shared libraries in the historical Codex build

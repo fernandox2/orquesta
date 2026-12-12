@@ -360,6 +360,55 @@ class SuccessiveReviewTests(unittest.TestCase):
             durations[risk] = float(lease.read_text())
         self.assertAlmostEqual(durations["logic"] - durations["critical"], 130, delta=5)
 
+    def test_precheck_cannot_switch_policy_head_or_tree_before_either_reviewer(self):
+        for entrypoint in ("review", "run"):
+            for mutation in ("policy", "head", "tree"):
+                with self.subTest(entrypoint=entrypoint, mutation=mutation):
+                    fixture, _, _, _, _ = self.checkout("claude")
+                    fixture.git("rm", ".orquesta.json", cwd=fixture.root)
+                    fixture.git("commit", "-qm", "Use the local verification policy", cwd=fixture.root)
+                    base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+                    local = fixture.root / ".git" / "orquesta" / "policy.json"
+                    replacement = {"version": 1, "checks": [], "critical_paths": ["code.py", "quantity.py"]}
+                    edits = {
+                        "policy": f"from pathlib import Path; Path({str(local)!r}).write_text({json.dumps(replacement)!r})",
+                        "head": "import subprocess; subprocess.run(['git','commit','--allow-empty','-qm','New HEAD'],check=True)",
+                        "tree": "from pathlib import Path; Path('invoice.py').write_text('value = 17\\n')",
+                    }
+                    fixture.policy["checks"][0]["command"] = ["python", "-c", edits[mutation]]
+                    write_file(local, json.dumps(fixture.policy))
+                    args = ["review", "--risk", "logic"] if entrypoint == "review" else ["run", "--kind", "logic"]
+                    result = fixture.run_orquesta(*args, "--base", base, "--brief", "-", "--json",
+                                                  cwd=fixture.root, input="Make quantity return two")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(len(fixture.fake_calls("claude")), 0 if entrypoint == "review" else 1)
+                    self.assertFalse((local.parent / "review.json").exists())
+                    self.assertFalse((local.parent / "checks.json").exists())
+                    if mutation == "policy":
+                        self.assertEqual(json.loads(local.read_text()), replacement)
+                    elif mutation == "head":
+                        self.assertNotEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.root), base)
+                    else:
+                        self.assertEqual((fixture.root / "invoice.py").read_text(), "value = 17\n")
+
+    def test_failed_compact_reviewer_cannot_retry_full_review_on_a_different_head(self):
+        fixture, _, _, _, _ = self.checkout("claude")
+        change_head = (
+            "if '--tools' in ARGV and not ARGV[ARGV.index('--tools') + 1]:\n"
+            "    import subprocess\n"
+            "    subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'New HEAD'], check=True)\n"
+            "    sys.exit(1)\n"
+        )
+        fixture.fake("claude", fixtures.FAKE_CLAUDE.replace("brief = sys.stdin.read()", change_head + "brief = sys.stdin.read()"))
+        display = Path(fixture.tmp) / "receipt.json"
+        result = fixture.run_orquesta("review", "--base", fixture.review_base, "--brief", "-", "--output", str(display),
+                                      cwd=fixture.root, input="Make quantity return two")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("modified before review", result.stderr)
+        self.assertEqual(len(fixture.fake_calls("claude")), 1)
+        self.assertNotEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.root), fixture.review_base)
+        self.assertFalse(display.exists())
+
     def test_local_risk_policy_changed_during_review_prevents_a_receipt(self):
         fixture, _, _, _, _ = self.checkout("claude")
         fixture.git("rm", ".orquesta.json", cwd=fixture.root)

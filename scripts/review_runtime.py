@@ -74,14 +74,14 @@ def expected_blobs(repo, revision, provider):
     return expected
 
 
-def bind_archive(provenance, directory, provider, repo):
+def bind_package(provenance, directory, provider, repo, at_collection=False):
     package = identify(directory, provider)
     recorded = provenance.get("runtime_package")
     if recorded and recorded.get("sha256") != package["sha256"]:
         raise ValueError("Archived package differs from the digest recorded at collection")
-    if recorded and (verified(provenance, provider) or recorded.get("verification") == "changed-during-run"):
+    if recorded and recorded.get("verification") == "changed-during-run":
         return
-    package["verification"] = "unverified-archive"
+    package["verification"] = "unverified-collection" if at_collection else "unverified-archive"
     revision = provenance.get("revision") or ""
     launcher = provenance.get("launcher_sha256")
     if launcher not in (package["files"].get("bin/orquesta"), package["files"].get("bin/orquesta.cmd")) or not launcher:
@@ -105,7 +105,8 @@ def bind_archive(provenance, directory, provider, repo):
                         continue
                 different.add(name)
             if not different:
-                package.update(verification="verified-frozen-revision", revision=revision)
+                package.update(verification="verified-at-collection" if at_collection else "verified-frozen-revision",
+                               revision=revision)
             else:
                 package["reason"] = "package-differs-from-recorded-revision"
                 package["mismatched_files"] = sorted(different)
@@ -120,8 +121,10 @@ def verified(provenance, provider):
     if not isinstance(files, dict) or not files or package.get("scheme") != 1 or not package.get("version"):
         return False
     state = package.get("verification")
+    revision = provenance.get("revision") or ""
     return (package.get("provider") == provider and f".{provider}-plugin/plugin.json" in files
             and {"bin/orquesta", "lib/orquesta_main.py", "lib/orquesta_provider.py"} <= files.keys()
             and manifest_digest(files) == package.get("sha256")
-            and (state == "recorded-at-collection" or
-                 (state == "verified-frozen-revision" and package.get("revision") == provenance.get("revision"))))
+            and state in ("verified-at-collection", "verified-frozen-revision")
+            and len(revision) in (40, 64) and all(char in "0123456789abcdef" for char in revision)
+            and package.get("revision") == revision)
