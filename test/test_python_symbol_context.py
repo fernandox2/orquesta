@@ -358,3 +358,73 @@ class PythonSymbolContextTests(OrquestaTestCase):
                 self.assertEqual(self.execute(str(caller)).returncode, 0)
                 for file in (model, dependency, caller):
                     file.unlink()
+
+    def test_traceback_snapshots_can_publish_the_renamed_consumer_binding(self):
+        caller, helper = self.repo / "consumer.py", self.repo / "collectors.py"
+        for reexport in (False, True):
+            with self.subTest(reexport=reexport):
+                if reexport:
+                    helper.write_text("from traceback import TracebackException as Snapshot\n"
+                                      "capture = Snapshot.from_exception\n")
+                    source = "from collectors import capture\n"
+                else:
+                    source = "import traceback\ncapture = traceback.TracebackException.from_exception\n"
+                caller.write_text(source + "from pricing import price\nassert price() == 7\n"
+                                  "try:\n    raise ValueError()\nexcept ValueError as error:\n"
+                                  "    snap = capture(error, capture_locals=True)\n"
+                                  "    print(sorted(snap.stack[0].locals))\n")
+                before = self.execute(caller.name)
+                self.assertEqual(before.returncode, 0, before.stderr)
+                self.assertIn("price", before.stdout)
+                blocked = self.rename("--apply")
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+                self.assertIn((helper if reexport else caller).name, blocked.stderr)
+                self.assertEqual(self.execute(caller.name).stdout, before.stdout)
+
+    def test_markup_cannot_hide_qualified_or_multiline_python_references(self):
+        import cmd_symbols
+        import re
+        from unittest.mock import patch
+        scope = cmd_symbols.PythonRenameScope(["pricing.py"], {"pricing": ["currency"]})
+        names = re.compile(r"\b(price|subtotal)\b")
+        renderer = sys.executable if importlib.util.find_spec("markdown_it") else os.environ.get("ORQUESTA_TEST_COMMONMARK_PYTHON")
+        header = "<!-- Notes for maintainers\n```javascript\n-->\n\n~~~python\n"
+        cases = [
+            ("import pricing as model\nassert model.price() == 7", True),
+            ("import pricing as model\nobserved = (\n    model\n    .price()\n)\nassert observed == 7", True),
+            ("from pricing import (\n    price as calculate,\n)\nassert calculate() == 7", True),
+            ("from pricing import currency\nassert currency == 'CLP'", False),
+        ]
+        for code, affected in cases:
+            text = header + code + "\n~~~\n"
+            with self.subTest(code=code):
+                self.guide.write_text(text)
+                if renderer:
+                    script = ("from markdown_it import MarkdownIt\nfrom pathlib import Path\n"
+                              "blocks = [t for t in MarkdownIt('commonmark').parse(Path('README.md').read_text()) if t.type == 'fence']\n"
+                              "assert len(blocks) == 1 and blocks[0].info == 'python'\nexec(blocks[0].content)\n")
+                    subprocess.run([renderer, "-B", "-c", script], cwd=self.repo, check=True, capture_output=True)
+                with patch.dict(sys.modules, {"markdown_it": None}):
+                    example = cmd_symbols.markdown_python_examples(text, None)
+                    self.assertEqual(cmd_symbols.python_code_uses_names(example or "", names, scope, declared=True), affected)
+                for host in {sys.executable, renderer} - {None}:
+                    preview = self.rename("--json", host=host)
+                    self.assertEqual(preview.returncode, 0, preview.stderr)
+                    self.assertEqual(json.loads(preview.stdout)["incomplete"], affected, preview.stdout)
+                if affected:
+                    self.assertNotEqual(self.rename("--apply").returncode, 0)
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_uncertain_markup_preserves_static_receivers_in_newer_python_syntax(self):
+        import cmd_symbols
+        import re
+        from unittest.mock import patch
+        for expression in ("type(fees.price())", 'type(f"{fees.price()}")'):
+            with self.subTest(expression=expression):
+                source = ("<!--\n```js\n-->\n~~~\nimport pricing as fees\n"
+                          f"type Value = {expression}\nassert Value.__value__ is not None\n~~~\n")
+                with patch.dict(sys.modules, {"markdown_it": None}):
+                    content = cmd_symbols.markdown_python_examples(source, None)
+                self.assertTrue(cmd_symbols.python_code_uses_names(content, re.compile(r"\b(price|subtotal)\b"),
+                                                                  cmd_symbols.PythonRenameScope(["pricing.py"]), declared=True))

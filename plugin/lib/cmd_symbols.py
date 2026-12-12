@@ -552,7 +552,7 @@ def python_examples_use_names(tree, names, scope, collected=False, script=False,
     # Aliases and globals survive across prompts in the same document.
     nodes = list(ast.walk(tree))
     related, escaped = python_namespace_use(nodes, scope, implicit=True)
-    if escaped:
+    if escaped or related and observes_python_frames(nodes):
         return True
     if related and named_output and named_example_depends(tree, scope, named_output):
         return True
@@ -598,40 +598,83 @@ def markdown_content(line, quote_limit=None):
     return line, quotes
 
 
-def markdown_imports(lines):
-    # Be independent of prose tokenization and fence recognition. Ask Python
-    # for exactly one logical import statement, including continued imports.
-    result, expected = [], set()
+def markdown_output_lines(lines):
+    expected = set()
     if any(line.lstrip().startswith(">>>") for line in lines):
         try:
             for example in doctest.DocTestParser().get_examples("\n".join(lines)):
                 first = example.lineno + len(example.source.splitlines())
-                expected.update(range(first, first + len(example.want.splitlines())))
+                for row in range(first, min(len(lines), first + len(example.want.splitlines()))):
+                    if lines[row].lstrip().startswith(("```", "~~~", "<")):
+                        break  # Output cannot prove that a later code block is inert.
+                    expected.add(row)
         except ValueError:
-            pass  # Still inspect isolated imports in a malformed document.
-    for start, line in enumerate(lines):
-        if start in expected or not re.match(r"^\s*(?:from|import)\b", line):
+            pass
+    return expected
+
+
+def potential_python_access(tokens):
+    # A host may tokenize a newer Python expression without parsing its
+    # enclosing statement. Preserve spelling and receiver for a possible call
+    # or attribute access. These fragments are analyzed, never executed.
+    chain, previous = [], None
+    for i, token in enumerate(tokens):
+        if token.type == tokenize.NAME and not keyword.iskeyword(token.string):
+            if previous != ".":
+                chain = []
+            chain.append(token.string)
+            following = tokens[i + 1].string if i + 1 < len(tokens) else None
+            if following == "(" or previous == "." and following != ".":
+                yield ".".join(chain) + ("()" if following == "(" else "")
+        elif token.string != ".":
+            chain = []
+        previous = token.string
+
+
+def markdown_statements(lines, imports_only=True):
+    # Recover complete, independently valid logical statements. A tokenization
+    # failure on one line must never hide another candidate further down.
+    result, expected = [], markdown_output_lines(lines)
+    remaining = 8 * (1024 + sum(len(line) + 1 for line in lines))
+    for start, original in enumerate(lines):
+        line = original.lstrip()
+        if start in expected or not line or line.startswith(("#", ">>>", "...", "```", "~~~", "<")):
+            continue
+        is_import = re.match(r"^(?:from|import)\b", line)
+        if not is_import and (imports_only or not re.search(r"[.(:=\[]", line)):
             continue
         end = start
 
         def readline():
-            nonlocal end
+            nonlocal end, remaining
             if end >= len(lines) or end - start >= 256:
                 return ""
+            part = lines[end].lstrip() + "\n"
             end += 1
-            return lines[end - 1].lstrip() + "\n"
+            remaining -= len(part)
+            if remaining < 0:
+                raise ValueError("Possible Markdown code exceeds the scan budget; install markdown-it-py to resolve the document.")
+            return part
 
+        tokens = []
         try:
             for token in tokenize.generate_tokens(readline):
                 if token.type == tokenize.NEWLINE:
                     break
+                if token.type not in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+                    tokens.append(token)
             logical = "\n".join(item.lstrip() for item in lines[start:end])
             parsed = ast.parse(logical)
+        except RecursionError as error:
+            raise ValueError("A Markdown statement exceeds Python's analysis depth.") from error
         except (SyntaxError, tokenize.TokenError):
             if end - start == 256:
-                raise ValueError("Markdown import exceeds the verified statement limit")
+                raise ValueError("An incomplete Markdown statement exceeds the scan budget; install markdown-it-py to resolve the document.")
+            if not imports_only:
+                result.extend(potential_python_access(tokens))
             continue
-        if parsed.body and isinstance(parsed.body[0], (ast.Import, ast.ImportFrom)):
+        if is_import or not imports_only and any(isinstance(node, (ast.Call, ast.Attribute, ast.Subscript, ast.Import, ast.ImportFrom,
+                                                                     ast.Assign, ast.AnnAssign, ast.Assert)) for node in ast.walk(parsed)):
             result.append(logical)
     return result
 
@@ -733,52 +776,39 @@ def rendered_markdown_examples(source):
         lines[first:end] = [""] * (end - first)
         if token.type == "code_block" or python_fence(token.info):
             blocks.append(fenced_python_source(token.content.split("\n")))
-    blocks.extend(markdown_imports([markdown_content(line)[0] for line in lines]))
+    blocks.extend(markdown_statements([markdown_content(line)[0] for line in lines]))
     return "\n".join(blocks)
 
 
 def markdown_python_examples(source, markers, commonmark=True):
-    if commonmark and markers is None:
+    lines = [markdown_content(line)[0] for line in source.split("\n")]
+    marker = re.compile(r"^\s*(?:`{3,}|~{3,})[ \t]*(.*)$")
+    if markers is not None:
+        # This caller only distinguishes markup from a plain Python program.
+        if any(marker.match(lines[row - 1]) or lines[row - 1].lstrip().startswith(">>>") for row in markers if row <= len(lines)):
+            return ""
+        return None
+    if commonmark:
         rendered = rendered_markdown_examples(source)
         if rendered is not None:
             return rendered
-    # Keep the entire document out of Python's tokenizer: a valid Markdown
-    # apostrophe or unfinished quotation can terminate lexing before a code block.
-    blocks, outside, body = [], [], []
-    delimiter, python, quotes, fenced, prompts = None, False, 0, False, False
-    for row, line in enumerate(source.split("\n"), 1):
-        content, depth = markdown_content(line, quotes if delimiter else None)
-        marker = re.match(r"^\s*(`{3,}|~{3,})[ \t]*(.*)$", content) if markers is None or row in markers else None
-        if marker:
-            fence, language = marker.groups()
-            if delimiter is None:
-                outside.append("")
-                delimiter, quotes, fenced = fence, depth, True
-                python = python_fence(language)
-                continue
-            if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language.strip():
-                if python:
-                    blocks.append(fenced_python_source(body))
-                delimiter, body = None, []
-                continue
-        if delimiter is not None:
-            if python:
-                body.append(content)
-        else:
-            prompts |= markers is not None and row in markers and re.match(r"^\s*>>>(?:\s|$)", content) is not None
-            outside.append(content)
-    if body:
-        blocks.append(fenced_python_source(body))
-    if markers is None:
-        # A fence-looking line could itself be in literal text such as an HTML
-        # comment. Potential indented code must be inspected independently.
-        blocks.extend(potential_indented_examples(source))
-        blocks.extend(markdown_imports(outside))
-    if fenced or blocks:
-        return "\n".join(blocks)
-    if prompts:
-        return ""  # The doctest parser separates genuine prompts from their expected output.
-    return None
+
+    # Without a parser no apparent fence or HTML comment can disqualify code
+    # elsewhere. Examine logical statements across all boundaries, indented
+    # runs, and the source following each possible Python fence independently.
+    blocks = markdown_statements(lines, imports_only=False)
+    blocks.extend(potential_indented_examples(source))
+    start, info = None, ""
+    for end, line in enumerate([*lines, "```"]):
+        boundary = marker.match(line)
+        if boundary is None:
+            continue
+        if start is not None and python_fence(info):
+            body = lines[start:end]
+            if info.strip() or any(re.match(r"^\s*(?:from|import|type|def|class|assert|if|match|async)\b", item) for item in body):
+                blocks.append(fenced_python_source(body))
+        start, info = end + 1, boundary.group(1)
+    return "\n".join(blocks) or None
 
 
 def lexical_python_caller(source, names, scope, declared=False):
@@ -1530,9 +1560,21 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
                     text = decoded_examples(raw).replace("\r\n", "\n").replace("\r", "\n")
                     # A document's text encoding and Markdown grammar are
                     # independent of Python's tokenizer, cookies and string rules.
-                    fenced = markdown_python_examples(text, None, commonmark=path.suffix.lower() == ".md")
+                    markdown = path.suffix.lower() == ".md"
+                    rendered = rendered_markdown_examples(text) if markdown else None
+                    try:
+                        fenced = rendered if rendered is not None else markdown_python_examples(text, None, commonmark=False)
+                    except ValueError:
+                        message = f"Could not verify every potential Python example in {relative}; inspect the preview."
+                        if markdown and rendered is None:
+                            message += " Install markdown-it-py in Orquesta's Python to resolve ambiguous Markdown boundaries."
+                        warnings.append(message)
+                        continue
                     if fenced and python_code_uses_names(fenced, names, modules, declared=True):
-                        warnings.append(f"Python code examples in {relative} are outside Rope's verified references.")
+                        message = f"Python code examples in {relative} are outside Rope's verified references."
+                        if markdown and rendered is None:
+                            message += " Install markdown-it-py in Orquesta's Python to resolve ambiguous Markdown boundaries."
+                        warnings.append(message)
                     prompts = "\n".join(markdown_content(line)[0] for line in text.split("\n"))
                     if doctest_uses_names(prompts, names, modules):
                         warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
@@ -1634,20 +1676,43 @@ def enumerates_changed_bindings(tree, symbol, rows, defining):
     return False
 
 
+def observes_python_frames(nodes):
+    # Traceback helpers can carry a caller's source, names and local variables
+    # across project modules. A reexport or callback retains that capability.
+    frame_sources = {
+        "sys": {"_getframe", "_current_frames", "_current_exceptions", "settrace", "setprofile"},
+        "inspect": {"currentframe", "stack", "trace", "getouterframes", "getinnerframes"},
+    }
+    frame_imports = {alias.asname or alias.name: frame_sources[alias.name] for node in nodes if isinstance(node, ast.Import)
+                     for alias in node.names if alias.name in frame_sources}
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            paths = [alias.name for alias in node.names]
+            if isinstance(node, ast.ImportFrom):
+                paths.append(node.module or "")
+                if not node.level and node.module in frame_sources and any(alias.name in frame_sources[node.module] for alias in node.names):
+                    return True
+            if any("traceback" in path.split(".") for path in paths):
+                return True
+        if isinstance(node, ast.keyword) and node.arg == "capture_locals" and not (
+                isinstance(node.value, ast.Constant) and node.value.value is False):
+            return True
+        if isinstance(node, ast.Attribute) and (
+                node.attr in {"f_locals", "f_globals", "f_back", "f_code", "gi_frame", "ag_frame", "cr_frame", "tb_frame", "__traceback__"}
+                or isinstance(node.value, ast.Name) and node.attr in frame_imports.get(node.value.id, ())):
+            return True
+    return False
+
+
 def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defining=False):
     if enumerates_changed_bindings(tree, symbol, rows, defining):
         return "Runtime name lookup or code execution"
     nodes = list(ast.walk(tree))
+    if observes_python_frames(nodes):
+        return "Runtime name lookup through a Python frame or traceback"
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
                for alias in node.names}
-    frame_sources = {
-        "sys": {"_getframe", "_current_frames", "_current_exceptions", "settrace", "setprofile"},
-        "inspect": {"currentframe", "stack", "trace", "getouterframes", "getinnerframes"},
-        "traceback": {"walk_stack", "walk_tb"},
-    }
-    frame_imports = {alias.asname or alias.name: frame_sources[alias.name] for node in nodes if isinstance(node, ast.Import)
-                     for alias in node.names if alias.name in frame_sources}
     dynamic = {"eval", "exec", "compile", "getattr", "setattr", "delattr",
                "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
     name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
@@ -1670,15 +1735,6 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defini
             spelling = node.attr
         else:
             spelling = None
-        # A frame can belong to any caller, including one in another module.
-        # Its dictionaries and code metadata are not tied to this AST scope.
-        if (isinstance(node, ast.ImportFrom) and not node.level and node.module in frame_sources
-                and any(alias.name in frame_sources[node.module] for alias in node.names)):
-            return "Runtime name lookup through a Python frame"
-        if isinstance(node, ast.Attribute) and (
-                node.attr in {"f_locals", "f_globals", "f_back", "f_code", "gi_frame", "ag_frame", "cr_frame", "tb_frame"}
-                or isinstance(node.value, ast.Name) and node.attr in frame_imports.get(node.value.id, ())):
-            return "Runtime name lookup through a Python frame"
         if spelling in dynamic:
             return "Runtime name lookup or code execution"
         if spelling == symbol and (id(node) not in callees or isinstance(node, ast.Attribute)
