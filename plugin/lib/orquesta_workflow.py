@@ -359,7 +359,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     if collect:
         if comparison and previous["provider"] == provider.NAME and previous["session"] == evidence["session"]:
             raise policy.WorkflowError("Successive reviews must use separate sessions")
-        evidence.update(review_evidence.capture(root, current, data, brief, response, report))
+        evidence.update(review_evidence.capture(root, current, data, brief, response, report, comparison))
         if not policy.git(root, "status", "--porcelain", "-z", "--untracked-files=normal"):
             evidence["reviewed_commit"] = evidence["head"]
         if comparison:

@@ -436,6 +436,88 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.assertNotEqual(full["session"], narrowed["session"])
                 self.assertEqual(full["blocking"], narrowed["blocking"])
 
+    def test_seed_and_current_round_must_both_execute_the_same_named_test(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                fixture, source, _, test, _ = self.checkout(provider)
+                marker = Path(fixture.tmp) / "called-helper"
+                if provider == "claude":
+                    write_file(fixture.root / source, "def quantity():\n"
+                               f"    Path({str(marker)!r}).touch()\n    return 2\nfrom pathlib import Path\n")
+                    shadow = Path(fixture.tmp) / "test-selector"
+                    write_file(shadow / "sitecustomize.py", "import sys, types, unittest\n"
+                               "module = types.ModuleType('test_invoice')\n"
+                               "class Alternate(unittest.TestCase):\n    def test_other(self): pass\n"
+                               "module.Alternate = Alternate\nsys.modules['test_invoice'] = module\n")
+                    filtered = {"PYTHONPATH":str(shadow)}
+                else:
+                    write_file(fixture.root / source, f'export function quantity() {{ writeFileSync({json.dumps(str(marker))}, "x"); return 2; }}\n'
+                               'import { writeFileSync } from "node:fs";\n')
+                    filtered = {"NODE_OPTIONS":"--test-name-pattern=unmatched"}
+                fixture.git("add", "-A", cwd=fixture.root)
+                fixture.git("commit", "-qm", "Seed reviewed with a test filter", cwd=fixture.root)
+                seed = fixture.payload("review", "--full", "--incremental", "--base", fixture.review_base, "--json",
+                                       input="Make quantity return two", env_extra=filtered)
+                self.assertFalse(marker.exists())
+                self.assertTrue(seed["claims"])
+                self.assertEqual(seed["test_executions"], {})
+                self.edit_test_example(fixture, test)
+                fixture.git("add", "-A", cwd=fixture.root)
+                fixture.git("commit", "-qm", "Test example uses an equivalent literal", cwd=fixture.root)
+                current = self.review(fixture)
+                self.assertTrue(marker.is_file())
+                self.assertEqual((current["mode"], current["comparison"]["reason"]), ("full", "unverified-seed-test"))
+                proof = current["test_executions"]["unit"]
+                self.assertEqual((proof["fingerprint"], proof["head"], proof["path"], proof["cwd"]),
+                                 (current["fingerprint"], current["head"], test, "."))
+                self.assertEqual(proof["command"], fixture.policy["checks"][0]["command"])
+                expected_name = "test_invoice.InvoiceTests.test_quantity" if provider == "claude" else "quantity"
+                self.assertEqual(proof["name"], expected_name)
+                path = fixture.root / test
+                text = path.read_text()
+                write_file(path, text.replace("quantity(), 2)", "quantity(), 0b10)") if provider == "claude"
+                           else text.replace("quantity(), 2.0);", "quantity(), 2.00);"))
+                latest = self.review(fixture)
+                self.assertEqual(latest["mode"], "delta", latest.get("comparison", {}).get("reason"))
+                self.assertNotEqual(latest["test_executions"]["unit"]["source_sha256"], proof["source_sha256"])
+
+    def test_legacy_or_mismatched_seed_proofs_and_generic_cached_seed_are_ineligible(self):
+        fixture, _, _, test, _ = self.checkout("claude")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Seed candidate", cwd=fixture.root)
+        args = ["review", "--full", "--base", fixture.review_base, "--json"]
+        brief = "Make quantity return two"
+        fixture.payload(*args, input=brief)
+        cached_seed = fixture.payload(*args, "--incremental", input=brief)
+        self.assertEqual(cached_seed["test_executions"], {})
+        seed = fixture.payload(*args, "--incremental", input=brief, env_extra={"ORQUESTA_BENCHMARK":"1"})
+        self.assertIn("unit", seed["test_executions"])
+        tree = evidence.policy.snapshot(fixture.root.resolve(), fixture.review_base, fixture.policy)
+        response = {"blocking": [], "test_executions": seed["test_executions"], "claims": [
+            {**seed["claims"][0], "executed_test_file": test, "executed_test_name": seed["test_executions"]["unit"]["name"]}]}
+        without_observation = {**tree, "head": seed["head"], "checks": [{"id": "unit", "status": "pass"}]}
+        fabricated = evidence.capture(fixture.root.resolve(), tree, fixture.policy, brief, response, without_observation)
+        self.assertEqual(fabricated["test_executions"], {})
+        self.edit_test_example(fixture, test)
+        history = fixture.root / ".git/orquesta/review-evidence.json"
+        for field, value in ((None, None), ("path", "test_other.py"), ("name", "test_other.Other.test_case"),
+                             ("command", ["python", "-c", "pass"]), ("cwd", "sub"), ("fingerprint", "wrong"),
+                             ("source_sha256", "wrong"), ("head", fixture.review_base)):
+            changed = json.loads(json.dumps(seed))
+            if field is None:
+                del changed["test_executions"]
+                changed["claims"][0]["test_executions"] = seed["test_executions"]
+            else:
+                changed["test_executions"]["unit"][field] = value
+            write_file(history, json.dumps(changed))
+            review = self.review(fixture)
+            self.assertEqual((review["mode"], review["comparison"]["reason"]), ("full", "unverified-seed-test"), field)
+        write_file(history, json.dumps(seed))
+        admitted = self.review(fixture)
+        self.assertEqual(admitted["mode"], "delta")
+        self.assertEqual(admitted["comparison"]["witness_checks"], {"unit": "replayed"})
+        self.assertEqual(admitted["test_executions"]["unit"]["fingerprint"], admitted["fingerprint"])
+
     def test_blocking_full_review_invalidates_an_older_clean_seed(self):
         fixture, _, _, _, _ = self.checkout("claude")
         self.review(fixture)

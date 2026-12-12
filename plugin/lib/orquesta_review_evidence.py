@@ -101,23 +101,56 @@ def claim(raw, kind):
     return result
 
 
-def capture(root, current, data, brief, response, report):
+def observed_test(root, current, report, check, path, name):
+    if (not valid_path(path) or not short_text(name, 512) or policy.explicit_test_file(check) != path
+            or not report or report.get("fingerprint") != current.get("fingerprint") or not report.get("head")):
+        return None
+    source = read_source(root, path, MAX_TEST_BYTES)
+    if not source:
+        return None
+    if path.endswith(".py"):
+        method = policy.python_test_method(root, check, path)
+        verified = method and name == ".".join(method[:3]) and python_test_shape(source) is not None
+    else:
+        verified = name == policy.node_test_name(root, path) and typescript_test_shape(source) is not None
+    if not verified:
+        return None
+    # Git can check out LF blobs as CRLF. Both supported runners treat these line endings alike.
+    digest = hashlib.sha256(source.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+    return {"path": path, "name": name, "command": list(check["command"]), "cwd": check.get("cwd", "."),
+            "fingerprint": current["fingerprint"], "head": report["head"], "source_sha256": digest}
+
+
+def capture(root, current, data, brief, response, report, comparison=None):
     findings = response["blocking"][:MAX_CLAIMS]
     claims = response.get("claims", [])
     entries = [claim(item, "finding") for item in findings]
     if isinstance(claims, list):
         entries.extend(claim(item, "claim") for item in claims[:MAX_CLAIMS - len(findings)])
     entries = [item for item in entries if item]
-    selected = {item["id"] for item in (report or {}).get("checks", [])}
-    trusted = selected & {entry["id"] for entry in data.get("checks", [])}
+    selected = {item["id"]: item for item in (report or {}).get("checks", [])}
+    checks = {entry["id"]: entry for entry in data.get("checks", [])}
+    executions = {}
+    current_observations = (comparison or {}).get("test_executions", {})
     paths = current["paths"][:MAX_FILES]
     files = file_digests(root, current, paths + [link["path"] for item in entries for link in item["dependencies"]])
     for item in entries:
-        if item.get("check") not in trusted:
+        check_id = item.get("check")
+        if check_id not in selected or check_id not in checks:
             item.pop("check", None)
+        elif check_id not in executions:
+            # Provider claims can nominate a check, but only a local observation can certify it.
+            row = selected[check_id]
+            proof = current_observations.get(check_id)
+            if proof is None and row.get("status") == "pass" and not row.get("cached"):
+                proof = observed_test(root, current, report, checks[check_id],
+                                      row.get("executed_test_file"), row.get("executed_test_name"))
+            if proof is not None and any(link["role"] == "test" and link["path"] == proof["path"]
+                                         for link in item["dependencies"]):
+                executions[check_id] = proof
         for link in item["dependencies"]:
             link["sha256"] = files[link["path"]]
-    return {"evidence_key": context_key(brief, data), "claims": entries,
+    return {"evidence_key": context_key(brief, data), "claims": entries, "test_executions": executions,
             "reviewed_files": {path: files.get(path) for path in paths},
             "files_truncated": len(current["paths"]) > MAX_FILES,
             "claims_truncated": (len(response["blocking"]) + (len(claims) if isinstance(claims, list) else 0)
@@ -161,6 +194,7 @@ def compare(root, current, data, brief, previous, report, time_left):
     configured = {item["id"]: item for item in data.get("checks", [])}
     witnesses = {}
     executed_tests = {}
+    executions = {}
     unverified_tests = {}
     for item in claims:
         for link in item["dependencies"]:
@@ -194,16 +228,10 @@ def compare(root, current, data, brief, previous, report, time_left):
             witnesses[name] = "replayed"
         if not isinstance(executed, str) or not executed:
             continue
-        source = read_source(root, executed, MAX_TEST_BYTES)
-        if executed.endswith(".py"):
-            method = policy.python_test_method(root, configured[name], executed)
-            verified = (source and method and reported_name == ".".join(method[:3])
-                        and python_test_shape(source) is not None)
-        else:
-            verified = (source and reported_name and reported_name == policy.node_test_name(root, executed)
-                        and typescript_test_shape(source) is not None)
-        if verified:
+        proof = observed_test(root, current, report, configured[name], executed, reported_name)
+        if proof:
             executed_tests[name] = executed
+            executions[name] = proof
         else:
             unverified_tests[name] = executed
     return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
@@ -211,6 +239,7 @@ def compare(root, current, data, brief, previous, report, time_left):
             "changed_paths": sorted(delta), "unavailable_paths": unknown,
             "partial": bool(previous.get("files_truncated") or len(current["paths"]) > MAX_FILES),
             "claims": claims, "witness_checks": witnesses, "executed_test_files": executed_tests,
+            "test_executions": executions,
             **({"unverified_test_files": unverified_tests} if unverified_tests else {})}
 
 
@@ -220,6 +249,7 @@ def prompt(comparison):
         return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
     shown = dict(comparison)
+    shown.pop("test_executions", None)  # Full local command receipts stay in the machine-readable record.
     for field in ("changed_paths", "unavailable_paths", "claims"):
         shown[field] = list(comparison[field])
     while len(encoded(shown)) > MAX_CONTEXT_BYTES:
@@ -575,6 +605,27 @@ def delta_context(root, current, data, previous, comparison, report):
             if unverified.get(item["check"]) == link["path"]:
                 return None, "dependency-surface-changed" if link["path"] in altered else "unverified-test-execution"
             return None, "unverified-test-command"
+    original = previous.get("test_executions")
+    if not isinstance(original, dict):
+        return None, "unverified-seed-test"
+    for check_id in {item["check"] for item in comparison["claims"]}:
+        actual = comparison.get("test_executions", {}).get(check_id)
+        if not isinstance(actual, dict):
+            return None, "unverified-test-execution"
+        seed = original.get(check_id)
+        if not isinstance(seed, dict):
+            return None, "unverified-seed-test"
+        blob = f"{commit}:{actual['path']}"
+        size = policy.git(root, "cat-file", "-s", blob, required=False)
+        if not size or int(size) > MAX_TEST_BYTES:
+            return None, "unverified-seed-test"
+        content = policy.git(root, "cat-file", "blob", blob, required=False)
+        if content is None:
+            return None, "unverified-seed-test"
+        expected = {**actual, "fingerprint": previous["fingerprint"], "head": commit,
+                    "source_sha256": hashlib.sha256(content.replace(b"\r\n", b"\n")).hexdigest()}
+        if seed != expected:
+            return None, "unverified-seed-test"
     status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
     if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):
         return None, "scope-expanded"
