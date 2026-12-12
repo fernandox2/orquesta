@@ -64,6 +64,7 @@ function analyze(input) {
   const proposed = new Map();
   const host = {
     ...ts.sys, readFile, fileExists,
+    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
     getCompilationSettings: () => options,
     getScriptFileNames: () => roots,
     getScriptVersion: p => proposed.has(key(p)) ? "1" : "0",

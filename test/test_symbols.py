@@ -1227,3 +1227,19 @@ class SymbolTests(OrquestaTestCase):
                 cmd_symbols.analyze("rename", mock.Mock(location=(root_module.name, 1, 17), to="subtotal", apply=True))
         self.assertIn("function price(", root_module.read_text())
         self.assertTrue(manifest.is_file())
+
+    def test_typescript_service_accepts_the_case_sensitive_host_contract(self):
+        self.require_typescript()
+        model = Path("pricing.mts")
+        model.write_text("export function price() { return 7; }\n")
+        Path("pricing.test.mts").write_text('import { price } from "./pricing.mts";\nif (price() !== 7) throw Error();\n')
+        # Exercise this branch on CI filesystems with either case policy. The
+        # project still uses the actual installed TypeScript language service.
+        preload = Path(self.tmp) / "case-sensitive.cjs"
+        library = json.dumps(str(self.repo / "node_modules/typescript"))
+        preload.write_text(f"require({library}).sys.useCaseSensitiveFileNames = true;\n")
+        with mock.patch.dict(self.env, {"NODE_OPTIONS": "--require=" + json.dumps(str(preload))}):
+            impact = self.payload("impact", "pricing.mts:1:17")
+            self.assertEqual(impact["tests"], ["pricing.test.mts"])
+            self.payload("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply")
+        subprocess.run(["node", "--test", "pricing.test.mts"], check=True, capture_output=True)
