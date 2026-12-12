@@ -132,36 +132,66 @@ def snapshot_checks(pr):
     return head, url, [rollup_check(item) for item in complete_rollup(raw, head, url)]
 
 
-def latest_check_attempts(raw):
+def current_job_ids(host, repo, run, head):
+    pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
+                         f"repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100"])
+    try:
+        jobs = [job for page in pages for job in page["jobs"]]
+        if not pages or len(jobs) != pages[0]["total_count"]:
+            raise ValueError
+        by_name = {}
+        for job in jobs:
+            check_id = re.fullmatch(r".*/check-runs/([0-9]+)", job["check_run_url"])
+            if not check_id or job["run_id"] != run or job["head_sha"] != head:
+                raise ValueError
+            by_name.setdefault(job["name"], set()).add(int(check_id[1]))
+        return by_name
+    except (KeyError, TypeError, ValueError, IndexError):
+        raise GhFalla("incomplete list of current jobs for the PR head") from None
+
+
+def latest_check_attempts(raw, url=None, head=None):
     groups = {}
-    for item in raw:
-        suite = item.get("checkSuite") or {}
-        run = suite.get("workflowRun") or {}
+    for index, item in enumerate(raw):
+        run = (item.get("checkSuite") or {}).get("workflowRun") or {}
         workflow = run.get("workflow") or {}
-        name = item.get("name")
-        if item.get("context"):
-            key = ("status", item["context"])
-        elif name and workflow.get("id") and run.get("event"):
-            key = ("workflow", workflow["id"], run["event"], name)
-        elif name and not run and (suite.get("app") or {}).get("id"):
-            key = ("app", suite["app"]["id"], name)
-        else:
-            key = ("unknown", len(groups))
-        observed = item.get("startedAt") or item.get("createdAt")
-        try:
-            stamp = datetime.fromisoformat(observed.replace("Z", "+00:00"))
-            if not stamp.tzinfo or stamp.year == 1:
-                stamp = None
-        except (AttributeError, TypeError, ValueError):
-            stamp = None
         if workflow.get("name"):
             item = {**item, "workflowName": workflow["name"]}
-        groups.setdefault(key, []).append((stamp, item))
-    current = []
-    for attempts in groups.values():
-        latest = max((date for date, _ in attempts if date is not None), default=None)
-        # Missing or equal start times do not prove supersession.
-        current.extend(item for date, item in attempts if date is None or date == latest)
+        if item.get("context"):
+            key = ("status", item["context"])
+        elif url and run.get("databaseId") and item.get("databaseId") and item.get("name"):
+            key = ("rerun", run["databaseId"], item["name"])
+        else:
+            key = ("individual", index)
+        groups.setdefault(key, []).append(item)
+    current, jobs = [], {}
+    for key, items in groups.items():
+        if (len(items) > 1 and key[0] == "rerun" and
+                any((item["checkSuite"]["workflowRun"].get("runAttempt") or 0) > 1 for item in items)):
+            # Distinct jobs may have identical display names. Only GitHub's
+            # list of current check IDs establishes which attempts it replaced.
+            parsed = urlsplit(url)
+            repo = "/".join(parsed.path.split("/")[1:3])
+            run, name = key[1:]
+            if run not in jobs:
+                jobs[run] = current_job_ids(parsed.hostname, repo, run, head)
+            active = jobs[run].get(name, set())
+            available = {item["databaseId"] for item in items}
+            if active - available:
+                raise GhFalla("check runs changed while reading the PR head")
+            if active:
+                items = [item for item in items if item["databaseId"] in active]
+        elif len(items) > 1 and key[0] == "status":
+            dates = []
+            for item in items:
+                try:
+                    stamp = datetime.fromisoformat((item.get("createdAt") or item.get("startedAt")).replace("Z", "+00:00"))
+                    dates.append(stamp if stamp.tzinfo and stamp.year > 1 else None)
+                except (AttributeError, TypeError, ValueError):
+                    dates.append(None)
+            latest = max((date for date in dates if date is not None), default=None)
+            items = [item for item, date in zip(items, dates) if date is None or date == latest]
+        current.extend(items)
     return current
 
 
@@ -182,8 +212,8 @@ def complete_rollup(raw, head, url):
         query = """query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) {
           repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit {
             statusCheckRollup { contexts(first:100,after:$endCursor) { pageInfo {hasNextPage endCursor}
-              nodes { ... on CheckRun {name status conclusion detailsUrl startedAt
-                checkSuite {app {id} workflowRun {event workflow {id name}}}}
+              nodes { ... on CheckRun {databaseId name status conclusion detailsUrl startedAt
+                checkSuite {workflowRun {databaseId runAttempt event workflow {id name}}}}
                 ... on StatusContext {context state targetUrl createdAt} }
             } }
           } } }
@@ -197,7 +227,7 @@ def complete_rollup(raw, head, url):
             raise GhFalla("incomplete check rollup for the PR head") from None
         if (paginated and len(raw) < 100) or any(not isinstance(item, dict) for item in raw):
             raise GhFalla("incomplete check rollup for the PR head")
-    return latest_check_attempts(raw)
+    return latest_check_attempts(raw, url, head)
 
 
 def evaluar(opciones):

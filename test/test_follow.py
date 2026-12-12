@@ -229,6 +229,32 @@ class FollowTests(OrquestaTestCase):
         sleep.assert_called_once()
         self.assertEqual(len(requests), 3)
 
+    def test_session_with_working_credentials_replaces_the_failed_worker(self):
+        self.set_state(observation(status="IN_PROGRESS"))
+        self.cli("follow", "7", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET owner='worker', monitor=1")
+        with self.patched_environ():
+            pending = cmd_follow.observe(URL)
+
+        def resume_from_another_session(_):
+            with closing(cmd_follow.connect(dbfile)) as db:
+                self.assertEqual(cmd_follow.select(db, URL)["expires"], 0)
+            snap = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+            self.assertTrue(snap["fresh"] and snap["monitoring"])
+
+        with mock.patch.object(cmd_follow, "observe", side_effect=[cmd_follow.WorkflowError("expired"), pending]), \
+                mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow, "start_worker") as new_worker, \
+                mock.patch.object(cmd_follow.time, "sleep", side_effect=resume_from_another_session):
+            cmd_follow.worker(dbfile, URL, "worker")
+        new_worker.assert_called_once()
+        with closing(cmd_follow.connect(dbfile)) as db:
+            row = cmd_follow.select(db, URL)
+            self.assertEqual(row["owner"], new_worker.call_args[0][2])
+            self.assertGreater(row["expires"], time.time())
+
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [
             ("approval", observation(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"), "blocked"),

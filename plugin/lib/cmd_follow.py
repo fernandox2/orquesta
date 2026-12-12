@@ -229,7 +229,10 @@ def worker(path, url, owner):
                 if done:
                     db.commit()
                     return
-            db.execute("UPDATE follows SET owner=?, expires=? WHERE url=?", (owner, time.time() + interval + 45, url))
+            # A failed worker retries, but a foreground session with a working
+            # GitHub credential can immediately take over its lease.
+            expires = 0 if problem else time.time() + interval + 45
+            db.execute("UPDATE follows SET owner=?, expires=? WHERE url=?", (owner, expires, url))
             db.commit()
         time.sleep(interval)
 
@@ -273,7 +276,7 @@ def run(command, args):
         now = time.time()
         state, action, done = decision(snap, goal, required)
         watching = monitor and (not done or problem is not None)
-        if watching and (not current_owner or expires <= now):
+        if watching and not problem and (not current_owner or expires <= now):
             owner = current_owner = uuid.uuid4().hex
             expires = now + interval + 45
         if not watching:
@@ -285,7 +288,7 @@ def run(command, args):
         if not problem:
             db.execute("DELETE FROM transitions WHERE url=?", (url,))
         result = {"fresh": problem is None, "observed_at": observed, "goal": goal, "required": required,
-                  "monitoring": bool(watching), "decision": state, "next": action,
+                  "monitoring": bool(watching and current_owner and expires > now), "decision": state, "next": action,
                   "history": history,
                   "changes": differences(json.loads(seen) if seen else None, snap), **snap}
         if problem:
