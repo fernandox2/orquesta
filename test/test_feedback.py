@@ -1,4 +1,7 @@
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -19,10 +22,40 @@ class FeedbackTests(TestCase):
         test.parent.mkdir()
         test.touch()
         entry = {"fast_feedback": "pytest", "command": ["python3", "-m", "pytest", "-q"]}
-        self.assertEqual(feedback.python_command(entry, self.root, [source], [source, test]),
-                         ["python3", "-m", "pytest", "-q", "-k", "test_code"])
+        other = test.with_name("test_other.py")
+        other.touch()
+        self.assertEqual(feedback.python_command(entry, self.root, [source], [source, test, other]),
+                         ["python3", "-m", "pytest", "-q", "--ignore=tests/test_other.py"])
         entry["command"].extend(["-m", "integration"])
         self.assertIsNone(feedback.python_command(entry, self.root, [source], [test]))
+
+    def test_real_pytest_focused_run_intersects_the_projects_effective_selection(self):
+        pytest = shutil.which("pytest")
+        if not pytest:
+            self.skipTest("pytest is not installed")
+        (self.root / "pytest.ini").write_text(
+            "[pytest]\ntestpaths = tests\naddopts = -k 'not integration' --ignore=tests/omit\n")
+        source = self.root / "code.py"
+        source.touch()
+        modules = {
+            "tests/test_code.py": "def test_unit(): pass\ndef test_integration(): assert False\n",
+            "tests/test_other.py": "def test_other(): pass\n",
+            "tests/omit/test_code.py": "def test_ignored(): assert False\n",
+            "outside/test_code.py": "def test_outside(): assert False\n",
+        }
+        files = [source]
+        for name, contents in modules.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+            files.append(path)
+        entry = {"fast_feedback": "pytest", "command": [pytest, "-q"]}
+        focused = feedback.python_command(entry, self.root, [source], files)
+        env = {**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        for command, expected in [(entry["command"], "2 passed"), (focused, "1 passed")]:
+            result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(expected, result.stdout)
 
     def test_vitest_uses_the_installed_runner_and_skips_custom_shell_wrappers(self):
         package = self.root / "package.json"

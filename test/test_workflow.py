@@ -1123,6 +1123,41 @@ class WorkflowTests(OrquestaTestCase):
         stale = self.payload("verify", "--review-receipt", str(old_receipt), "--json", status=1)
         self.assertEqual(next(i["status"] for i in stale["checks"] if i["id"] == "independent-review"), "pending")
 
+    def test_reused_review_depends_on_issuer_and_consumer(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        tasks = {}
+        for name in ("issuer", "consumer", "observer"):
+            event = json.dumps({"cwd": str(self.root), "session_id": name})
+            context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+            task = context.split()[6].strip(".")
+            self.payload("route", "--task", task, "--json")
+            tasks[name] = task, event
+        issuer = tasks["issuer"][0]
+        consumer = tasks["consumer"][0]
+        observer, stop_event = tasks["observer"]
+        receipt = str(Path(self.tmp) / "issuer-receipt")
+        self.call("review", "--task", issuer, "--output", receipt, "--brief", "-", input="issuer")
+        verify = ["verify", "--task", consumer, "--review-receipt", receipt, "--json"]
+        self.assertEqual(self.payload(*verify)["status"], "pass")
+        self.assertEqual(self.payload("verify", "--task", observer, "--review-receipt", receipt, "--json")["status"], "pass")
+        self.call("review", "--task", issuer, "--brief", "-", input="issuer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.call("track", "stop", input=stop_event)
+        states = {r["id"]: r["status"] for r in self.payload("metrics", "report", "--json")["tasks"]}
+        self.assertEqual(states[observer], "unverified")
+        self.assertEqual(self.payload(*verify, status=1)["status"], "pending")
+        self.call("review", "--task", issuer, "--output", receipt, "--brief", "-", input="issuer")
+        self.assertEqual(self.payload(*verify)["status"], "pass")
+        self.call("review", "--task", consumer, "--brief", "-", input="consumer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual(self.payload(*verify, status=1)["status"], "pending")
+        self.git("commit", "-qam", "answer", cwd=self.root)
+        checkout = Path(self.tmp) / "fresh-ci"
+        self.git("worktree", "add", "--detach", str(checkout), "HEAD", cwd=self.root)
+        ci = self.run_orquesta("verify", "--ci", "--base", self.start, "--review-receipt", receipt, "--json", cwd=checkout)
+        self.assertEqual(ci.returncode, 0, ci.stdout + ci.stderr)
+        self.assertEqual(json.loads(ci.stdout)["status"], "pass")
+
     def test_observed_git_whitespace_failure_revokes_an_existing_check_generation(self):
         import orquesta_policy as policy
         self.git("config", "core.whitespace", "-trailing-space", cwd=self.root)

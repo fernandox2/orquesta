@@ -241,7 +241,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     if not current["paths"]:
         raise policy.WorkflowError("No changes to review against the base")
     if report is None or "gate:git-diff" not in report.get("check_generations", {}):
-        report = policy.check_change(root, current, data, risk, require_review=False, review_task=task)
+        report = policy.check_change(root, current, data, risk, require_review=False, review_task=task, observe_tests=incremental)
     review_key = policy.review_generation_key(task, current["fingerprint"])
     if risk != "mechanical" and review_key not in report["check_generations"]:
         report = {**report, "check_generations": {review_key: None, **report["check_generations"]}}
@@ -386,8 +386,19 @@ def verify(root, data, current, risk, receipt=None, cache=False, task=None):
     evidence = read_review(receipt or review_path(root))
     if evidence.get("provider") != provider.NAME:
         evidence = None
-    reviewed_task = task or (evidence or {}).get("task")
-    return policy.check_change(root, current, data, risk, evidence, cache=cache, review_task=reviewed_task)
+    issuer = (evidence or {}).get("task")
+    report = policy.check_change(root, current, data, risk, evidence, cache=cache, review_task=task or issuer)
+    if task and issuer and issuer != task and risk != "mechanical" and evidence.get("blocking") == []:
+        # Reuse depends on both tasks. A later block on either must also revoke the saved proof.
+        key = policy.review_generation_key(issuer, current["fingerprint"])
+        cache_file = policy.checks_cache_file(root)
+        if cache_file is None:
+            raise policy.WorkflowError("Cannot identify the review state in this worktree")
+        generation = policy.check_generation(cache_file, key)
+        report["check_generations"][key] = generation
+        if generation is not None and generation != evidence.get("review_generation"):
+            return policy.apply_review(report, None)
+    return report
 
 
 def explore(root, task, selected, questions, time_left):
@@ -495,7 +506,7 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                 else:
                     report = policy.check_change(root, current, data, risk, deadline=deadline,
                                                  require_review=not baseline, cache=cache, failures=failures,
-                                                 force_checks=bool(fast_feedback), review_task=task)
+                                                 force_checks=bool(fast_feedback), review_task=task, observe_tests=incremental_review)
                 if fast_feedback:
                     report["fast_feedback"] = list(feedback_history)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]

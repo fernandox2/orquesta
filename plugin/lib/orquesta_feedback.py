@@ -1,6 +1,7 @@
 """Optional local diagnostics. Only the repository's required checks can accept a change."""
 import fnmatch
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -44,10 +45,13 @@ def python_command(entry, folder, changes, files):
         if len(basenames) == 1:
             return prefix + ["discover", "-s", str(start.relative_to(folder)), "-p", basenames.pop()]
     elif matches:
-        # Keep pytest's configured discovery roots, markers and collection exclusions.
-        stems = sorted({p.stem for p in matches})
-        if all(re.fullmatch(r"\w+", stem) for stem in stems):
-            return prefix + args + ["-k", " or ".join(stems)]
+        # --ignore is additive. Explicit paths bypass testpaths and -k replaces the project's expression.
+        others = sorted(p for p in files if folder in p.parents and p.name not in names
+                        and (p.match("test_*.py") or p.match("*_test.py")))
+        exclusions = ["--ignore=" + path.relative_to(folder).as_posix() for path in others]
+        # Large suites fall back to their normal check within portable command-line limits.
+        if exclusions and sum(len(os.fsencode(arg)) + 1 for arg in exclusions) <= 16000:
+            return command + exclusions
     return None
 
 

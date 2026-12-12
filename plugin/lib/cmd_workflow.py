@@ -232,7 +232,7 @@ def review_command(args, root, repo, base, data, attached):
     status = "failed"
     try:
         report = policy.check_change(root, current, data, risk, require_review=False,
-                                     cache=checks_cache_enabled(args), review_task=task)
+                                     cache=checks_cache_enabled(args), review_task=task, observe_tests=args.incremental)
         if report["status"] != "pass":
             ledger.record_blocked_review(task, report)
             blocked = []

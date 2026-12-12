@@ -183,9 +183,8 @@ def compare(root, current, data, brief, previous, report, time_left):
             executed = observed.get("executed_test_file")
             reported_name = observed.get("executed_test_name")
         else:
-            target = policy.explicit_test_file(configured[name])
-            code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left(),
-                                               include_stderr=bool(target))
+            code, detail, _, executed, reported_name = policy.run_test_check(
+                root, configured[name], deadline=time.monotonic() + time_left())
             if code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
@@ -193,14 +192,13 @@ def compare(root, current, data, brief, previous, report, time_left):
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"
-            reported_name = policy.node_test_name(root, target)
-            if policy.passed_single_test(target, detail, reported_name):
-                executed = target
         if not isinstance(executed, str) or not executed:
             continue
         source = read_source(root, executed, MAX_TEST_BYTES)
         if executed.endswith(".py"):
-            verified = source and python_test_shape(source) is not None
+            method = policy.python_test_method(root, configured[name], executed)
+            verified = (source and method and reported_name == ".".join(method[:3])
+                        and python_test_shape(source) is not None)
         else:
             verified = (source and reported_name and reported_name == policy.node_test_name(root, executed)
                         and typescript_test_shape(source) is not None)

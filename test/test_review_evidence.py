@@ -14,16 +14,17 @@ import test_workflow as fixtures
 
 
 class SuccessiveReviewTests(unittest.TestCase):
-    def checkout(self, provider, command=None):
+    def checkout(self, provider, command=None, test_name=None):
         fixture = fixtures.WorkflowTests("test_standalone_packages_execute_and_use_only_their_own_provider")
         fixture.setUp()
+        fixture.env.pop("PYTHONPATH", None)
         self.addCleanup(fixture.doCleanups)
         if provider == "codex":
             fixture.use_codex()
         python = provider == "claude"
         source = "quantity.py" if python else "quantity.ts"
         caller = "invoice.py" if python else "invoice.ts"
-        test = "test_invoice.py" if python else "invoice.test.ts"
+        test = test_name or ("test_invoice.py" if python else "invoice.test.ts")
         counter = Path(fixture.tmp) / "check.log"
         if python:
             original = (
@@ -264,6 +265,90 @@ class SuccessiveReviewTests(unittest.TestCase):
         self.assertEqual((wrapped["scope"], wrapped["executed_test_files"]), ("full", {}))
         self.assertFalse(marker.exists())
 
+    def test_dotted_literal_is_an_unrelated_file_to_unittest(self):
+        fixture, _, _, test, _ = self.checkout("claude", test_name="test_price.unit.py")
+        nominal = fixture.root / test
+        write_file(nominal, nominal.read_text().replace("0x2", "997"))
+        marker = Path(fixture.tmp) / "actual-test"
+        write_file(fixture.root / "test_price" / "__init__.py", "")
+        write_file(fixture.root / "test_price" / "unit.py",
+                   "import unittest\nfrom pathlib import Path\nclass InvoiceTests(unittest.TestCase):\n"
+                   f"    def test_quantity(self): Path({str(marker)!r}).touch()\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Two paths with different tests", cwd=fixture.root)
+        self.review(fixture)
+        self.assertTrue(marker.is_file())
+        for expected in ("replayed", "passed"):
+            if expected == "passed":
+                write_file(nominal, nominal.read_text().replace("997", "998"))
+            marker.unlink()
+            prior = self.review(fixture)["comparison"]
+            self.assertEqual((prior["scope"], prior["witness_checks"], prior["executed_test_files"]),
+                             ("full", {"unit":expected}, {}))
+            self.assertTrue(marker.is_file())
+
+    def test_python_method_proof_binds_package_and_cwd_and_rejects_external_import_resolution(self):
+        fixture, _, _, _, _ = self.checkout("claude")
+        root = fixture.root.resolve()
+        expected = root / "checks" / "prices" / "test_unit.py"
+        write_file(expected.parent / "__init__.py", "")
+        marker = Path(fixture.tmp) / "observed"
+        write_file(expected, "import unittest\nfrom pathlib import Path\nclass Invoice(unittest.TestCase):\n"
+                   f"    def test_total(self): Path({str(marker)!r}).touch()\n")
+        check = {"id": "unit", "cwd": "checks", "command": ["python", "-B", "-m", "unittest", "prices/test_unit.py"]}
+        with fixture.patched_environ():
+            code, _, _, target, name = evidence.policy.run_test_check(root, check)
+            self.assertEqual((code, target, name), (0, "checks/prices/test_unit.py", "prices.test_unit.Invoice.test_total"))
+            self.assertTrue(marker.is_file())
+            marker.unlink()
+            with mock.patch.dict(os.environ, {"PYTHONPATH":str(root / "checks")}):
+                code, _, _, target, name = evidence.policy.run_test_check(root, check)
+            self.assertEqual((code, target, name), (0, None, None))
+            self.assertTrue(marker.is_file())
+            # Redirect a package's import search path to a second module with the same
+            # class and method name. The original method must never receive credit.
+            shadow = root / "shadows"
+            other = Path(fixture.tmp) / "shadow"
+            write_file(shadow / "test_unit.py", expected.read_text().replace(str(marker), str(other)))
+            write_file(expected.parent / "__init__.py", f"__path__ = [{str(shadow)!r}]\n")
+            marker.unlink()
+            code, _, _, target, name = evidence.policy.run_test_check(root, check)
+            self.assertEqual((code, target, name), (0, None, None))
+            self.assertTrue(other.is_file())
+            self.assertFalse(marker.exists())
+            fixture.fake("python", "print('Ran 1 test in 0.001s\\nOK', file=sys.stderr)")
+            code, _, _, target, name = evidence.policy.run_test_check(root, check)
+            self.assertEqual((code, target, name), (0, None, None))
+
+    def test_only_incremental_review_observes_tests_without_duplicating_the_check(self):
+        fixture, source, _, test, _ = self.checkout("claude")
+        log = Path(fixture.tmp) / "inside-check"
+        write_file(fixture.root / source, "from pathlib import Path\nimport os, sys\n"
+                   f"def quantity():\n    with Path({str(log)!r}).open('a') as stream:\n"
+                   "        stream.write('observed\\n' if sys.getprofile() else 'plain\\n')\n"
+                   "    print('project check stdout')\n    return 9 if os.getenv('FAIL_CHECK') else 2\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed working change", cwd=fixture.root)
+        fresh = {"ORQUESTA_BENCHMARK": "1"}
+        full = ["review", "--full", "--base", fixture.review_base, "--brief", "-", "--json"]
+        fixture.payload(*full, input="Make quantity return two", env_extra=fresh)
+        verify = ["verify", "--base", fixture.review_base, "--json"]
+        direct = fixture.run_orquesta(*verify, cwd=fixture.root, env_extra=fresh)
+        self.assertEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        verified = next(c for c in json.loads(direct.stdout)["checks"] if c["id"] == "unit")
+        self.assertEqual(verified["exit_code"], 0)
+        self.assertNotIn("executed_test_file", verified)
+        fixture.payload(*full, "--incremental", input="Make quantity return two", env_extra=fresh)
+        pilot = self.review(fixture, env_extra=fresh)
+        self.assertEqual(pilot["comparison"]["executed_test_files"], {"unit": test})
+        self.assertEqual(log.read_text().splitlines(), ["plain", "plain", "observed", "observed"])
+        failure = fixture.run_orquesta(*verify, cwd=fixture.root, env_extra={**fresh, "FAIL_CHECK": "1"})
+        self.assertNotEqual(failure.returncode, 0)
+        failed = next(c for c in json.loads(failure.stdout)["checks"] if c["id"] == "unit")
+        self.assertEqual(failed["exit_code"], 1)
+        self.assertIn("project check stdout", failure.stderr)
+        self.assertEqual(log.read_text().splitlines()[-2:], ["observed", "plain"])
+
     def test_unittest_load_tests_hook_can_replace_the_named_suite(self):
         fixture, _, _, test, _ = self.checkout("claude")
         path = fixture.root / test
@@ -282,7 +367,7 @@ class SuccessiveReviewTests(unittest.TestCase):
         write_file(path, path.read_text().replace("0x2", "999"))
         second = self.review(fixture)
         self.assertEqual(second["comparison"]["witness_checks"], {"unit": "passed"})
-        self.assertEqual(second["comparison"]["reason"], "dependency-surface-changed")
+        self.assertFalse(second["comparison"]["executed_test_files"])
         self.assertEqual(second["mode"], "full")
 
     def test_local_policy_test_is_observed_but_needs_full_review(self):

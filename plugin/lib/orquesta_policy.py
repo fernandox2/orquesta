@@ -1,3 +1,4 @@
+import ast
 import fnmatch
 import hashlib
 import json
@@ -377,6 +378,9 @@ def explicit_test_file(entry):
             args = args[1:]
         if len(args) != 3 or args[:2] != ["-m", "unittest"] or not args[-1].endswith(".py"):
             return None
+        module = Path(args[-1]).with_suffix("")
+        if module.name == "__init__" or not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part) for part in module.parts):
+            return None
     elif program == "node":
         if len(args) != 2 or args[0] != "--test" or not args[-1].endswith((".ts", ".mts", ".cts", ".tsx")):
             return None
@@ -422,22 +426,27 @@ def node_test_name(root, path):
     return name
 
 
-def plain_node_runner():
-    if any(value and (name in ("NODE_OPTIONS", "NODE_PATH") or name.startswith("NODE_TEST_"))
-           for name, value in os.environ.items()):
-        return False
-    executable = which("node")
+def native_executable(executable):
     if not executable or not os.path.isabs(executable):
         return False
     try:
         with open(executable, "rb") as stream:
             header = stream.read(4)
-        # Avoid probing a project wrapper as a native runtime. Compiled version-manager
-        # shims are checked against Node's own executable identity as well.
-        if (header != b"\x7fELF" and header[:2] != b"MZ" and
-                header.hex() not in ("feedface", "cefaedfe", "feedfacf", "cffaedfe",
-                                     "cafebabe", "bebafeca", "cafebabf", "bfbafeca")):
-            return False
+    except OSError:
+        return False
+    return (header == b"\x7fELF" or header[:2] == b"MZ" or
+            header.hex() in ("feedface", "cefaedfe", "feedfacf", "cffaedfe",
+                             "cafebabe", "bebafeca", "cafebabf", "bfbafeca"))
+
+
+def plain_node_runner():
+    if any(value and (name in ("NODE_OPTIONS", "NODE_PATH") or name.startswith("NODE_TEST_"))
+           for name, value in os.environ.items()):
+        return False
+    executable = which("node")
+    if not native_executable(executable):
+        return False
+    try:
         run = subprocess.run([executable, "-p", "JSON.stringify([process.release.name,process.execPath])"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=2, check=True)
@@ -447,11 +456,12 @@ def plain_node_runner():
         return False
 
 
-def passed_single_test(path, output, expected_name=None):
+def passed_single_test(path, output, expected_name=None, python_method_observed=False):
     if not path:
         return False
     if path.endswith(".py"):
-        return bool(re.search(r"(?m)^Ran 1 test in ", output) and re.search(r"(?m)^OK\s*\Z", output))
+        return bool(expected_name and python_method_observed and re.search(r"(?m)^Ran 1 test in ", output)
+                    and re.search(r"(?m)^OK\s*\Z", output))
     if not expected_name or expected_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == Path(path).name.casefold():
         return False
     lines = output.splitlines()
@@ -469,6 +479,121 @@ def passed_single_test(path, output, expected_name=None):
         named = (len(outcomes) == 1 and re.fullmatch(
             r"✔ " + re.escape(expected_name) + r" \(\d+(?:\.\d+)?ms\)", outcomes[0]) is not None)
     return named and plain_node_runner()
+
+
+def python_test_method(root, entry, target):
+    source = root / target
+    cwd = (root / entry.get("cwd", ".")).resolve()
+    if source.resolve() != source or cwd != root and root not in cwd.parents or cwd not in source.parents:
+        return None
+    relative = source.relative_to(cwd).with_suffix("")
+    # Unittest imports a dotted module for its file argument. Namespace packages and
+    # a sibling package of the same name can resolve to a different implementation.
+    if (not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part) for part in relative.parts)
+            or source.with_suffix("").is_dir()):
+        return None
+    for parent in source.parents:
+        if parent == cwd:
+            break
+        init = parent / "__init__.py"
+        if not init.is_file() or init.is_symlink():
+            return None
+    try:
+        with source.open("rb") as stream:
+            contents = stream.read(65537)
+        if len(contents) > 65536:
+            return None
+        tree = ast.parse(contents)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+    tests = [(cls.name, method.name, method.lineno) for cls in tree.body if isinstance(cls, ast.ClassDef)
+             for method in cls.body if isinstance(method, ast.FunctionDef) and method.name.startswith("test")]
+    if len(tests) != 1:
+        return None
+    cls, method, line = tests[0]
+    return ".".join(relative.parts), cls, method, line
+
+
+# Use CPython's normal -m entry point, with the original arguments, cwd and import path.
+# The observer writes to a private side file outside the checkout when that exact
+# unittest method returns. Project checks are never run a second time to obtain evidence.
+PYTHON_TEST_OBSERVER = r"""
+def _orquesta_test():
+    import os, runpy, sys
+    executable, expected, module, cls, method, line, proof = SETTINGS
+    cwd = os.getcwd()
+    sys.path[0] = cwd
+    sys.argv[0] = "-m"
+    def same(path, other):
+        try:
+            return path and os.path.samefile(path, other)
+        except (OSError, TypeError, ValueError):
+            return False
+    expected_code = None
+    try:
+        with open(expected, "rb") as source:
+            compiled = compile(source.read(65537), expected, "exec", dont_inherit=True)
+        for klass in compiled.co_consts:
+            if getattr(klass, "co_name", None) == cls:
+                for func in klass.co_consts:
+                    if getattr(func, "co_name", None) == method and func.co_firstlineno == line:
+                        expected_code = func
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        pass
+    active = None
+    def observe(frame, event, result):
+        nonlocal active
+        if event == "return" and frame is active:
+            sys.setprofile(None)
+            try:
+                with open(proof, "xb") as stream:
+                    stream.write(b"returned")
+            except OSError:
+                pass
+            return
+        code = frame.f_code
+        if event != "call" or code.co_name != method or code.co_firstlineno != line:
+            return
+        classes = type(frame.f_locals.get("self"))
+        spec = frame.f_globals.get("__spec__")
+        unittest = sys.modules.get("unittest")
+        if (frame.f_globals.get("__name__") == module and classes.__module__ == module and classes.__qualname__ == cls
+                and getattr(classes.__dict__.get(method), "__code__", None) is code and code == expected_code
+                and same(code.co_filename, expected) and same(getattr(spec, "origin", None), expected)
+                and same(frame.f_globals.get("__file__"), expected)
+                and same(getattr(unittest, "__file__", None), os.path.join(os.path.dirname(os.__file__), "unittest", "__init__.py"))):
+            active = frame
+    if sys.implementation.name == "cpython" and sys.getprofile() is None and same(sys.executable, executable):
+        sys.setprofile(observe)
+    runpy._run_module_as_main("unittest")
+_orquesta_test()
+"""
+
+
+def run_test_check(root, entry, deadline=None):
+    target = explicit_test_file(entry)
+    if target and target.endswith(".py"):
+        program, *args = entry["command"]
+        executable = (which(program) or sys.executable) if program in ("python", "python3") else program
+        unsafe_env = any(os.environ.get(name) for name in
+                         ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONINSPECT", "PYTHONSTARTUP"))
+        method = python_test_method(root, entry, target) if not unsafe_env and native_executable(executable) else None
+        if method:
+            with tempfile.TemporaryDirectory(prefix="orquesta-test-observation-") as folder:
+                observer = Path(folder) / "observe.py"
+                proof = Path(folder) / "returned"
+                settings = (executable, str(root / target), *method, str(proof))
+                observer.write_text("SETTINGS = " + ascii(settings) + "\n" + PYTHON_TEST_OBSERVER, encoding="utf-8")
+                command = [executable, *args[:args.index("-m")], str(observer), args[-1]]
+                code, detail, seconds = run_check(root, {**entry, "command": command}, deadline, include_stderr=True)
+                name = ".".join(method[:3])
+                observed = proof.is_file() and proof.stat().st_size == len(b"returned") and proof.read_bytes() == b"returned"
+                verified = code == 0 and passed_single_test(target, detail, name, observed)
+                return code, detail, seconds, target if verified else None, name if verified else None
+    code, detail, seconds = run_check(root, entry, deadline, include_stderr=bool(target))
+    name = node_test_name(root, target) if code == 0 else None
+    verified = code == 0 and passed_single_test(target, detail, name)
+    return code, detail, seconds, target if verified else None, name if verified else None
 
 
 def metric(root, entry, deadline):
@@ -600,7 +725,7 @@ def invalidate_cached_check(root, name, fingerprint, cache=True):
 
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
-                 cache=False, failures=None, force_checks=False, review_task=None):
+                 cache=False, failures=None, force_checks=False, review_task=None, observe_tests=False):
     verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
@@ -633,15 +758,15 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         if not force_checks and cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time(), generation):
             results.append({"id": entry["id"], "exit_code": 0, "seconds": 0, "status": "pass", "cached": True})
             continue
-        test_file = explicit_test_file(entry)
-        code, output, seconds = run_check(root, entry, deadline, include_stderr=bool(test_file))
+        test_file = name = None
+        if observe_tests:
+            code, output, seconds, test_file, name = run_test_check(root, entry, deadline)
+        else:
+            code, output, seconds = run_check(root, entry, deadline)
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
-        expected_name = node_test_name(root, test_file) if code == 0 else None
-        if code == 0 and passed_single_test(test_file, output, expected_name):
-            result["executed_test_file"] = test_file
-            if expected_name:
-                result["executed_test_name"] = expected_name
+        if test_file:
+            result.update(executed_test_file=test_file, executed_test_name=name)
         if cache_file and code != 0:
             invalidate_cached_check(root, entry["id"], current["fingerprint"], cache=cache)
         if code is None:
