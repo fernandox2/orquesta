@@ -267,6 +267,7 @@ del control indicado.
 
 ## Medir el ahorro de la versión nueva
 
+El campo JSON `blocked_reviews` cuenta las revisiones detenidas antes de llamar al modelo, agrupadas por lenguaje y causa.
 El informe contabiliza los tokens por cambio aceptado, incluidos los intentos
 fallidos del grupo. Cuando existe evidencia disponible, muestra el costo API
 estimado, el importe facturado y la variación observada por ventana de cuota.

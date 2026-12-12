@@ -43,14 +43,14 @@
       "weight.ts": "export function kilos(grams: number): number {\n  return Math.ceil(grams / 1000);\n}\n",
       "shipping.ts": "export { kilos as wholeKilograms } from \"./weight.ts\";\n",
       "view.ts": "import { kilos } from \"./weight.ts\";\nexport function render(grams: number): number {\n  return kilos(grams);\n}\n",
-      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { kilos } from \"./weight.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(1400), 2);\n});\n"
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { wholeKilograms as kilos } from \"./shipping.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(1400), 2);\n});\n"
     },
     "rounds": [
       {
         "weight.ts": "export function kilos(grams: number): number {\n  return Math.ceil(Math.max(0, grams) / 1000);\n}\n"
       },
       {
-        "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { wholeKilograms as kilos } from \"./shipping.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(1400), 2);\n  assert.equal(kilos(2150), 3);\n});\n"
+        "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { wholeKilograms as kilos } from \"./shipping.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(2150), 3);\n});\n"
       }
     ],
     "changed_test": "helper.test.mts"
@@ -115,14 +115,14 @@
     "base": {
       "scopes.py": "def normalize(value):\n    return value.lower()\n",
       "view.py": "from scopes import normalize\n\ndef render(value):\n    return normalize(value)\n",
-      "test_helper.py": "import unittest\n\nfrom scopes import normalize\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(normalize(\"  New-View  \"), \"new-view\")\n        self.assertEqual(normalize(\"Fuß\"), \"fuss\")\n"
+      "test_helper.py": "import unittest\n\nfrom scopes import normalize as canonical_scope\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(canonical_scope(\"  New-View  \"), \"new-view\")\n        self.assertEqual(canonical_scope(\"Fuß\"), \"fuss\")\n"
     },
     "rounds": [
       {
         "scopes.py": "def normalize(value):\n    return value.strip().casefold()\n"
       },
       {
-        "test_helper.py": "import unittest\n\nfrom scopes import normalize as canonical_scope\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(canonical_scope(\"  New-View  \"), \"new-view\")\n        self.assertEqual(canonical_scope(\"Fuß\"), \"fuss\")\n        self.assertEqual(canonical_scope(\" Billing-Write \"), \"billing-write\")\n"
+        "test_helper.py": "import unittest\n\nfrom scopes import normalize as canonical_scope\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(canonical_scope(\" Billing-Write \"), \"billing-write\")\n        self.assertEqual(canonical_scope(\"Fuß\"), \"fuss\")\n"
       }
     ],
     "changed_test": "test_helper.py"

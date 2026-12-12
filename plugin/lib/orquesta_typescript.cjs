@@ -82,6 +82,15 @@ function analyze(input) {
     const locations = service.findRenameLocations(target, offset, false, false, true) || [];
     const definitions = service.getDefinitionAtPosition(target, offset) || [];
     const references = [];
+    const editStarts = new Map();
+    function describe(file, start, extra = {}) {
+      const { line: row } = file.getLineAndCharacterOfPosition(start);
+      const column = [...file.text.slice(file.getPositionOfLineAndCharacter(row, 0), start)].length + 1;
+      return {path: path.relative(root, file.fileName).split(path.sep).join("/"), line: row + 1, column,
+        kind: definitions.some(d => d.fileName === file.fileName && d.textSpan.start === start) ? "definition" : "reference",
+        ...extra};
+    }
+    const spanKey = (file, pos) => key(file) + ":" + pos;
     for (const loc of locations) {
       if (!editable.has(key(loc.fileName))) {
         incomplete = true;
@@ -93,11 +102,25 @@ function analyze(input) {
       if (!file || file.text.slice(start, start + loc.textSpan.length) !== name) {
         throw Error("The language service returned a reference that could not be validated.");
       }
-      const { line: row } = file.getLineAndCharacterOfPosition(start);
-      const column = [...file.text.slice(file.getPositionOfLineAndCharacter(row, 0), start)].length + 1;
-      references.push({path: path.relative(root, loc.fileName).split(path.sep).join("/"), line: row + 1, column,
-        kind: definitions.some(d => d.fileName === loc.fileName && d.textSpan.start === start) ? "definition" : "reference",
-        prefix: loc.prefixText || "", suffix: loc.suffixText || ""});
+      const ref = describe(file, start, {prefix: loc.prefixText || "", suffix: loc.suffixText || ""});
+      editStarts.set(spanKey(file.fileName, start), ref);
+      references.push(ref);
+    }
+    if (input.impact) {
+      const seen = new Set(editStarts.keys());
+      for (const ref of references) ref.rename_edit = true;
+      for (const group of service.findReferences(target, offset) || []) {
+        for (const ref of group.references) {
+          const id = spanKey(ref.fileName, ref.textSpan.start);
+          if (seen.has(id) || !editable.has(key(ref.fileName))) continue;
+          const file = program.getSourceFile(ref.fileName);
+          if (!file) continue;
+          const start = ref.textSpan.start;
+          const spelling = file.text.slice(start, start + ref.textSpan.length);
+          references.push(describe(file, start, {spelling, rename_edit: false}));
+          seen.add(id);
+        }
+      }
     }
     const checker = program.getTypeChecker();
     const isSelectedProperty = property => {
@@ -106,10 +129,23 @@ function analyze(input) {
       return (property.declarations || []).some(d => d.name && definitions.some(def =>
         def.fileName === d.getSourceFile().fileName && def.textSpan.start === d.name.getStart()));
     };
+    const uncertainReferences = [];
     // c["get" + "Item"] is a runtime consumer even when findRenameLocations only sees the declaration.
     for (const file of program.getSourceFiles()) {
-      if (!editable.has(key(file.fileName)) || !file.text.includes("[") && !file.text.includes("Reflect")) continue;
+      if (!editable.has(key(file.fileName)) ||
+          (!file.text.includes(name) && !file.text.includes("[") && !file.text.includes("Reflect"))) continue;
       function visit(node) {
+        // Comments and unrelated, bound homonyms are harmless. A name on an any-typed
+        // receiver cannot be linked to a declaration and may be an actual consumer.
+        if (ts.isIdentifier(node) && node.text === name && !editStarts.has(spanKey(file.fileName, node.getStart()))) {
+          const bound = checker.getSymbolAtLocation(node);
+          if (!bound || !bound.declarations?.length) {
+            incomplete = true;
+            const ref = describe(file, node.getStart());
+            uncertainReferences.push(ref);
+            warnings.push(`Unresolved code reference at ${ref.path}:${ref.line}:${ref.column} needs manual review.`);
+          }
+        }
         let receiver, key;
         if (ts.isElementAccessExpression(node)) {
           receiver = node.expression;
@@ -137,7 +173,7 @@ function analyze(input) {
       return file && !ts.isExternalModule(file);
     });
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
-      warnings: [...new Set(warnings)], incomplete };
+      warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, incomplete };
   } finally {
     service.dispose();
   }

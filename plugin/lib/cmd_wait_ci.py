@@ -167,14 +167,22 @@ def evaluar(opciones):
         checks = checks_del_pr(opciones["pr"])
     if not checks:
         return None, "PR has no checks yet"
-    pendientes = [c for c in checks if c.get("bucket") == "pending"]
-    if pendientes:
-        return None, f"{len(pendientes)} of {len(checks)} checks pending"
-    if any(c.get("bucket") in BUCKETS_FALLIDOS for c in checks):
+    failures = [c for c in checks if c.get("bucket") in BUCKETS_FALLIDOS]
+    if failures and opciones.get("diagnose"):
         return checks, None
-    incomplete = [name for name in opciones.get("required", []) if not any(
-        check.get("name") == name and check.get("bucket") == "pass" for check in checks
-    )]
+    pendientes = [c for c in checks if c.get("bucket") not in ("pass", "skipping", *BUCKETS_FALLIDOS)]
+    if pendientes:
+        announced = opciones.setdefault("announced_failures", set())
+        for check in failures:
+            key = (check.get("name"), check.get("link"))
+            if key not in announced:
+                print(f"Failed while other checks run: {key[0]} · {key[1] or 'no link'}", file=sys.stderr, flush=True)
+                announced.add(key)
+        return None, f"{len(pendientes)} of {len(checks)} checks pending"
+    if failures:
+        return checks, None
+    incomplete = [name for name in opciones.get("required", []) if not any(check.get("name") == name for check in checks)
+                  or any(check.get("bucket") != "pass" for check in checks if check.get("name") == name)]
     if incomplete:
         return None, "required checks without success: " + ", ".join(incomplete)
     if all(check.get("bucket") not in ("pass", *BUCKETS_FALLIDOS) for check in checks):

@@ -185,6 +185,7 @@ def worker(path, url, owner):
             if row["owner"] != owner or not row["monitor"]:
                 return
             interval = row["interval"]
+            started = time.time()
             try:
                 snap = observe(url)
             except WorkflowError:
@@ -202,7 +203,7 @@ def worker(path, url, owner):
                     db.execute("""DELETE FROM transitions WHERE url=? AND id NOT IN
                                 (SELECT id FROM transitions WHERE url=? ORDER BY id DESC LIMIT 30)""", (url, url))
                 db.execute("UPDATE follows SET snapshot=?, observed=?,owner=? WHERE url=?",
-                           (payload, time.time(), None if done else owner, url))
+                           (payload, started, None if done else owner, url))
                 if done:
                     db.commit()
                     return
@@ -241,7 +242,8 @@ def run(command, args):
             url, problem = ref, str(exc)
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM follows WHERE url=?", (url,)).fetchone()
-        if row and (problem or row["observed"] > started):
+        use_stored = row and (problem or row["observed"] > started)
+        if use_stored:
             snap = json.loads(row["snapshot"])
         seen = row["seen"] if row else None
         current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)
@@ -266,7 +268,7 @@ def run(command, args):
         if not watching:
             current_owner, expires = None, 0
         payload = json.dumps(snap)
-        observed = row["observed"] if problem else now
+        observed = row["observed"] if use_stored else started
         history = [json.loads(e[0]) for e in db.execute(
             "SELECT observation FROM transitions WHERE url=? ORDER BY id", (url,))]
         if not problem:

@@ -345,6 +345,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     policy.write_json(review_path(root), evidence)
     if collect:
         policy.write_json(history_file, evidence)
+    elif evidence["blocking"]:
+        review_path(root).with_name("review-evidence.json").unlink(missing_ok=True)
     if output:
         policy.write_json(output, evidence)
     return evidence
@@ -447,6 +449,7 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                         raise policy.WorkflowError("The change was modified during focused testing")
                 if early_failure:
                     check = diagnostics[-1]
+                    policy.invalidate_cached_check(root, check["id"], current["fingerprint"])
                     failures[check["id"]] = early_failure
                     print(f"[{check['id']}] focused test failed:\n{early_failure}", file=sys.stderr)
                     report = {**current, "version": 1, "risk": risk, "head": policy.git_text(root, "rev-parse", "HEAD"),

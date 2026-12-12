@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS quota_samples (
     observed REAL NOT NULL, resets REAL NOT NULL, used REAL NOT NULL,
     PRIMARY KEY (provider, account, window, observed, resets)
 );
+CREATE TABLE IF NOT EXISTS blocked_reviews (
+    task TEXT NOT NULL REFERENCES tasks(id), observed REAL NOT NULL, state TEXT NOT NULL,
+    languages TEXT NOT NULL, causes TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS blocked_reviews_time ON blocked_reviews (observed);
 CREATE TABLE IF NOT EXISTS qualifications (
     provider TEXT NOT NULL, kind TEXT NOT NULL, policy_version INTEGER NOT NULL,
     measured REAL NOT NULL, pairs INTEGER NOT NULL, PRIMARY KEY (provider, kind, policy_version)
@@ -172,6 +177,42 @@ def editor_sessions(task):
                UNION SELECT session FROM attempts WHERE task=? AND role IN ('implement', 'retry')""",
             (task, task),
         ) if row["session"]}
+
+
+def record_blocked_review(task, report):
+    suffixes = {Path(p).suffix.lower() for p in report["paths"]}
+    languages = []
+    if ".py" in suffixes:
+        languages.append("python")
+    if suffixes & {".ts", ".tsx", ".mts", ".cts"}:
+        languages.append("typescript")
+    causes = set()
+    for check in report["checks"]:
+        if check["status"] == "pass":
+            continue
+        detail = check.get("detail") or ""
+        if check["id"] in ("check-coverage", "performance-coverage", "snapshot", "change", "git-diff"):
+            causes.add(check["id"])
+        elif detail.endswith(" is missing"):
+            causes.add("missing-tool")
+        elif detail == "check timed out":
+            causes.add("timeout")
+        else:
+            causes.add("check-" + check["status"])
+    with connect() as db, db:
+        db.execute("INSERT INTO blocked_reviews (task,observed,state,languages,causes) VALUES(?,?,?,?,?)",
+                   (task, time.time(), report["status"], ",".join(languages) or "other", ",".join(sorted(causes))))
+
+
+def blocked_review_totals(provider, since):
+    with connect() as db:
+        rows = db.execute("""SELECT b.state,b.languages,b.causes,count(*) AS calls
+                          FROM blocked_reviews b JOIN tasks t ON b.task=t.id
+                          WHERE t.provider=? AND b.observed>=?
+                          GROUP BY b.state,b.languages,b.causes ORDER BY b.state,b.languages,b.causes""", (provider, since))
+        groups = [{"state": row["state"], "languages": row["languages"].split(","),
+                   "causes": row["causes"].split(","), "calls": row["calls"]} for row in rows]
+    return {"calls": sum(row["calls"] for row in groups), "groups": groups}
 
 
 def record_check(task, provider, result):

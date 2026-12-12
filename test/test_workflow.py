@@ -464,6 +464,9 @@ class WorkflowTests(OrquestaTestCase):
         write_file(self.root / "code.py", "ANSWER = 42\n")
         failed = self.call("review", "--brief", "-", input="Set the answer", status=1)
         self.assertIn("unit (pending: not-a-real-executable is missing)", failed.stderr)
+        blocked = self.payload("metrics", "report", "--json")["blocked_reviews"]
+        self.assertEqual(blocked, {"calls": 1, "groups": [
+            {"state": "pending", "languages": ["python"], "causes": ["missing-tool"], "calls": 1}]})
         self.assertFalse(self.fake_calls("claude"))
         self.assertFalse((self.root / ".git" / "orquesta" / "review.json").exists())
 
@@ -490,6 +493,21 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual([(row["attempt"], row["status"]) for row in feedback], [(1, "fail"), (2, "pass")])
         self.assertEqual(counter.read_text(), "x")
         self.assertEqual(len(self.fake_calls("claude")), 3)
+
+    def test_focused_failure_invalidates_a_previous_full_pass_for_the_same_content(self):
+        self.feedback_suite()
+        write_file(self.root / "tests/test_code.py",
+                   "import os, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self): self.assertNotIn('BROKEN_DEPENDENCY', os.environ)\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "Add environment-sensitive test", cwd=self.root)
+        self.payload("run", "--json", input="Set the answer")
+        broken = {"BROKEN_DEPENDENCY": "yes"}
+        self.payload("run", "--fast-feedback", "--json", input="Set the answer", env_extra=broken, status=1)
+        calls = len(self.fake_calls("claude"))
+        failed = self.call("review", "--brief", "-", input="Set the answer", env_extra=broken, status=1)
+        self.assertIn("Checks failed before review", failed.stderr)
+        self.assertEqual(len(self.fake_calls("claude")), calls)
 
     def test_passing_focused_test_cannot_accept_an_unrelated_regression(self):
         self.feedback_suite(unrelated_fails=True)

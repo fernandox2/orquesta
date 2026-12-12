@@ -3,10 +3,14 @@ import json
 import sqlite3
 import sys
 import time
+import threading
+from unittest import mock
 from pathlib import Path
 from contextlib import closing
 
 from support import OrquestaTestCase, ROOT, write_file
+
+import cmd_follow
 
 
 URL = "https://github.com/example/project/pull/7"
@@ -107,6 +111,39 @@ class FollowTests(OrquestaTestCase):
             self.assertEqual(self.cli("resume")["history"], [])
         finally:
             self.cli("resume", "--stop")
+
+    def test_worker_response_started_before_resume_cannot_replace_the_new_head(self):
+        self.set_state(observation(status="IN_PROGRESS"))
+        self.cli("follow", "7", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET owner='worker', monitor=1")
+        with self.patched_environ():
+            self.set_state(observation())
+            previous = cmd_follow.observe(URL)
+            self.set_state(observation(TWO, status="IN_PROGRESS"))
+            following = cmd_follow.observe(URL)
+        worker_started = threading.Event()
+        resume_started = threading.Event()
+        worker = threading.Thread(target=cmd_follow.worker, args=(dbfile, URL, "worker"), daemon=True)
+
+        def observe(_):
+            if threading.current_thread() is worker:
+                worker_started.set()
+                self.assertTrue(resume_started.wait(5))
+                return previous
+            resume_started.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            return following
+
+        with mock.patch.object(cmd_follow, "observe", side_effect=observe), \
+                mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow, "start_worker"):
+            worker.start()
+            self.assertTrue(worker_started.wait(5))
+            result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+        self.assertEqual((result["sha"], result["decision"]), (TWO, "waiting-checks"))
 
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [

@@ -1,11 +1,10 @@
-import base64
-import hashlib
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import stat
 from pathlib import Path
 from unittest import mock
 
@@ -83,36 +82,91 @@ class SymbolTests(OrquestaTestCase):
         self.assertEqual(source.read_bytes(), b"// comment\r\nconst brandNew = 1;")
         self.assertEqual(call.read_text(), "const text = '🚢'; brandNew();\n")
 
-    def test_rollback_on_second_write_and_interrupted_transaction_recovery(self):
-        first, second = Path("a.ts"), Path("b.ts")
+    def interrupted(self):
+        first, second = self.repo / "a.ts", self.repo / "b.ts"
         first.write_bytes(b"oldA")
         second.write_bytes(b"oldB")
         journal = self.repo / ".git/orquesta/rename-transaction.json"
-        edits = [(str(first), b"oldA", b"newA", 0o644), (str(second), b"oldB", b"newB", 0o644)]
-        replace = cmd_symbols.replace_file
+        edits = [(p.name, p.read_bytes(), new, stat.S_IMODE(p.stat().st_mode))
+                 for p, new in [(first, b"newA"), (second, b"newB")]]
+        publish = cmd_symbols.publish_source
+        def crash_after_publication(*args):
+            publish(*args)
+            raise KeyboardInterrupt()
+        # A killed process cannot run its exception handler. Preserve the exact on-disk state.
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=crash_after_publication), \
+                mock.patch.object(cmd_symbols, "recover"), self.assertRaises(KeyboardInterrupt):
+            cmd_symbols.write_changes(self.repo, edits, journal)
+        return first, second, journal
 
-        def fail_second(target, contents, mode):
-            if target == self.repo / second:
+    def test_rollback_on_second_write_and_interrupted_transaction_recovery(self):
+        first, second, journal = self.interrupted()
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"newA", b"oldB"))
+        if os.name != "nt":
+            self.assertEqual(journal.stat().st_mode & 0o077, 0)
+        cmd_symbols.recover(self.repo, journal)
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"oldA", b"oldB"))
+        self.assertFalse(journal.exists())
+        publish = cmd_symbols.publish_source
+        def fail_second(target, *args):
+            if target == second:
                 raise OSError("simulated failure")
-            if os.name != "nt":
-                self.assertEqual(journal.stat().st_mode & 0o077, 0)
-            replace(target, contents, mode)
-
-        with mock.patch.object(cmd_symbols, "replace_file", side_effect=fail_second):
+            publish(target, *args)
+        edits = [(p.name, p.read_bytes(), new, stat.S_IMODE(p.stat().st_mode))
+                 for p, new in [(first, b"newA"), (second, b"newB")]]
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=fail_second):
             with self.assertRaisesRegex(OSError, "simulated failure"):
                 cmd_symbols.write_changes(self.repo, edits, journal)
         self.assertEqual((first.read_bytes(), second.read_bytes()), (b"oldA", b"oldB"))
         self.assertFalse(journal.exists())
 
-        records = [{"path": p, "original": base64.b64encode(old).decode("ascii"),
-                    "replacement": hashlib.sha256(new).hexdigest(), "mode": mode} for p, old, new, mode in edits]
-        cmd_symbols.policy.write_json(journal, records)
-        first.write_bytes(b"newA")
-        second.write_bytes(b"external edit")
+    def test_recovery_preserves_post_interruption_edits_and_removals(self):
+        first, _, journal = self.interrupted()
+        first.write_bytes(b"user saved after interruption")
         with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "Concurrent edits preserved"):
             cmd_symbols.recover(self.repo, journal)
-        self.assertEqual((first.read_bytes(), second.read_bytes()), (b"oldA", b"external edit"))
+        self.assertEqual(first.read_bytes(), b"user saved after interruption")
+        first.unlink()
+        with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "Concurrent edits preserved"):
+            cmd_symbols.recover(self.repo, journal)
+        self.assertFalse(first.exists())
         self.assertTrue(journal.exists())
+
+    def test_recovery_preserves_chmod(self):
+        if os.name == "nt":
+            self.skipTest("POSIX executable bit")
+        first, _, journal = self.interrupted()
+        first.chmod(0o755)
+        with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "Concurrent edits preserved"):
+            cmd_symbols.recover(self.repo, journal)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o755)
+        self.assertEqual(first.read_bytes(), b"newA")
+
+    def test_recovery_preserves_staged_and_committed_rename(self):
+        first, _, journal = self.interrupted()
+        self.git("add", "a.ts", cwd=self.repo)
+        for committed in (False, True):
+            if committed:
+                self.git("commit", "-m", "Keep published edit", cwd=self.repo)
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "HEAD or the Git index changed"):
+                cmd_symbols.recover(self.repo, journal)
+            self.assertEqual(first.read_bytes(), b"newA")
+
+    def test_concurrent_save_at_publication_survives(self):
+        first = self.repo / "a.ts"
+        first.write_bytes(b"old")
+        journal = self.repo / ".git/orquesta/rename-transaction.json"
+        link = cmd_symbols.link_exclusive
+        def editor_save(source, target):
+            if source.suffix == ".new":
+                target.write_bytes(b"editor saved between capture and publication")
+            link(source, target)
+        with mock.patch.object(cmd_symbols, "link_exclusive", side_effect=editor_save):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "Concurrent edits preserved"):
+                cmd_symbols.write_changes(self.repo, [(first.name, b"old", b"new", stat.S_IMODE(first.stat().st_mode))], journal)
+        self.assertEqual(first.read_bytes(), b"editor saved between capture and publication")
+        transaction = json.loads(journal.read_text())
+        self.assertEqual((journal.parent / transaction["directory"] / "0.before").read_bytes(), b"old")
 
     def test_real_typescript_language_service(self):
         self.require_typescript()
@@ -189,3 +243,64 @@ class SymbolTests(OrquestaTestCase):
         self.assertNotEqual(unsafe.returncode, 0)
         self.assertIn("Runtime name lookup", unsafe.stderr)
         self.assertIn("def add_items", Path("maths.py").read_text())
+
+
+    def test_impact_follows_barrel_alias_to_actual_test_call(self):
+        self.require_typescript()
+        Path("model.ts").write_text("export function total() { return 1; }")
+        Path("barrel.ts").write_text('export { total as count } from "./model";')
+        caller = Path("use.test.ts")
+        caller.write_text('import {count as aliased} from "./barrel";\naliased();')
+        impact = self.payload("impact", "model.ts:1:17")
+        self.assertEqual(impact["tests"], [caller.name])
+        actual_call = next(r for r in impact["references"] if r["path"] == caller.name and r["line"] == 2)
+        self.assertEqual((actual_call["spelling"], actual_call["rename_edit"]), ("aliased", False))
+        applied = self.payload("rename", "model.ts:1:17", "--to", "sum", "--apply")
+        self.assertNotIn(caller.name, {ref["path"] for ref in applied["references"]})
+        self.assertIn("aliased();", caller.read_text())
+
+    def test_unbound_typescript_consumer_blocks_apply_but_comment_does_not(self):
+        self.require_typescript()
+        model, consumer = Path("model.ts"), Path("use.mts")
+        model.write_text("export class Item { getValue() { return 42; } }")
+        consumer.write_text('import {Item} from "./model.ts";\n'
+                            'function read(x: any) { return x.getValue(); }\nread(new Item());')
+        impact = self.payload("impact", "model.ts:1:21")
+        self.assertEqual(impact["uncertain_references"][0]["path"], consumer.name)
+        denied = self.invoke("rename", "model.ts:1:21", "--to", "readValue", "--apply")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("Unresolved code reference", denied.stderr)
+        subprocess.run(["node", consumer.name], check=True, capture_output=True)
+        consumer.write_text('// Old API was getValue.\n')
+        self.payload("rename", "model.ts:1:21", "--to", "readValue", "--apply")
+
+    def test_rope_declared_encoding_and_unresolved_consumer(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        model, consumer = Path("catalog.py"), Path("use.py")
+        latin = b"# coding: latin-1\ndef total(): return 17\nassert total() == 17\n"
+        model.write_bytes(latin)
+        result = self.invoke("rename", "catalog.py:2:5", "--to", "café", "--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires UTF-8 Python sources", result.stderr)
+        self.assertEqual(model.read_bytes(), latin)
+        model.write_text("def total(): return 17\n")
+        consumer.write_text('import catalog\nimport sys\nassert getattr(catalog, sys.argv[1])() == 17\n')
+        result = self.invoke("rename", "catalog.py:1:5", "--to", "combined", "--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Runtime name lookup", result.stderr)
+        subprocess.run([sys.executable, "-B", str(consumer), "total"], capture_output=True, check=True)
+
+    def test_python_bom_unicode_columns_and_normalized_binding_collision(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        file = Path("calc.py")
+        src = "\ufeff# 🚀\r\ndef total(): return 42\r\ndef fi(): return 1\r\nassert total() + fi() == 43\r\n"
+        file.write_bytes(src.encode("utf-8"))
+        self.assertEqual(self.payload("impact", "calc.py:2:5")["symbol"], "total")
+        denied = self.invoke("rename", "calc.py:2:5", "--to", "ﬁ", "--apply")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("NFKC", denied.stderr)
+        self.payload("rename", "calc.py:2:5", "--to", "value", "--apply")
+        self.assertEqual(file.read_bytes(), src.replace("total", "value").encode("utf-8"))
+        subprocess.run([sys.executable, "-B", str(file)], capture_output=True, check=True)

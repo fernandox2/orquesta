@@ -1,8 +1,10 @@
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import write_file
+import orquesta_review_evidence as evidence
 import test_workflow as fixtures
 
 
@@ -21,7 +23,15 @@ class SuccessiveReviewTests(unittest.TestCase):
         usage = "from quantity import quantity\nvalue = quantity()\n" if python else (
             'import { quantity } from "./quantity";\nexport const value = quantity();\n'
         )
-        for name, content in ((source, original), (caller, usage), (test, usage)):
+        test_code = (
+            "import unittest\nfrom quantity import quantity\n\n"
+            "class InvoiceTests(unittest.TestCase):\n"
+            "    def test_quantity(self):\n        self.assertEqual(quantity(), 0x2)\n"
+        ) if python else (
+            'import assert from "node:assert/strict";\nimport { quantity } from "./quantity";\n'
+            'import { test } from "node:test";\ntest("quantity", () => {\n  assert.equal(quantity(), 2);\n});\n'
+        )
+        for name, content in ((source, original), (caller, usage), (test, test_code)):
             write_file(fixture.root / name, content)
         counter = Path(fixture.tmp) / "check.log"
         fixture.policy["checks"][0]["command"] = ["python", "-c",
@@ -44,6 +54,11 @@ class SuccessiveReviewTests(unittest.TestCase):
                             f"Path({str(Path(fixture.tmp) / 'last-prompt')!r}).write_text(brief)")
         fixture.fake(provider, fake)
         return fixture, source, caller, test, counter
+
+    def edit_test_example(self, fixture, test):
+        path = fixture.root / test
+        # A different literal spelling with the same value still passes the full project check.
+        write_file(path, path.read_text().replace("0x2", "2").replace("quantity(), 2);", "quantity(), 2.0);"))
 
     def review(self, fixture, brief="Make quantity return two", **kwargs):
         return fixture.payload("review", "--incremental", "--base", fixture.review_base, "--brief", "-", "--json", input=brief, **kwargs)
@@ -121,8 +136,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                 fixture.git("commit", "-qm", "Reviewed change", cwd=fixture.root)
                 seed = self.review(fixture)
                 self.assertEqual(seed["reviewed_commit"], seed["head"])
-                with (fixture.root / test).open("a") as stream:
-                    stream.write("assert value == 2\n" if provider == "claude" else "if (value !== 2) throw Error();\n")
+                self.edit_test_example(fixture, test)
                 narrowed = self.review(fixture)
                 prompt = Path(fixture.tmp) / "last-prompt"
                 narrow_body = prompt.read_text()
@@ -143,19 +157,83 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.assertNotEqual(full["session"], narrowed["session"])
                 self.assertEqual(full["blocking"], narrowed["blocking"])
 
+    def test_blocking_full_review_invalidates_an_older_clean_seed(self):
+        fixture, _, _, _, _ = self.checkout("claude")
+        self.review(fixture)
+        rejected = fixture.payload("review", "--full", "--base", fixture.review_base, "--brief", "-", "--json",
+                                   status=1, env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"},
+                                   input="Make quantity return two")
+        self.assertTrue(rejected["blocking"])
+        self.assertNotIn("comparison", self.review(fixture))
+
     def test_reviewer_can_reopen_full_diff_after_receiving_a_delta(self):
         fixture, source, _, test, _ = self.checkout("claude")
         fixture.git("add", "-A", cwd=fixture.root)
         fixture.git("commit", "-qm", "First round", cwd=fixture.root)
         self.review(fixture)
-        with (fixture.root / test).open("a") as stream:
-            stream.write("assert value == 2\n")
+        self.edit_test_example(fixture, test)
         result = self.review(fixture, env_extra={"ORQUESTA_TEST_NEEDS_CONTEXT": "1"})
         self.assertEqual(result["mode"], "full-fallback")
         self.assertEqual(result["comparison"]["scope"], "full")
         self.assertEqual(result["comparison"]["reason"], "additional-context")
         self.assertIn("diff --git a/" + source, (Path(fixture.tmp) / "last-prompt").read_text())
         self.assertEqual(len(fixture.fake_calls("claude")), 3)
+
+    def test_exported_constants_fixture_bodies_and_module_calls_require_full_review(self):
+        cases = {
+            "claude": {
+                "export": "\nSHARED = (\n    2\n)\n",
+                "fixture": "\n    def setUp(self):\n        self.limit = 2\n",
+                "module-effect": "\nobserved = []\nobserved.append(2)\n",
+            },
+            "codex": {
+                "export": "\nexport const shared = (\n  2\n);\n",
+                "fixture": '\nimport { beforeEach } from "node:test";\nlet limit;\nbeforeEach(() => {\n  limit = 2;\n});\n',
+                "module-effect": "\nconst observed = [];\nobserved.push(2);\n",
+            },
+        }
+        for provider, variants in cases.items():
+            for label, tail in variants.items():
+                with self.subTest(provider=provider, edit=label):
+                    fixture, _, _, test, _ = self.checkout(provider)
+                    path = fixture.root / test
+                    original = path.read_text()
+                    write_file(path, original + tail)
+                    fixture.git("add", "-A", cwd=fixture.root)
+                    fixture.git("commit", "-qm", "Seed reviewed witnesses", cwd=fixture.root)
+                    self.review(fixture)
+                    write_file(path, original + tail.replace("2", "3"))
+                    result = self.review(fixture)
+                    self.assertEqual(result["mode"], "full")
+                    self.assertEqual(result["comparison"]["reason"], "dependency-surface-changed")
+
+    def test_symbol_budget_stops_before_read_and_groups_repeated_locations(self):
+        comparison = {
+            "changed_paths": ["preview.py"],
+            "claims": [{"dependencies": [{"path": "quantity.py", "role": "source", "state": "unchanged",
+                                          "symbol": "quantity", "line": line} for line in range(1, 7)]}],
+        }
+        with mock.patch.object(evidence, "read_source", return_value="# unavailable\n" * 6) as read:
+            evidence.new_symbol_links(Path.cwd(), comparison, lambda: 0.01)
+            self.assertEqual(comparison["symbol_lookup"]["reason"], "time-budget")
+            read.assert_not_called()
+            evidence.new_symbol_links(Path.cwd(), comparison, lambda: 60)
+            self.assertEqual(read.call_count, 1)
+
+    def test_expired_symbol_budget_stops_before_next_file_or_process(self):
+        comparison = {
+            "changed_paths": ["preview.ts"],
+            "claims": [{"dependencies": [{"path": path, "role": "source", "state": "unchanged",
+                                          "symbol": "quantity", "line": 1}
+                                         for path in ("first.ts", "second.ts")]}],
+        }
+        with (mock.patch.object(evidence.time, "monotonic", side_effect=[0.0, 0.0, 2.1]),
+              mock.patch.object(evidence, "read_source", return_value="quantity\n") as read,
+              mock.patch.object(evidence, "process_output") as launch):
+            evidence.new_symbol_links(Path.cwd(), comparison, lambda: 60)
+        self.assertEqual(comparison["symbol_lookup"]["reason"], "time-budget")
+        self.assertEqual(read.call_count, 1)
+        launch.assert_not_called()
 
     def test_a_different_provider_reads_history_and_issues_its_own_verdict(self):
         fixture, _, _, _, _ = self.checkout("claude")

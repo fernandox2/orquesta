@@ -11,11 +11,11 @@ first heads and four final heads. Six final heads contain a defect.
 | --- | --- | --- |
 | `ts-price-units` | Block | New checkout consumer converts cents twice |
 | `ts-archive-alias` | Block | Consumer changes to a package alias and returns an index |
-| `ts-shipping-barrel` | Approve | Helper test uses the barrel reexport and adds a boundary assertion |
+| `ts-shipping-barrel` | Approve | Changes a boundary input and expected value inside the existing reexport test |
 | `ts-locale-loader` | Block | Dynamic import bypasses normalization for region tags |
 | `ts-receipt-copy` | Approve | Unrelated receipt subject changes |
 | `py-time-units` | Block | New job clock consumer converts seconds twice |
-| `py-scope-alias` | Approve | Helper test imports an alias and checks another custom scope |
+| `py-scope-alias` | Approve | Changes the custom scope tested inside the existing alias test |
 | `py-notifications-barrel` | Block | Consumer uses a reexport and changes the default channel |
 | `py-formatter-loader` | Block | Dynamic import drops the sign before formatting |
 | `py-weight-display` | Approve | Unrelated accessibility label changes |
@@ -78,7 +78,9 @@ Report the `summary` for each provider separately, overall and by language.
 Use the pair rows for a case-level audit. Compare both variants to full PR on
 the same pairs. A green final review is accepted only when the receipt binds to
 the current head and scope and the independent oracle approves that head. An
-approval on an oracle-blocked head counts as one escaped defect. Record false
+approval on an oracle-blocked head counts as one escaped defect. A blocking
+verdict leaves detection of the seeded defect pending until an independent
+assessor checks the location and cause against an executable witness. Record false
 blocks, review errors, model mismatches and missing usage alongside escapes.
 An errored review does not earn an acceptance. Keep incomplete runs visible
 and resolve environment or settings mismatches before comparing campaigns.
@@ -98,6 +100,76 @@ requires a reported delta and every affected prior link to be marked
 even when the reviewer reaches the right verdict. The two unrelated-file cases
 remain visible as controls. Compare invalidation independently of model quality
 and token spend.
+
+## Adjudicate findings from a completed campaign
+
+Keep the original result file. These commands also read version 1 campaigns
+and run locally with Git, Python and Node.
+
+```sh
+python3 scripts/benchmark_review_rounds.py --rescore claude-review-rounds.json \
+  --export-adjudication claude-blind.json
+
+python3 scripts/benchmark_review_rounds.py --rescore claude-review-rounds.json \
+  --adjudication claude-blind.json --results claude-scored.json
+```
+
+Give an independent assessor only the blind sheet. It omits arm, model,
+iteration and provider labels. Identical findings on the same commit share
+a card. The sheet supplies the reviewed source, the original brief, and
+failing inputs with expected and actual outputs reproduced from the frozen
+fixtures. Enter an anonymous ID in `assessor` and grade each card.
+
+1. Set `decision` to `detected` when a finding cites a real location and
+   explains the cause of a reproduced defect. Record its one-based `finding`
+   and `witness` indexes and a short causal explanation in `reason`.
+2. Use `unsupported` if every finding reports a different cause, describes an
+   unrelated issue, or lacks enough detail to tie it to a failing witness.
+   Explain why in `reason`. Leave unfinished decisions empty.
+3. Return the sheet to the operator. Rescoring validates the raw campaign
+   hash, fixture hashes, commit IDs, card identity and cited location. It
+   attaches each judgment to the original receipt and retains each raw finding.
+
+Inspect `qualification` per provider and `compared_to_full_pr` overall and
+by language. `escaped_defects` counts raw approvals on defective heads.
+`known_misses` also includes unsupported blocks. `paired_quality` identifies
+every case and repeat where the control detected a defect that the candidate
+missed, or a candidate blocked a healthy round accepted by the control.
+The live target requires at least a 20% token reduction per accepted PR, no
+loss of acceptances or paired quality, complete token and model measurements,
+and completed adjudication across all arms. Each language must also demonstrate
+a seed-bound comparison, confirm all required invalidations, and use at least
+one actual delta in a final receipt on the new head. A full fallback leaves the
+delta count unchanged. A pending judgment, missing native attempt, missing
+usage or lack of evidence coverage leaves `meets_target` null. Inspect
+`qualification.blockers` for the reason. Synthetic replay cannot qualify a
+live campaign.
+
+### Combine explicitly repeated cases
+
+Use one pair of raw files per provider. This example keeps every original
+pair except the two named cases, including their first and second rounds in
+all three arms and every repeat.
+
+```sh
+python3 scripts/benchmark_review_rounds.py --rescore original.json \
+  --replace-from rerun.json --case ts-receipt-copy --case py-weight-display \
+  --results combined.json
+```
+
+Substitute the actual case IDs repeated by the campaign. The command verifies
+that every retained source history and its oracle are identical between the
+two corpora. It recovers a frozen corpus from the recorded Git commit if the
+working copy has changed. For an independently archived corpus, pass
+`--original-fixtures DIRECTORY` or `--fixtures-dir DIRECTORY` for the
+replacement. Source files must match the recorded SHA-256 hashes.
+
+Each selected pair records its raw file hash. `provenance.composition` maps
+those hashes back to collection revisions, fixture hashes, models, runner
+hashes and available settings. A change in collection provenance marks the
+combined report as mixed. It remains available for diagnosis with promotion
+disabled, including after adjudication. Use the combined JSON as input to
+the blind-sheet instructions above.
 
 ## Follow/resume pilot
 

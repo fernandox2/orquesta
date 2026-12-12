@@ -201,6 +201,17 @@ class WaitCiTests(OrquestaTestCase):
         self.assertIn("gh is not installed", stderr.getvalue())
         sleep.assert_not_called()
 
+    def test_diagnose_returns_the_first_failure_while_other_jobs_are_running(self):
+        self.fake("gh", """
+            print(json.dumps({"headRefOid":"abc", "url":"https://github.com/test/repo/pull/7",
+                              "statusCheckRollup":[{"name":"unit","conclusion":"FAILURE"},
+                                                   {"name":"integration","status":"IN_PROGRESS"}]}))
+            """)
+        result = self.wait_ci("--diagnose", minutes="0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("- unit", result.stdout)
+        self.assertEqual(self.queries(), ["view"])
+
     def test_usage_lists_exit_codes(self):
         result = self.run_orquesta("wait-ci", "--help")
         for code in ("0", "1", "2", "3"):

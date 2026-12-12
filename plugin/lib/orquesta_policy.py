@@ -431,6 +431,15 @@ def save_checks_cache(path, stored):
         pass
 
 
+def invalidate_cached_check(root, name, fingerprint):
+    path = checks_cache_file(root)
+    if path:
+        stored = load_checks_cache(path)
+        if stored.get(name, {}).get("fingerprint") == fingerprint:
+            del stored[name]
+            save_checks_cache(path, stored)
+
+
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
                  cache=False, failures=None):
     paths = current["paths"]

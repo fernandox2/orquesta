@@ -272,6 +272,7 @@ expects the named check to pass.
 
 ## Measuring the new workflow
 
+The JSON field `blocked_reviews` counts review invocations stopped before a model call, grouped by language and cause.
 The report includes tokens attributed to native turns and managed attempts.
 It labels incomplete usage, estimated API cost, billed cost when available,
 and observed changes in account quota windows. Account quota may cover

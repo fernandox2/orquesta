@@ -1,5 +1,6 @@
 """File and project-check witnesses for a second independent review."""
 
+import ast
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ MAX_CONTEXT_BYTES = 8192
 ROLES = ("source", "test", "consumer")
 CLAIM_INSTRUCTIONS = (
     ' Optionally report up to six specific claims examined in a "claims" array. Each has a short "statement" '
-    'and "dependencies": [{"role":"source|test|consumer","path":"relative/path","symbol":"optional name"}]. '
+    'and "dependencies": [{"role":"source|test|consumer","path":"relative/path","symbol":"name","line":1,"column":1}]. '
     'Link the actual files examined, including callers/tests where relevant. A claim or blocker may include '
     'a "check" (one supplied project check ID) and "input" (a concrete example as text). '
     'Blockers may also have dependencies. Cite only evidence available to you.'
@@ -84,6 +85,8 @@ def claim(raw, kind):
             location["symbol"] = link["symbol"]
         if type(link.get("line")) is int and link["line"] > 0:
             location["line"] = link["line"]
+            if type(link.get("column")) is int and link["column"] > 0:
+                location["column"] = link["column"]
         if location not in result["dependencies"]:
             if len(result["dependencies"]) >= MAX_LINKS:
                 return None
@@ -174,12 +177,7 @@ def compare(root, current, data, brief, previous, report, time_left):
         else:
             code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left())
             if code != 0:
-                cache_file = policy.checks_cache_file(root)
-                if cache_file:
-                    cache = policy.load_checks_cache(cache_file)
-                    if cache.get(name, {}).get("fingerprint") == current["fingerprint"]:
-                        del cache[name]
-                        policy.save_checks_cache(cache_file, cache)
+                policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
             witnesses[name] = "replayed"
     return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
@@ -211,36 +209,47 @@ def prompt(comparison):
 
 
 def summary(comparison):
-    changed = ", ".join(comparison["changed_paths"]) or "none recorded"
+    paths = comparison["changed_paths"]
+    changed = ", ".join(paths[:5]) or "none recorded"
+    if len(paths) > 5:
+        changed += f" (+{len(paths) - 5} more)"
     witnesses = ", ".join(f"{name} {state}" for name, state in comparison["witness_checks"].items()) or "none linked"
     affected = sum(claim["state"] != "dependencies-match" for claim in comparison["claims"])
     suffix = " (incomplete)" if comparison["partial"] or comparison["unavailable_paths"] else ""
-    return (f"Previous review ({comparison['previous_provider']}, {comparison['scope']}, {comparison['reason']})"
+    text = (f"Previous review ({comparison['previous_provider']}, {comparison['scope']}, {comparison['reason']})"
             f" · {affected}/{len(comparison['claims'])} claims with changed or unavailable evidence"
             f" · changed files: {changed}{suffix} · checks: {witnesses}")
+    lookup = comparison.get("symbol_lookup")
+    if lookup:
+        if lookup["status"] == "observed":
+            return text + f" · {lookup['reference_count']} static reference(s) in newly affected files"
+        return text + " · static relation unknown"
+    return text
 
 
 DYNAMIC = re.compile(r"\b(?:eval|exec|getattr|globals|__import__|import_module|require|import)\s*\(|\bReflect\.")
 IMPORT_OR_FIXTURE = re.compile(r"^\s*(?:from\s|import\s|export\s|@|(?:async\s+)?def\s+(?:setUp|tearDown))")
 
 
-def excerpt(root, link):
-    path = link["path"]
+def read_source(root, path, limit=MAX_FILE_BYTES):
     if Path(path).suffix.lower() not in (".py", ".ts", ".tsx", ".mts", ".cts"):
         return None
     try:
         file = root / path
-        if file.resolve() != file or not file.is_file():
+        if file.resolve() != file or not file.is_file() or file.stat().st_size > limit:
             return None
         with file.open("rb") as stream:
-            content = stream.read(MAX_FILE_BYTES + 1)
-        if len(content) > MAX_FILE_BYTES:
+            content = stream.read(limit + 1)
+        if len(content) > limit:
             return None
-        lines = content.decode("utf-8").splitlines()
-    except (OSError, UnicodeError):
+        source = content.decode("utf-8")
+    except (OSError, RuntimeError, UnicodeError):
         return None
-    if DYNAMIC.search(content.decode("utf-8")):
-        return None
+    return None if DYNAMIC.search(source) else source
+
+
+def excerpt(lines, link):
+    path = link["path"]
     line = link.get("line")
     if not line:
         symbol = link.get("symbol")
@@ -275,21 +284,37 @@ def new_symbol_links(root, comparison, time_left):
         return
     status = {"status": "unknown", "reason": "no-unchanged-symbol-location"}
     comparison["symbol_lookup"] = status
+    deadline = time.monotonic() + min(2.0, time_left() / 10)
+    by_path = {}
     for item in comparison["claims"]:
         for link in item["dependencies"]:
-            if (link["role"] != "source" or link["state"] != "unchanged" or not link.get("line")
-                    or not link.get("symbol") or not link["symbol"].isidentifier()):
-                continue
-            source = excerpt(root, link)
+            if (link["role"] == "source" and link["state"] == "unchanged" and link.get("line")
+                    and link.get("symbol") and link["symbol"].isidentifier()):
+                by_path.setdefault(link["path"], []).append((item, link))
+    for path, locations in by_path.items():
+        if deadline - time.monotonic() < 0.1:
+            status["reason"] = "time-budget"
+            return
+        content = read_source(root, path)
+        if not content:
+            continue
+        lines = content.splitlines()
+        for item, link in locations:
+            if deadline - time.monotonic() < 0.1:
+                status["reason"] = "time-budget"
+                return
+            source = excerpt(lines, link)
             if not source:
                 continue
             index = link["line"] - source["line"]
             text = source["text"].splitlines()[index]
             sites = list(re.finditer(r"\b" + re.escape(link["symbol"]) + r"\b", text))
+            if link.get("column"):
+                sites = [site for site in sites if site.start() <= link["column"] - 1 < site.end()]
             if len(sites) != 1:
                 continue
             # Keep the optional local lookup within the remaining review budget.
-            timeout = min(2.0, time_left() / 10)
+            timeout = deadline - time.monotonic()
             if timeout < 0.1:
                 status["reason"] = "time-budget"
                 return
@@ -318,6 +343,141 @@ def new_symbol_links(root, comparison, time_left):
                 "partial": bool(analysis.get("incomplete") or len(references) > MAX_LINKS),
             }
             return
+
+
+MAX_TEST_BYTES = 64 * 1024
+
+
+def python_test_shape(source):
+    """Keep all bytes except literal examples in a single, identifiable test."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    tests = []
+    imported = set()
+    unittest_module = False
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            unittest_module |= any(name.name == "unittest" and not name.asname for name in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.update(name.asname or name.name for name in node.names)
+        elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_") and not node.decorator_list:
+            tests.append(node)
+        elif (isinstance(node, ast.ClassDef) and unittest_module and not node.decorator_list
+              and not node.keywords and len(node.bases) == 1
+              and isinstance(node.bases[0], ast.Attribute) and node.bases[0].attr == "TestCase"
+              and isinstance(node.bases[0].value, ast.Name) and node.bases[0].value.id == "unittest"):
+            tests.extend(fn for fn in node.body if isinstance(fn, ast.FunctionDef)
+                         and fn.name.startswith("test") and not fn.decorator_list)
+        else:
+            return None
+    if len(tests) != 1:
+        return None
+
+    # AST columns are UTF-8 byte offsets. Preserve all other bytes, including
+    # comments, decorators, fixture bodies and executable module statements.
+    lines = [row.encode("utf-8") for row in source.split("\n")]
+    replacements = []
+    for statement in tests[0].body:
+        if (isinstance(statement, ast.Assert) and isinstance(statement.test, ast.Compare)
+                and len(statement.test.ops) == 1 and isinstance(statement.test.ops[0], ast.Eq)
+                and not statement.msg):
+            actual, expected = statement.test.left, statement.test.comparators[0]
+        elif (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+              and isinstance(statement.value.func, ast.Attribute) and statement.value.func.attr == "assertEqual"
+              and isinstance(statement.value.func.value, ast.Name) and statement.value.func.value.id == "self"
+              and not statement.value.keywords and len(statement.value.args) == 2):
+            actual, expected = statement.value.args
+        else:
+            continue
+        if (not isinstance(actual, ast.Call) or not isinstance(actual.func, ast.Name)
+                or actual.func.id not in imported or actual.keywords):
+            continue
+        for value in [*actual.args, expected]:
+            if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub):
+                value = value.operand
+            if (isinstance(value, ast.Constant) and type(value.value) in (str, int, float, bool)
+                    and value.lineno == value.end_lineno):
+                replacements.append((value.lineno - 1, value.col_offset, value.end_col_offset, type(value.value).__name__))
+    for row, start, end, kind in reversed(replacements):
+        lines[row] = lines[row][:start] + ("<" + kind + ">").encode() + lines[row][end:]
+    return b"\n".join(lines) if replacements else None
+
+
+# Accept a small, completely recognized node:test module when the project has
+# no compiler installed. Unknown syntax anywhere in the file gets full review.
+TS_IDENT = r"[A-Za-z_$][\w$]*"
+TS_STRING = r"""(?:"[^"\\\r\n]*"|'[^'\\\r\n]*')"""
+TS_LITERAL = rf"(?:-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?|true|false|{TS_STRING})"
+TS_HELPER_IMPORT = re.compile(
+    rf"""import[ \t]+\{{[ \t]*({TS_IDENT})(?:[ \t]+as[ \t]+({TS_IDENT}))?[ \t]*\}}[ \t]+from[ \t]+(["'])(\./[\w./-]+)\3;""",
+    re.ASCII,
+)
+TS_ASSERTION = re.compile(
+    rf"assert\.(?:equal|strictEqual)\([ \t]*({TS_IDENT})\([ \t]*({TS_LITERAL})?[ \t]*\),[ \t]*({TS_LITERAL})[ \t]*\);",
+    re.ASCII,
+)
+
+
+def typescript_test_shape(source):
+    helpers = set()
+    test_import = assert_import = False
+    phase = "imports"
+    result = []
+    count = 0
+    for raw in source.split("\n"):
+        line = raw.strip(" \t\r")
+        if len(raw) > 1024:
+            return None
+        if not line:
+            result.append(raw)
+            continue
+        if phase == "imports":
+            helper = TS_HELPER_IMPORT.fullmatch(line)
+            if re.fullmatch(r"""import[ \t]+\{[ \t]*test[ \t]*\}[ \t]+from[ \t]+(["'])node:test\1;""", line):
+                test_import = True
+            elif re.fullmatch(r"""import[ \t]+assert[ \t]+from[ \t]+(["'])node:assert/strict\1;""", line):
+                assert_import = True
+            elif helper and (helper[2] or helper[1]) not in ("test", "assert"):
+                helpers.add(helper[2] or helper[1])
+            elif test_import and assert_import and re.fullmatch(rf"test\({TS_STRING},[ \t]*\(\)[ \t]*=>[ \t]*\{{", line):
+                phase = "body"
+            else:
+                return None
+        elif phase == "body" and line == "});":
+            phase = "closed"
+        elif phase == "body":
+            assertion = TS_ASSERTION.fullmatch(line)
+            if not assertion or assertion[1] not in helpers:
+                return None
+            offset = len(raw) - len(raw.lstrip(" \t\r"))
+            for group in (3, 2):
+                if assertion[group] is not None:
+                    start, end = assertion.span(group)
+                    raw = raw[:offset + start] + "<literal>" + raw[offset + end:]
+            count += 1
+        else:
+            return None
+        result.append(raw)
+    return "\n".join(result) if count and phase == "closed" else None
+
+
+def validated_test_edit(root, path, commit, source):
+    blob = f"{commit}:{path}"
+    size = policy.git(root, "cat-file", "-s", blob, required=False)
+    if not size or int(size) > MAX_TEST_BYTES:
+        return False
+    before = policy.git(root, "cat-file", "blob", blob, required=False)
+    if not before:
+        return False
+    try:
+        before = before.decode("utf-8")
+    except UnicodeError:
+        return False
+    shape = python_test_shape if path.endswith(".py") else typescript_test_shape
+    old = shape(before)
+    return old is not None and old == shape(source)
 
 
 def commit_fingerprint(root, base, commit, data):
@@ -388,9 +548,15 @@ def delta_context(root, current, data, previous, comparison, report):
         return None, "dependency-surface-changed"
 
     excerpts = []
-    for dependencies in links.values():
+    for path, dependencies in links.items():
+        source = read_source(root, path, MAX_TEST_BYTES if path in altered else MAX_FILE_BYTES)
+        if not source:
+            return None, "witness-context-unavailable"
+        if path in altered and not validated_test_edit(root, path, commit, source):
+            return None, "dependency-surface-changed"
+        lines = source.splitlines()
         for link in dependencies:
-            section = excerpt(root, link)
+            section = excerpt(lines, link)
             if not section:
                 return None, "witness-context-unavailable"
             if link["state"] == "unchanged" and section not in excerpts:

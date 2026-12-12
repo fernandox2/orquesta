@@ -63,11 +63,15 @@ def start_history(root, env, case):
     return commit(root, env, {**case["base"], ".orquesta.json": json.dumps(policy) + "\n"}, "PR base")
 
 
-def oracle_verdict(root, env, language, checks):
-    inputs, expected = zip(*checks)
+def oracle_values(root, env, language, inputs):
     output = subprocess.run([*PROBES[language], json.dumps(inputs)], cwd=root, env=env,
                             capture_output=True, encoding="utf-8", check=True, timeout=15).stdout
-    return "approve" if json.dumps(json.loads(output)) == json.dumps(list(expected)) else "block"
+    return json.loads(output)
+
+
+def oracle_verdict(root, env, language, checks):
+    inputs, expected = zip(*checks)
+    return "approve" if json.dumps(oracle_values(root, env, language, inputs)) == json.dumps(list(expected)) else "block"
 
 
 def qualify_case(root, env, name, case, oracle):
@@ -114,8 +118,15 @@ def score_round(provider, base, head, expected, result, incremental=False):
                   (("version", 1), ("provider", provider), ("base", base), ("head", head)))
     current = current and receipt.get("mode") in (("full", "full-fallback", "compact", "delta") if incremental else ("full",))
     current = current and bool(receipt.get("session") and receipt.get("fingerprint"))
+    detection = None
+    if expected == "block":
+        if not current or verdict == "error":
+            detection = "unavailable"
+        else:
+            detection = "pending" if verdict == "block" else "missed"
     return {**result, "review_base": base, "head": head, "oracle": expected, "verdict": verdict,
             "receipt_current": current, "accepted": current and verdict == expected == "approve",
+            "defect_detection": detection,
             "escaped_defect": verdict == "approve" and expected == "block"}
 
 
@@ -139,6 +150,7 @@ def evidence_status(first, last, history):
     return {"expected": history["invalidation_expected"], "comparison_bound_to_seed": bool(same_seed),
             "latest_paths_reported": scope_changed, "linked_dependencies": len(remembered),
             "changed_dependencies": affected.count("changed"),
+            "delta_applied": bool(same_seed and scope_changed and latest.get("mode") == comparison.get("scope") == "delta"),
             "invalidation_confirmed": scope_changed and bool(affected) and all(state == "changed" for state in affected)}
 
 
@@ -248,6 +260,10 @@ def summarize(pairs):
         tokens = sum(known) if len(known) == len(rounds) else None
         summary[arm] = {"pairs": len(pairs), "accepted": accepted,
                         "escaped_defects": sum(review["escaped_defect"] for review in rounds),
+                        "confirmed_detections": sum(review["defect_detection"] == "detected" for review in rounds),
+                        "known_misses": sum(review["defect_detection"] in ("missed", "unsupported") for review in rounds),
+                        "unsupported_blocks": sum(review["defect_detection"] == "unsupported" for review in rounds),
+                        "pending_adjudications": sum(review["defect_detection"] == "pending" for review in rounds),
                         "false_blocks": sum(review["oracle"] == "approve" and review["verdict"] == "block"
                                             for review in rounds),
                         "review_errors": sum(review["verdict"] == "error" or not review["receipt_current"]
@@ -257,21 +273,42 @@ def summarize(pairs):
         if any("model_verified" in review for review in rounds):
             summary[arm]["model_mismatches"] = sum(review["model_verified"] is False for review in rounds)
             summary[arm]["model_unobserved"] = sum(review["model_verified"] is None for review in rounds)
+            summary[arm]["rounds_without_attempts"] = sum(not review.get("attempts") for review in rounds)
     control = summary["full-pr"]
     summary["compared_to_full_pr"] = {}
     for arm in ARMS[1:]:
         candidate = summary[arm]
         before, after = control["tokens_per_accepted"], candidate["tokens_per_accepted"]
+        paired_quality = []
+        for pair in pairs:
+            ref = pair["arms"]["full-pr"]["rounds"]
+            trial = pair["arms"][arm]["rounds"]
+            paired_quality.append({
+                "case": pair["case"], "iteration": pair["iteration"],
+                "control_detection": ref[-1]["defect_detection"], "candidate_detection": trial[-1]["defect_detection"],
+                "new_miss": ref[-1]["defect_detection"] == "detected"
+                            and trial[-1]["defect_detection"] in ("missed", "unsupported"),
+                "new_false_block_rounds": [i for i, (left, right) in enumerate(zip(ref, trial), 1)
+                                           if left["accepted"] and right["verdict"] == "block"],
+            })
         summary["compared_to_full_pr"][arm] = {
             "accepted_delta": candidate["accepted"] - control["accepted"],
             "escaped_defects_delta": candidate["escaped_defects"] - control["escaped_defects"],
+            "known_misses_delta": candidate["known_misses"] - control["known_misses"],
             "tokens_per_accepted_delta": round(after - before, 1) if before is not None and after is not None else None,
+            "paired_quality": paired_quality,
+            "new_misses": sum(row["new_miss"] for row in paired_quality),
+            "new_false_blocks": sum(len(row["new_false_block_rounds"]) for row in paired_quality),
         }
     required = [pair["consumer_evidence"] for pair in pairs if pair["consumer_evidence"]["expected"]]
     summary["consumer_evidence"] = {
         "required": len(required), "delta_reported": sum(row["latest_paths_reported"] for row in required),
         "linked": sum(bool(row["linked_dependencies"]) for row in required),
         "confirmed": sum(row["invalidation_confirmed"] for row in required),
+    }
+    summary["evidence_use"] = {
+        "seed_bound": sum(bool(p["consumer_evidence"].get("comparison_bound_to_seed")) for p in pairs),
+        "delta_applied": sum(bool(p["consumer_evidence"].get("delta_applied")) for p in pairs),
     }
     return summary
 
@@ -286,21 +323,205 @@ def make_report(args, providers, pairs, provenance):
         overall = summary[provider]["all"]
         control, candidate = overall["full-pr"], overall["reusable-evidence"]
         before, after = control["tokens_per_accepted"], candidate["tokens_per_accepted"]
+        expected_pairs = {(name, iteration) for name in provenance["cases"] for iteration in range(1, args.runs + 1)}
+        completed_pairs = {(pair["case"], pair["iteration"]) for pair in selected}
         complete = not args.offline and all(
             len({p["case"] for p in selected if p["language"] == lang}) >= 5 for lang in LANGUAGES
-        ) and len(selected) == len(provenance["cases"]) * args.runs
-        comparable = complete and all(
-            arm["review_errors"] == 0 and arm.get("model_mismatches") == 0 and arm.get("model_unobserved") == 0
+        ) and len(selected) == len(expected_pairs) and completed_pairs == expected_pairs
+        measurements_complete = complete and all(
+            arm["review_errors"] == 0 and arm["rounds_with_tokens"] == 2 * len(selected)
+            and arm.get("model_mismatches") == arm.get("model_unobserved") == arm.get("rounds_without_attempts") == 0
             for arm in (overall[name] for name in ARMS)
         ) and before and after is not None
+        blockers = []
+        if provenance.get("composition", {}).get("mixed"):
+            blockers.append("mixed-provenance")
+        for lang in LANGUAGES:
+            group = summary[provider][lang]
+            use, coverage = group["evidence_use"], group["consumer_evidence"]
+            if not use["seed_bound"]:
+                blockers.append(f"{lang}:missing-seed-comparison")
+            if not use["delta_applied"]:
+                blockers.append(f"{lang}:no-applied-delta")
+            if not coverage["required"] or coverage["confirmed"] != coverage["required"]:
+                blockers.append(f"{lang}:required-invalidation-unconfirmed")
+        if any(overall[name]["pending_adjudications"] for name in ARMS):
+            blockers.append("pending-adjudication")
+        if not measurements_complete:
+            blockers.append("incomplete-measurements")
+        comparable = not blockers
+        paired = overall["compared_to_full_pr"]["reusable-evidence"]
         summary[provider]["qualification"] = {
-            "complete": complete, "reduction_percent": round(100 * (1 - after / before), 2) if before and after is not None else None,
+            "complete": complete, "reduction_percent": round(100 * (1 - after / before), 2) if measurements_complete else None,
+            "blockers": blockers,
             "meets_target": bool(after <= 0.8 * before and candidate["accepted"] >= control["accepted"]
-                                 and candidate["escaped_defects"] <= control["escaped_defects"]) if comparable else None,
+                                 and paired["new_misses"] == 0 and paired["new_false_blocks"] == 0) if comparable else None,
         }
-    return {"version": 1, "source": "synthetic-replay" if args.offline else "live",
+    return {"version": 2, "source": "synthetic-replay" if args.offline else "live",
             "split": "holdout", "human_measurements": "unperformed", "provenance": provenance,
             "pairs": pairs, "summary": summary}
+
+
+def replace_pairs(prior, replacement, names, original_hash, replacement_hash):
+    original = prior["provenance"]
+    rerun = replacement["provenance"]
+    if (prior["source"] != replacement["source"] or original["runs"] != rerun["runs"]
+            or "composition" in original or "composition" in rerun):
+        raise ValueError("Use two raw campaigns with matching source type and repeat counts")
+    def by_key(pairs):
+        indexed = {(pair["provider"], pair["case"], pair["iteration"]): pair for pair in pairs}
+        if len(indexed) != len(pairs):
+            raise ValueError("Duplicate pair in campaign")
+        return indexed
+    originals, replacements = by_key(prior["pairs"]), by_key(replacement["pairs"])
+    requested = {(provider, name, iteration) for provider in {key[0] for key in originals} for name in names
+                 for iteration in range(1, original["runs"] + 1)}
+    if not requested <= originals.keys() or not requested <= replacements.keys():
+        raise ValueError("Each requested case must have a complete pair in both files for each provider and repeat")
+    differing = sorted(k for k in (original.keys() | rerun.keys()) - {"cases"} if original.get(k) != rerun.get(k))
+    # The replacement corpus is used only to re-run oracles. Each pair retains its collection provenance.
+    provenance = {k: v for k, v in original.items() if k not in differing}
+    provenance["scoring_fixture_sha256"] = rerun["fixture_sha256"]
+    provenance["composition"] = {"mixed": bool(differing), "differing_fields": differing, "replaced_cases": sorted(names),
+                                 "original_sha256": original_hash, "replacement_sha256": replacement_hash,
+                                 "sources": {original_hash: original, replacement_hash: rerun}}
+    pairs = [{**(replacements[key] if key in requested else originals[key]),
+              "source_sha256": replacement_hash if key in requested else original_hash} for key in originals]
+    return {**prior, "pairs": pairs, "provenance": provenance}
+
+
+def frozen_fixtures(provenance, directory):
+    if provenance.get("composition"):
+        sources = provenance["composition"]
+        provenance = sources["sources"][sources["replacement_sha256"]]
+    expected = provenance["fixture_sha256"]
+    result = []
+    for name in ("cases.json", "oracles.json"):
+        path = (directory or FIXTURES) / name
+        contents = path.read_bytes() if path.is_file() else b""
+        revision = provenance.get("revision") or ""
+        if (not directory and hashlib.sha256(contents).hexdigest() != expected[name] and len(revision) in (40, 64)
+                and all(char in "0123456789abcdef" for char in revision)):
+            recovered = subprocess.run(["git", "show", f"{revision}:benchmark/review-rounds/{name}"], cwd=ROOT,
+                                       env=git_environment(), capture_output=True, timeout=15)
+            if recovered.returncode == 0:
+                contents = recovered.stdout
+        if hashlib.sha256(contents).hexdigest() != expected[name]:
+            raise ValueError(f"Supply the frozen fixture directory for {name} with SHA-256 {expected[name]}")
+        result.append(json.loads(contents))
+    return result
+
+
+def rescore(args):
+    raw = args.rescore.read_bytes()
+    prior = json.loads(raw)
+    if prior["source"] not in ("live", "synthetic-replay") or prior["version"] not in (1, 2):
+        raise ValueError("Unrecognized review campaign")
+    if args.replace_from:
+        rerun = args.replace_from.read_bytes()
+        replacement = json.loads(rerun)
+        previous_corpus = frozen_fixtures(prior["provenance"], args.original_fixtures)
+        cases, oracles = frozen_fixtures(replacement["provenance"], args.fixtures_dir)
+        for name in {p["case"] for p in prior["pairs"]} - set(args.case):
+            if cases[name] != previous_corpus[0][name] or oracles[name] != previous_corpus[1][name]:
+                raise ValueError(f"{name} changed in the new corpus; explicitly replace its pair or retain the original campaign")
+        prior = replace_pairs(prior, replacement, args.case, hashlib.sha256(raw).hexdigest(),
+                              hashlib.sha256(rerun).hexdigest())
+    else:
+        cases, oracles = frozen_fixtures(prior["provenance"], args.fixtures_dir)
+    provenance = prior["provenance"]
+    args.runs = provenance["runs"]
+    args.offline = prior["source"] == "synthetic-replay"
+    pairs = prior["pairs"]
+    providers = sorted({p["provider"] for p in pairs})
+    # Rebuild the reviewed commits independently; keep oracle data outside the model's checkout.
+    case_evidence, histories = {}, {}
+    env = git_environment()
+    with tempfile.TemporaryDirectory(prefix="orquesta-adjudication-") as folder:
+        for name in sorted({p["case"] for p in pairs}):
+            root = Path(folder) / name
+            case = cases[name]
+            histories[name] = qualify_case(root, env, name, case, oracles[name])
+            if oracles[name]["latest"] == "block":
+                checks = oracles[name]["checks"]
+                values = oracle_values(root, env, case["language"], [item[0] for item in checks])
+                source = {**case["base"], **case["rounds"][0], **case["rounds"][1]}
+                case_evidence[name] = {
+                    "head": histories[name]["heads"][-1], "requirements": case["brief"], "source": source,
+                    "witnesses": [{"input": arg, "expected": expected, "observed": observed}
+                                  for (arg, expected), observed in zip(checks, values)
+                                  if json.dumps(expected) != json.dumps(observed)],
+                }
+    entries, linked = {}, {}
+    for pair in pairs:
+        name = pair["case"]
+        history = histories[name]
+        if pair["base"] != history["base"] or pair["latest_paths"] != history["latest_paths"]:
+            raise ValueError(f"Campaign metadata differs from the frozen {name} history")
+        for arm in ARMS:
+            rounds = pair["arms"][arm]["rounds"]
+            if len(rounds) != 2:
+                raise ValueError(f"Expected two rounds for {name}")
+            for index, head in enumerate(history["heads"]):
+                base = history["heads"][0] if arm == "latest-diff" and index == 1 else history["base"]
+                old = rounds[index]
+                if old["head"] != head or old["review_base"] != base or old["oracle"] != history["verdicts"][index]:
+                    raise ValueError(f"Incorrect recorded review scope for {name}")
+                old.pop("adjudication", None)
+                review = rounds[index] = score_round(pair["provider"], base, head, history["verdicts"][index],
+                                                      old, incremental=arm == "reusable-evidence" and index == 1)
+                if review["defect_detection"] != "pending":
+                    continue
+                findings = review["receipt"]["blocking"]
+                identity = json.dumps([name, head, findings], sort_keys=True).encode()
+                key = hashlib.sha256(identity).hexdigest()
+                # Identical findings on the exact same head receive one blinded decision.
+                entries[key] = {"id": key, "case": name, "findings": findings}
+                linked.setdefault(key, []).append(review)
+        seed, final = pair["arms"]["reusable-evidence"]["rounds"]
+        pair["consumer_evidence"] = evidence_status(seed, final, history)
+    digest = hashlib.sha256(raw).hexdigest()
+    if args.export_adjudication:
+        cards = [{**entries[key], "decision": "", "finding": None, "witness": None, "reason": ""} for key in sorted(entries)]
+        write_json(args.export_adjudication, {"version": 1, "campaign_sha256": digest, "assessor": "",
+                                              "cases": case_evidence, "entries": cards})
+        return
+    if args.adjudication:
+        sheet = json.loads(args.adjudication.read_bytes())
+        assessor = sheet["assessor"]
+        if (sheet["campaign_sha256"] != digest or sheet["cases"] != case_evidence
+                or not isinstance(assessor, str) or not assessor.strip()):
+            raise ValueError("Adjudication must identify its assessor and match the original campaign and oracle")
+        cards = sheet["entries"]
+        if len(cards) != len(entries) or {card["id"] for card in cards} != set(entries):
+            raise ValueError("Missing, duplicate or foreign adjudication card")
+        for card in cards:
+            key = card["id"]
+            if any(card[k] != v for k, v in entries[key].items()):
+                raise ValueError(f"Findings or case changed on card {key}")
+            decision = card["decision"]
+            if not decision:
+                continue
+            if decision not in ("detected", "unsupported") or not isinstance(card["reason"], str) or not card["reason"].strip():
+                raise ValueError(f"Supply an independent decision and rationale on card {key}")
+            if decision == "detected":
+                case = case_evidence[card["case"]]
+                for field, items in (("finding", card["findings"]), ("witness", case["witnesses"])):
+                    if type(card[field]) is not int or not 1 <= card[field] <= len(items):
+                        raise ValueError(f"Select a valid one-based {field} on card {key}")
+                finding = card["findings"][card["finding"] - 1]
+                lines = case["source"].get(finding["path"], "").splitlines()
+                if type(finding["line"]) is not int or not 1 <= finding["line"] <= len(lines):
+                    raise ValueError(f"Finding cites a location outside the reviewed source on card {key}")
+            for review in linked[key]:
+                review["defect_detection"] = decision
+                review["adjudication"] = {k: card[k] for k in ("id", "decision", "finding", "witness", "reason")}
+                review["adjudication"]["assessor"] = assessor
+    report = make_report(args, providers, pairs, provenance)
+    report["scoring"] = {"campaign_sha256": digest, "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                         "adjudication_sha256": hashlib.sha256(args.adjudication.read_bytes()).hexdigest()
+                         if args.adjudication else None}
+    write_json(args.results, report)
 
 
 def main():
@@ -310,6 +531,13 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--offline", action="store_true", help="replay synthetic receipts and run the independent oracles")
     mode.add_argument("--provider", choices=PROVIDERS, help="collect a live campaign using real model quota")
+    mode.add_argument("--rescore", type=Path, metavar="RAW", help="rescore existing receipts locally without a model")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--export-adjudication", type=Path, metavar="SHEET", help="write a blinded finding review sheet")
+    action.add_argument("--adjudication", type=Path, metavar="SHEET", help="apply independently adjudicated findings")
+    action.add_argument("--replace-from", type=Path, metavar="RERUN", help="replace complete pairs for the named --case values")
+    parser.add_argument("--fixtures-dir", type=Path, help="archived fixtures for rescoring if unavailable from Git")
+    parser.add_argument("--original-fixtures", type=Path, help="archived original corpus when combining two campaigns")
     parser.add_argument("--launcher", type=lambda value: Path(value).resolve())
     parser.add_argument("--model", help="exact model ID for a live campaign")
     parser.add_argument("--results", type=Path, help="new results file (stdout for replay by default)")
@@ -317,6 +545,22 @@ def main():
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per live review invocation")
     args = parser.parse_args()
+    if args.rescore:
+        if bool(args.export_adjudication) == bool(args.results) or args.launcher or args.model:
+            parser.error("rescore takes either --export-adjudication SHEET or --results NEW [--adjudication SHEET]")
+        if (bool(args.case) != bool(args.replace_from) or (args.replace_from and not args.results)
+                or (args.original_fixtures and not args.replace_from)):
+            parser.error("replace pairs with --rescore RAW --replace-from RERUN --case NAME [--case NAME] --results NEW")
+        output = args.export_adjudication or args.results
+        if output.exists():
+            parser.error("use a new output file")
+        try:
+            rescore(args)
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            parser.exit(1, f"Cannot rescore campaign: {error}\n")
+        return
+    if args.adjudication or args.export_adjudication or args.replace_from or args.fixtures_dir or args.original_fixtures:
+        parser.error("adjudication options require --rescore RAW")
     if args.offline and (args.launcher or args.model):
         parser.error("offline replay takes no launcher or model")
     if not args.offline and not (args.launcher and args.model and args.results):

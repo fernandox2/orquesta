@@ -106,6 +106,10 @@ def print_report(report, source=None):
         details = entry.get("detail") or ", ".join(entry.get("paths", []))
         state = "cached" if entry.get("cached") else entry["status"]
         print(f"  {entry['id']} {state}" + (f" · {details}" if details else ""))
+    comparison = (report.get("review") or {}).get("comparison")
+    if comparison:
+        from orquesta_review_evidence import summary
+        print(summary(comparison))
 
 
 def print_plan(decision, source):
@@ -230,6 +234,7 @@ def review_command(args, root, repo, base, data, attached):
         report = policy.check_change(root, current, data, risk, require_review=False,
                                      cache=checks_cache_enabled(args))
         if report["status"] != "pass":
+            ledger.record_blocked_review(task, report)
             blocked = []
             for item in report["checks"]:
                 if item["status"] != "pass":
@@ -339,6 +344,7 @@ def report_metrics(args):
         },
         "quota_window_observations": observations,
         "reviews": ledger.review_totals(rows), "tasks": rows,
+        "blocked_reviews": ledger.blocked_review_totals(provider.NAME, since),
     }
     if args.json:
         print_json(report)

@@ -2,16 +2,21 @@
 
 import argparse
 import ast
-import base64
+import codecs
 import hashlib
+import io
 import difflib
 import json
 import keyword
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import tokenize
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -55,15 +60,24 @@ def rope_report(root, request):
     try:
         import rope
         from rope.base import exceptions
+        from rope.base.fscommands import FileSystemCommands
         from rope.base.project import Project
         from rope.contrib.findit import find_definition, find_occurrences
         from rope.refactor.rename import Rename
-    except ImportError:
-        raise policy.WorkflowError("Rope is unavailable. Use a project Python environment with rope installed.")
+    except ImportError as exc:
+        raise policy.WorkflowError(f"Rope is unavailable in {sys.executable}: {exc}. Install the missing dependency in the project Python environment.") from exc
     name = request["to"]
     if name and (not name.isidentifier() or keyword.iskeyword(name)):
         raise policy.WorkflowError("Choose a valid Python identifier.")
-    project = Project(str(root), ropefolder=None)
+    if name and name != unicodedata.normalize("NFKC", name):
+        raise policy.WorkflowError("Choose a Python identifier in NFKC normal form to avoid a binding collision.")
+
+    class PythonSourceFiles(FileSystemCommands):
+        def read(self, path):
+            data = super().read(path)
+            return data[len(codecs.BOM_UTF8):] if data.startswith(codecs.BOM_UTF8) else data
+
+    project = Project(str(root), ropefolder=None, fscommands=PythonSourceFiles())
     try:
         resource = project.get_file(request["file"])
         source = resource.read()
@@ -101,8 +115,13 @@ def rope_report(root, request):
             if {change.resource.path: change.new_contents for change in planned.changes} != expected:
                 raise policy.WorkflowError("Rope requires edits beyond the validated references.")
         warnings = ["Rope found dynamically unresolved references."] if uncertain else []
-        for path in grouped(references):
-            line = dynamic_python_access(project.get_file(path).read(), path, symbol, True)
+        affected = set(grouped(references))
+        for path in request["files"]:
+            try:
+                line = dynamic_python_access(project.get_file(path).read(), path, symbol, path in affected)
+            except SyntaxError:
+                warnings.append(f"Cannot inspect runtime symbol lookups in {path}.")
+                continue
             if line:
                 warnings.append(f"Runtime name lookup at {path}:{line} needs manual review.")
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
@@ -178,21 +197,17 @@ def dynamic_python_access(text, path, symbol, affected):
             if isinstance(key, ast.Constant) and isinstance(key.value, str):
                 if key.value == symbol:
                     return node.lineno
-            elif affected or any(isinstance(part, ast.Constant) and isinstance(part.value, str)
-                                 and part.value and part.value in symbol for part in ast.walk(key)):
+            else:
                 return node.lineno
     return None
 
 
-def replace_file(path, content, mode):
-    fd, tmp = tempfile.mkstemp(prefix=".orquesta-rename-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+def write_blob(path, content, mode):
+    with path.open("xb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path.chmod(mode)
 
 
 @contextmanager
@@ -215,51 +230,130 @@ def rename_lock(path):
         yield
 
 
-def recover(root, journal, records=None):
-    if records is None:
-        records = json.loads(journal.read_text(encoding="utf-8"))
+def git_state(root):
+    head = policy.git_text(root, "rev-parse", "--verify", "HEAD", required=False)
+    index = hashlib.sha256(policy.git(root, "ls-files", "--stage", "-z")).hexdigest()
+    return {"head": head, "index": index}
+
+
+def matches(path, digest, mode):
+    return (not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) == mode
+            and hashlib.sha256(path.read_bytes()).hexdigest() == digest)
+
+
+def present(path):
+    return os.path.lexists(path)
+
+
+def link_exclusive(source, target):
+    # A regular rename/replace could discard a save made between our check and publication.
+    # link() atomically fails if an editor has already populated the destination.
+    if source.is_symlink():
+        os.symlink(os.readlink(source), target)
+    else:
+        os.link(source, target)
+
+
+def publish_source(target, original, prepared, published, before, mode):
+    # Capture the *actual* inode atomically, then check its content and permissions.
+    os.rename(target, original)
+    if not matches(original, hashlib.sha256(before).hexdigest(), mode):
+        raise policy.WorkflowError(f"A target changed before replacement: {target.name}")
+    link_exclusive(prepared, target)
+    published.touch()
+
+
+def recover_target(target, original, candidate, displaced, published, replacement, mode):
+    if not present(original):
+        return True  # This target was never moved.
+    if present(displaced) and not matches(displaced, replacement, mode):
+        if not present(target):
+            link_exclusive(displaced, target)
+        return False
+    if present(target) and not target.is_symlink() and not original.is_symlink() and target.samefile(original):
+        return True  # A prior recovery completed this target.
+    if present(target):
+        if present(displaced) or not matches(target, replacement, mode) or not target.samefile(candidate):
+            return False
+        # Recheck what we actually removed. A concurrent save at this point survives in Git.
+        os.rename(target, displaced)
+        if not matches(displaced, replacement, mode):
+            if not present(target):
+                link_exclusive(displaced, target)
+            return False
+    elif published.exists() and not present(displaced):
+        return False  # A user removed the published target.
+    link_exclusive(original, target)
+    return True
+
+
+def recover(root, journal):
+    transaction = json.loads(journal.read_text(encoding="utf-8"))
+    if not isinstance(transaction, dict) or transaction.get("version") != 2:
+        raise policy.WorkflowError(f"Earlier rename recovery needs manual inspection. Original copies are in {journal}.")
+    directory = transaction["directory"]
+    if not isinstance(directory, str) or not re.fullmatch(r"rename-[A-Za-z0-9_-]+", directory):
+        raise policy.WorkflowError(f"Invalid rename recovery directory in {journal}.")
+    storage = journal.parent / directory
+    if storage.resolve() != storage or not storage.is_dir():
+        raise policy.WorkflowError(f"Inspect the missing or moved rename recovery directory for {journal}.")
+    if transaction["git"] != git_state(root):
+        raise policy.WorkflowError(f"HEAD or the Git index changed. Inspect the private recovery copies in {storage}.")
     preserved = []
-    for record in reversed(records):
-        path = root / record["path"]
-        original = base64.b64decode(record["original"], validate=True)
+    for i, record in reversed(list(enumerate(transaction["targets"]))):
         relative = Path(record["path"])
+        path = root / relative
         if (relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts
-                or relative.suffix not in JS_EXTENSIONS | {".py"} or root not in path.resolve().parents
-                or path.resolve() != path or not path.is_file()):
+                or relative.suffix not in JS_EXTENSIONS | {".py"} or path.parent.resolve() != path.parent):
             preserved.append(record["path"])
             continue
-        current = path.read_bytes()
-        if current == original:
-            continue
-        if hashlib.sha256(current).hexdigest() == record["replacement"]:
-            replace_file(path, original, record["mode"])
-        else:
+        try:
+            restored = recover_target(path, storage / f"{i}.before", storage / f"{i}.new", storage / f"{i}.rollback",
+                                      storage / f"{i}.published", record["replacement"], record["mode"])
+        except OSError:
+            restored = False
+        if not restored:
             preserved.append(record["path"])
     if preserved:
         raise policy.WorkflowError("Concurrent edits preserved in " + ", ".join(preserved)
-                                   + f". Original copies are in the private recovery file {journal}.")
+                                   + f". Inspect private recovery copies in {storage} and journal {journal}.")
     journal.unlink()
+    shutil.rmtree(storage)
 
 
 def write_changes(root, edits, journal):
-    # The per-worktree journal is atomically written with user-only permissions outside the working tree.
-    # Each replacement is atomic on its own filesystem. A subsequent apply recovers a killed process.
-    records = [{"path": path, "original": base64.b64encode(before).decode("ascii"),
-                "replacement": hashlib.sha256(after).hexdigest(), "mode": mode}
-               for path, before, after, mode in edits]
-    policy.write_json(journal, records)
-    attempted = 0
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    storage = Path(tempfile.mkdtemp(prefix="rename-", dir=journal.parent))
+    records = [{"path": path, "replacement": hashlib.sha256(after).hexdigest(), "mode": mode}
+               for path, _, after, mode in edits]
+    transaction = {"version": 2, "directory": storage.name, "git": git_state(root), "targets": records}
     try:
-        for path, before, after, mode in edits:
+        for i, (path, _, after, mode) in enumerate(edits):
+            if (root / path).stat().st_dev != storage.stat().st_dev:
+                raise policy.WorkflowError("Rename requires project sources and their private Git recovery directory on the same filesystem.")
+            write_blob(storage / f"{i}.new", after, mode)
+        policy.write_json(journal, transaction)
+        for i, (path, before, _, mode) in enumerate(edits):
             target = root / path
-            if target.resolve() != target or target.read_bytes() != before:
-                raise policy.WorkflowError("A target changed before replacement: " + path)
-            attempted += 1
-            replace_file(target, after, mode)
+            if target.resolve() != target:
+                raise policy.WorkflowError(f"A target changed before publication: {path}")
+            publish_source(target, storage / f"{i}.before", storage / f"{i}.new",
+                           storage / f"{i}.published", before, mode)
+        # A pre-existing open descriptor may have changed the displaced inode during publication.
+        for i, (path, before, after, mode) in enumerate(edits):
+            if (not matches(storage / f"{i}.before", hashlib.sha256(before).hexdigest(), mode) or
+                    not matches(root / path, hashlib.sha256(after).hexdigest(), mode)):
+                raise policy.WorkflowError(f"A target changed during publication: {path}")
+        if transaction["git"] != git_state(root):
+            raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
         journal.unlink()
     except BaseException:
-        recover(root, journal, records[:attempted])
+        if journal.exists():
+            recover(root, journal)
+        else:
+            shutil.rmtree(storage)
         raise
+    shutil.rmtree(storage)
 
 
 def analyze(command, args):
@@ -289,7 +383,7 @@ def analyze(command, args):
                     recover(root, journal)
     stamps = {p: file_stamp(root / p) for p in paths} if apply else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
-                                  "to": new_name, "files": paths}, python)
+                                  "to": new_name, "files": paths, "impact": command == "impact"}, python)
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
     if not refs or not set(r["path"] for r in refs) <= set(paths):
@@ -310,8 +404,16 @@ def analyze(command, args):
     old_word = re.compile(r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])")
     for p in paths:
         data = (root / p).read_bytes()
+        if python:
+            try:
+                encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+                codec = codecs.lookup(encoding).name
+            except (SyntaxError, LookupError) as exc:
+                raise policy.WorkflowError(f"Cannot determine the Python source encoding of {p}: {exc}") from exc
+            if codec not in ("utf-8", "utf-8-sig"):
+                raise policy.WorkflowError(f"Rename requires UTF-8 Python sources. {p} declares {encoding}.")
         text = data.decode("utf-8-sig")
-        if (p in by_file or report.get("global_scope")) and collision.search(text):
+        if (p in by_file or report.get("global_scope")) and collision.search(unicodedata.normalize("NFKC", text) if python else text):
             report["incomplete"] = True
             report["warnings"].append(f"The new name already occurs in {p}. Check for scope collisions.")
         if p in by_file:
@@ -320,16 +422,6 @@ def analyze(command, args):
             patches.append(unified(p, bom + text, bom + after))
             if apply:
                 edits.append((p, data, (bom + after).encode("utf-8"), stamps[p][3] & 0o7777))
-        if python and p not in by_file:
-            try:
-                dynamic = dynamic_python_access(text, p, symbol, False)
-            except SyntaxError:
-                dynamic = None
-                report["incomplete"] = True
-                report["warnings"].append(f"Cannot inspect runtime symbol lookups in {p}.")
-            if dynamic:
-                report["incomplete"] = True
-                report["warnings"].append(f"Runtime name lookup at {p}:{dynamic} needs manual review.")
         resolved = {(ref["line"], ref["column"]) for ref in by_file.get(p, [])}
         for i, source in enumerate(text.splitlines(), 1):
             for match in old_word.finditer(source):
@@ -375,7 +467,10 @@ def main(command, argv):
         print(f"{result['symbol']} · {result['engine']} {result['version']} · {result['status']}")
         print(result["scope"])
         for ref in result["references"]:
-            print(f"{ref['path']}:{ref['line']}:{ref['column']} {ref.get('kind', 'reference')}")
+            label = ref.get("kind", "reference")
+            if ref.get("rename_edit") is False:
+                label += f" (usage via {ref['spelling']})"
+            print(f"{ref['path']}:{ref['line']}:{ref['column']} {label}")
         if result["tests"]:
             print("Test files referencing this symbol: " + ", ".join(result["tests"]))
         for warning in result["warnings"]:
