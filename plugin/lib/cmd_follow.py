@@ -18,8 +18,8 @@ from orquesta_platform import pid_alive
 from orquesta_policy import git_path, repo_root, WorkflowError
 
 
-PR_FIELDS = "number,url,headRefOid,state,isDraft"
-FIELDS = PR_FIELDS + ",reviewDecision,mergeStateStatus,statusCheckRollup,updatedAt"
+PR_FIELDS = "number,url,headRefOid,state,isDraft,updatedAt"
+FIELDS = PR_FIELDS + ",reviewDecision,mergeStateStatus,statusCheckRollup"
 TERMINAL = ("CLOSED", "MERGED")
 FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 PENDING = {"EXPECTED", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
@@ -170,8 +170,6 @@ def observe(pr, confirm_approval=False):
         except GhFalla as error:
             # Review or check permissions may be narrower than access to the PR itself.
             record = ejecutar_gh(["pr", "view", pr, "--json", PR_FIELDS], timeout=20)
-            if record.get("state") not in TERMINAL:
-                raise error
             details_error = str(error)
         url, head, number = record["url"], record["headRefOid"], record["number"]
         if (not pr_url(url) or not isinstance(number, int) or int(url.rstrip("/").rsplit("/", 1)[1]) != number
@@ -182,7 +180,8 @@ def observe(pr, confirm_approval=False):
         if (pr.isdigit() and int(pr) != number) or (pr_url(pr) and pr.rstrip("/").lower() != url.rstrip("/").lower()):
             raise ValueError("GitHub returned a different PR")
         checks, retired = [], []
-        checks_unreadable = False
+        identity_only = details_error is not None
+        checks_unreadable = identity_only
         review, merge = None, None
         if details_error is None:
             review, merge = record["reviewDecision"] or "", record["mergeStateStatus"]
@@ -199,6 +198,10 @@ def observe(pr, confirm_approval=False):
                 checks_unreadable = True
                 details_error = str(error)
         evidence = {"checks_complete": details_error is None}
+        if identity_only:
+            if not record.get("updatedAt"):
+                raise ValueError("missing update time in PR identity response")
+            evidence.update(identity_only=True, reviews_complete=False, reviews_error=details_error)
         if checks_unreadable:
             evidence["checks_unreadable"] = True
         if details_error is not None:
@@ -273,9 +276,9 @@ def differences(previous, current):
     if previous["sha"] != current["sha"]:
         changes.append(f"New head {current['sha'][:12]} replaces {previous['sha'][:12]}; previous checks belong to the old head")
     for key in ("state", "review", "merge", "draft"):
-        if previous[key] != current[key]:
+        if current[key] is not None and previous[key] != current[key]:
             changes.append(f"{key}: {previous[key] or 'unset'} → {current[key] or 'unset'}")
-    if previous.get("head_review") != current.get("head_review"):
+    if current.get("reviews_complete") is not False and previous.get("head_review") != current.get("head_review"):
         changes.append("Review evidence for the observed head changed")
     if previous.get("checks_complete", True) != current.get("checks_complete", True):
         changes.append("Check history is complete" if current.get("checks_complete", True) else "Check history is incomplete")
@@ -320,21 +323,55 @@ def select(db, ref):
     return row
 
 
-def exclude_retired_jobs(saved, current):
-    # A later restricted credential may still see a superseded failure in the
-    # rollup. Retain only evidence tied to this exact head, across SQLite reads.
-    if saved["sha"] != current["sha"] or not saved.get("retired_action_job_ids"):
+def verified_action_jobs(snapshot):
+    """Group corroborated job IDs by workflow run and job name on this PR."""
+    groups = {}
+    for run, name, job, state in snapshot.get("historical_action_jobs", []):
+        groups.setdefault((run, name), {})[job] = state
+    observed = {}
+    for check in snapshot["checks"]:
+        if check.get("attempt_evidence") not in ("history", "latest"):
+            continue
+        job = action_job(snapshot["url"], check.get("link"))
+        if job:
+            observed.setdefault((job[-2], check["name"]), {})[job[-1]] = check["state"]
+    groups.update(observed)
+    return groups
+
+
+def reconcile_action_jobs(saved, current):
+    if saved["sha"] != current["sha"]:
         return current
-    retired = set(saved["retired_action_job_ids"]) | set(current.get("retired_action_job_ids", ()))
+    retired = set(saved.get("retired_action_job_ids", [])) | set(current.get("retired_action_job_ids", []))
+    partial = not current.get("checks_complete", True)
+    if not retired and not partial:
+        return current
+    previous_jobs = verified_action_jobs(saved) if partial else {}
+    result = dict(current)
+    if retired:
+        result["retired_action_job_ids"] = sorted(retired)
+    if previous_jobs:
+        # Keep earlier identities for comparison without presenting old checks as current.
+        known = verified_action_jobs(current)
+        history = [[run, name, job, state] for (run, name), jobs in previous_jobs.items() if (run, name) not in known
+                   for job, state in jobs.items() if int(job) not in retired]
+        if history:
+            result["historical_action_jobs"] = sorted(history)
     checks = []
     for check in current["checks"]:
         if check.get("attempt_evidence") or check.get("attempt_unconfirmed"):
             job = action_job(current["url"], check.get("link"))
             if job and int(job[-1]) in retired:
                 continue
+            if job and check.get("attempt_evidence") == "rollup":
+                known = previous_jobs.get((job[-2], check["name"]), {})
+                if known and (job[-1] not in known or known[job[-1]] in ("SUCCESS", "NEUTRAL", "SKIPPED")):
+                    # A different job for this same run/name, or a contradiction
+                    # about a finished job, needs membership from the Actions API.
+                    continue
         checks.append(check)
-    result = {**current, "checks": checks, "retired_action_job_ids": sorted(retired)}
-    if len(checks) != len(current["checks"]) and current.get("checks_complete", True):
+    result["checks"] = checks
+    if len(checks) != len(current["checks"]) and not partial:
         result.update(checks_complete=False, checks_error="Actions returned a previously superseded job for this head")
     return result
 
@@ -374,7 +411,7 @@ def current_observation(db, ref, allow_cached, goal=None):
             return saved, row, "GitHub returned a conflicting observation for an already merged PR"
         old_time, new_time = saved.get("pr_updated_at"), snap.get("pr_updated_at")
         if old_time is not None and new_time is not None:
-            if new_time < old_time and (reopening or snap["sha"] != saved["sha"]):
+            if new_time < old_time and (reopening or snap.get("identity_only") or snap["sha"] != saved["sha"]):
                 return saved, row, "GitHub returned an older PR update"
         if reopening and (old_time is None or new_time is None or old_time == new_time):
             # Legacy receipts and second-resolution timestamps may not order the
@@ -385,25 +422,28 @@ def current_observation(db, ref, allow_cached, goal=None):
                 reopen_probe = probe
                 db.rollback()
                 continue
-        checked = exclude_retired_jobs(saved, snap)
-        weak = (saved["sha"] == snap["sha"] and saved.get("checks_complete", True)
-                and not checked.get("checks_complete", True) and bool(confirmed_check_results(saved)))
-        if weak:
-            checked = {**checked, "checks": [c for c in checked["checks"] if c.get("attempt_evidence") != "rollup"]}
+        checked = reconcile_action_jobs(saved, snap)
         removed = len(checked["checks"]) != len(snap["checks"])
         snap = reconcile_versions(saved, checked)
-        if removed and saved.get("checks_complete", True) and not supersedes_finished(saved, snap):
+        if removed and not supersedes_finished(saved, snap):
             return saved, row, snap.get("checks_error") or "Current Actions job membership could not be confirmed"
+        if snap.get("identity_only"):
+            if not saved.get("identity_only"):
+                previous_goal = row["goal"]
+                history = {"sha": saved["sha"], "observed_at": row["observed"], "goal": previous_goal,
+                           "decision": decision(saved, previous_goal, json.loads(row["required"]))[0]}
+                snap = {**snap, "historical_result": history}
+            elif saved.get("historical_result"):
+                snap = {**snap, "historical_result": saved["historical_result"]}
         return snap, row, None
 
 
-def confirmed_check_results(snapshot):
+def actionable_check_results(snapshot):
     states = FAILED | PENDING
     if snapshot.get("checks_complete", True):
         states.update(("SUCCESS", "SKIPPED", "NEUTRAL"))
     return {(c["name"], c.get("workflow"), c.get("link"), c["state"]) for c in snapshot["checks"]
-            if c["state"] in states and c.get("attempt_evidence") != "rollup"
-            and not c.get("resolution") and not c.get("attempt_unconfirmed")}
+            if c["state"] in states and not c.get("resolution") and not c.get("attempt_unconfirmed")}
 
 
 def reconcile_versions(saved, current):
@@ -439,7 +479,7 @@ def supersedes_finished(saved, current):
                       and bool({saved["review"], current["review"]} & blocking_reviews))
     merge_changed = current["merge"] not in (None, "", "UNKNOWN") and current["merge"] != saved["merge"]
     return (review_changed or merge_changed or current["draft"] != saved["draft"]
-            or bool(confirmed_check_results(current) - confirmed_check_results(saved)))
+            or bool(actionable_check_results(current) - actionable_check_results(saved)))
 
 
 def worker(path, url, owner):
@@ -578,16 +618,23 @@ def main(command, argv):
         if not result["fresh"]:
             stamp = datetime.fromtimestamp(result["observed_at"], timezone.utc).isoformat(timespec="seconds")
             print(f"Last observed {stamp}. GitHub refresh failed: {result['error']}")
+        if result.get("historical_result"):
+            prior = result["historical_result"]
+            stamp = datetime.fromtimestamp(prior["observed_at"], timezone.utc).isoformat(timespec="seconds")
+            print(f"Previous observation at {stamp}: {prior['sha'][:12]} · {prior['goal']} · {prior['decision']}")
         for snapshot in result["history"]:
             _, message, _ = decision(snapshot, result["goal"], result["required"])
             print(f"Observed {snapshot['sha'][:12]} · {message}")
         for change in result["changes"]:
             print(change)
         print(result["next"])
-        if not result.get("checks_complete", True):
-            print(f"Check history incomplete: {result['checks_error']}")
-        if result.get("reviews_complete") is False:
-            print(f"Review history incomplete: {result['reviews_error']}")
+        if result.get("identity_only"):
+            print(f"PR details unavailable: {result['checks_error']}")
+        else:
+            if not result.get("checks_complete", True):
+                print(f"Check history incomplete: {result['checks_error']}")
+            if result.get("reviews_complete") is False:
+                print(f"Review history incomplete: {result['reviews_error']}")
         for check in result["checks"]:
             label = (check["workflow"] + " / ") if check["workflow"] else ""
             print(f"  {label}{check['name']} · {check['state']} {check['link']}".rstrip())

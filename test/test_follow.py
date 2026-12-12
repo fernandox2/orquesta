@@ -884,6 +884,13 @@ class FollowTests(OrquestaTestCase):
         self.fake("gh", """
             data = json.load(open(os.environ["TEST_PR_STATE"]))
             if ARGV[:2] == ["pr", "view"]:
+                if data.get("details_denied"):
+                    fields = ARGV[-1].split(",")
+                    if "statusCheckRollup" in fields or "updatedAt" not in fields:
+                        print("HTTP 403: PR details are unavailable", file=sys.stderr)
+                        sys.exit(1)
+                    print(json.dumps({key: data[key] for key in fields}))
+                    sys.exit(0)
                 print(json.dumps(data))
             elif ARGV[:2] == ["api", "graphql"] and "number=7" in ARGV:
                 if data["pages"] == "forbidden":
@@ -1066,31 +1073,105 @@ class FollowTests(OrquestaTestCase):
                 complete = cmd_follow.run("resume", cmd_follow.parse("resume", []))
                 self.assertEqual((complete["decision"], complete["monitoring"]), ("goal-met", False))
 
-    def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
-        self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
-        original = self.cli("follow", "7", "--until", "approval", "--once")
-        self.fake("gh", """
-            needed = {"number", "url", "headRefOid", "state", "isDraft"}
-            if ARGV[:2] == ["pr", "view"] and set(ARGV[-1].split(",")) == needed:
-                data = json.load(open(os.environ["TEST_PR_STATE"]))
-                print(json.dumps({key: data[key] for key in needed}))
-            else:
-                print("HTTP 403: Review details are unavailable", file=sys.stderr)
-                sys.exit(1)
-        """)
-        self.set_state(observation(TWO))
-        pending = self.cli("resume", code=3)
-        self.assertFalse(pending["fresh"])
-        self.assertEqual((pending["sha"], pending["observed_at"]), (ONE, original["observed_at"]))
-        self.assertIn("403", pending["error"])
-        self.set_state(observation(TWO, state="MERGED"))
-        terminal = self.cli("resume")
-        self.assertEqual((terminal["decision"], terminal["sha"], terminal["fresh"]), ("merged", TWO, True))
-        self.assertFalse(terminal["checks_complete"] or terminal["monitoring"])
-        self.assertIsNone(terminal["review"])
-        self.assertIn("403", terminal["checks_error"])
-        followed = self.cli("follow", "7", "--until", "approval")
-        self.assertEqual((followed["decision"], followed["monitoring"], followed["checks_complete"]), ("merged", False, False))
+    def test_identity_only_records_the_head_and_labels_the_previous_result(self):
+        self.install_actions_feed()
+        full = observation(ONE, updatedAt="2026-12-12T09:01:00Z")
+        partial = observation(TWO, updatedAt="2026-12-12T09:02:00Z", details_denied=True)
+        for command in ("follow", "resume", "worker"):
+            with self.subTest(command=command):
+                if command == "worker":
+                    result = self.reconcile_during_poll("checks", full, partial)
+                else:
+                    self.independent_history()
+                    self.set_state(full)
+                    saved = self.cli("follow", "7", "--once")
+                    self.set_state(partial)
+                    args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                    result = self.cli(*args)
+                    self.assertTrue(result["fresh"])
+                    self.assertEqual(result["historical_result"]["observed_at"], saved["observed_at"])
+                    repeated = self.cli("resume", "7")
+                    self.assertEqual(repeated["historical_result"], result["historical_result"])
+                    self.set_state("offline")
+                    offline = self.cli("resume", "7", code=3)
+                    self.assertEqual((offline["fresh"], offline["sha"], offline["observed_at"]),
+                                     (False, TWO, repeated["observed_at"]))
+                self.assertEqual((result["sha"], result["state"], result["decision"], result["checks"]),
+                                 (TWO, "OPEN", "unknown-checks", []))
+                self.assertTrue(result["identity_only"] and cmd_follow.unreadable_evidence(result))
+                self.assertFalse(result["checks_complete"] or result["reviews_complete"])
+                self.assertIsNone(result["review"])
+                self.assertIsNone(result["merge"])
+                self.assertEqual((result["historical_result"]["sha"], result["historical_result"]["decision"]), (ONE, "goal-met"))
+                self.assertIn("403", result["checks_error"])
+                self.set_state(observation(TWO, status="FAILURE", updatedAt=partial["updatedAt"]))
+                restored = self.cli("resume", "7")
+                self.assertEqual((restored["decision"], restored["checks_complete"]), ("failed", True))
+                self.assertNotIn("historical_result", restored)
+
+    def test_all_writers_order_identity_only_terminal_observations(self):
+        self.install_actions_feed()
+        early, late = "2026-12-12T09:01:00Z", "2026-12-12T09:03:00Z"
+        for saved_sha, closed_sha, terminal_time, accepted in ((TWO, ONE, early, False), (TWO, TWO, early, False),
+                                                                (ONE, TWO, late, True)):
+            full = observation(saved_sha, updatedAt=early if accepted else late)
+            partial = observation(closed_sha, state="CLOSED", updatedAt=terminal_time, details_denied=True)
+            for command in ("follow", "resume", "worker"):
+                with self.subTest(saved=saved_sha, closed=closed_sha, command=command):
+                    if command == "worker":
+                        result = self.reconcile_during_poll("checks", full, partial)
+                    else:
+                        self.independent_history()
+                        self.set_state(full)
+                        original = self.cli("follow", "7", "--once")
+                        self.set_state(partial)
+                        args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                        result = self.cli(*args, code=0 if accepted else 3)
+                        self.assertEqual(result["fresh"], accepted)
+                        if not accepted:
+                            self.assertEqual(result["observed_at"], original["observed_at"])
+                    expected = (closed_sha, "closed") if accepted else (saved_sha, "goal-met")
+                    self.assertEqual((result["sha"], result["decision"]), expected)
+
+    def test_incomplete_identity_cannot_replace_a_timestamped_observation(self):
+        self.install_actions_feed()
+        self.set_state(observation(TWO, updatedAt="2026-12-12T09:03:00Z"))
+        previous = self.cli("follow", "7", "--once")
+        self.set_state(observation(ONE, updatedAt=None, state="CLOSED", details_denied=True))
+        rejected = self.cli("resume", "7", code=3)
+        self.assertEqual((rejected["fresh"], rejected["sha"], rejected["observed_at"]), (False, TWO, previous["observed_at"]))
+        self.assertIn("missing update time", rejected["error"])
+
+    def test_fallback_failure_is_scoped_to_the_actions_run_and_job(self):
+        self.install_actions_feed()
+        def action(name, run, ident, outcome):
+            return dict(name=name, status="COMPLETED", conclusion=outcome,
+                        detailsUrl=f"https://github.com/example/project/actions/runs/{run}/job/{ident}")
+        def known(name, run):
+            active = [dict(name=name, id=10, head_sha=ONE, run_id=run, run_attempt=1)]
+            return observation(statusCheckRollup=[action(name, run, 10, "SUCCESS")], latest_jobs=active, all_jobs=active)
+        external = observation(statusCheckRollup=[{"context": "lint", "state": "SUCCESS", "targetUrl": "https://ci.example/lint"}])
+        restricted = observation(statusCheckRollup=[action("unit", 99, 20, "FAILURE")], latest_jobs="forbidden")
+        for prior, expected in ((external, "failed"), (known("unit", 42), "failed"), (known("lint", 99), "failed"),
+                                (known("unit", 99), "goal-met")):
+            for command in ("follow", "resume", "worker"):
+                with self.subTest(prior=prior["statusCheckRollup"], command=command):
+                    if command == "worker":
+                        result = self.reconcile_during_poll("checks", prior, restricted)
+                    else:
+                        self.independent_history()
+                        self.set_state(prior)
+                        self.cli("follow", "7", "--once")
+                        self.set_state(restricted)
+                        args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                        result = self.cli(*args, code=0 if expected == "failed" else 3)
+                        self.assertEqual(result["fresh"], expected == "failed")
+                    self.assertEqual(result["decision"], expected)
+                    if expected == "failed":
+                        failed = [c for c in result["checks"] if c["state"] == "FAILURE"]
+                        self.assertEqual([(c["link"], c["attempt_evidence"]) for c in failed],
+                                         [(restricted["statusCheckRollup"][0]["detailsUrl"], "rollup")])
+                        self.assertFalse(result["checks_complete"])
 
     def test_both_plugins_share_state(self):
         sys.path.insert(0, str(Path(ROOT) / "scripts"))
