@@ -774,7 +774,6 @@ class FollowTests(OrquestaTestCase):
         self.set_state(observation(pages=[first, final]))
         self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
         for pages in ([first], [review_page(ONE, "", [], total=1)], [first, first],
-                      [first, review_page(TWO, "", [review("b")], total=2)],
                       [first, review_page(ONE, "", [review("a")], total=2)],
                       [review_page(ONE, "APPROVED", [review("a")])], []):
             with self.subTest(pages=len(pages)):
@@ -783,6 +782,103 @@ class FollowTests(OrquestaTestCase):
                 self.assertTrue(partial["fresh"] and partial["checks_complete"])
                 self.assertFalse(partial["reviews_complete"])
                 self.assertEqual(partial["decision"], "waiting-approval")
+
+    def test_status_versions_survive_stale_and_partial_observations(self):
+        self.install_actions_feed()
+        def status(outcome, minute):
+            row = {"context": "unit", "state": outcome, "targetUrl": f"https://ci.example/build/{minute}"}
+            if minute is not None:
+                row["createdAt"] = f"2026-12-12T09:{minute:02}:00Z"
+            return row
+
+        def check_run(outcome, minute):
+            row = {"name": "unit", "workflowName": "external", "status": "COMPLETED", "conclusion": outcome,
+                   "startedAt": "2026-12-12T08:00:00Z", "detailsUrl": "https://ci.example/check/1"}
+            if minute is not None:
+                row["completedAt"] = f"2026-12-12T09:{minute:02}:00Z"
+            return row
+
+        for factory in (status, check_run):
+            with self.subTest(kind=factory.__name__):
+                self.independent_history()
+                self.set_state(observation(statusCheckRollup=[factory("FAILURE", 10)]))
+                self.assertEqual(self.cli("follow", "7", "--once")["decision"], "failed")
+                self.set_state(observation(details_denied=True))
+                self.assertFalse(self.cli("resume")["checks_complete"])
+                if factory is status:
+                    self.set_state(observation(statusCheckRollup=[{"context": "lint", "state": "SUCCESS"}]))
+                    self.assertEqual(self.cli("resume")["decision"], "unknown-checks")
+                for minute in (0, None, 10):
+                    self.set_state(observation(statusCheckRollup=[factory("SUCCESS", minute)]))
+                    self.assertNotEqual(self.cli("resume")["decision"], "goal-met")
+                self.set_state(observation(statusCheckRollup=[factory("SUCCESS", 12)]))
+                self.assertEqual(self.cli("resume")["decision"], "goal-met")
+                self.set_state(observation(statusCheckRollup=[factory("FAILURE", 2)]))
+                self.assertEqual(self.cli("resume")["decision"], "goal-met")
+                self.set_state(observation(TWO, statusCheckRollup=[factory("FAILURE", 0)]))
+                self.assertEqual(self.cli("resume")["decision"], "failed")
+
+    def test_disagreeing_review_head_is_retried_before_crediting_any_checks(self):
+        self.set_state(observation(review_rows=[review("first")]))
+        old = self.cli("follow", "7", "--until", "approval", "--once")
+        new_pages = [review_page(TWO, "", [review("new", sha=TWO)])]
+        self.set_state(observation(status="FAILURE", pages=new_pages))
+        for args in (("resume",), ("follow", "7", "--until", "approval", "--once")):
+            with self.subTest(args=args):
+                stale = self.cli(*args, code=3)
+                self.assertFalse(stale["fresh"])
+                self.assertEqual((stale["observed_at"], stale["sha"], stale["decision"]),
+                                 (old["observed_at"], ONE, old["decision"]))
+        first, second = observation(), observation(TWO, status="FAILURE")
+        with mock.patch.object(cmd_follow, "ejecutar_gh", side_effect=[first, new_pages, second, new_pages]) as transport:
+            refreshed = cmd_follow.observe(URL, confirm_approval=True)
+        self.assertEqual(transport.call_count, 4)
+        self.assertEqual((refreshed["sha"], refreshed["head_review"], refreshed["checks"][0]["state"]),
+                         (TWO, "APPROVED", "FAILURE"))
+        damaged_page = [{**new_pages[0], "errors": [{"message": "cannot read reviews"}]}]
+        with mock.patch.object(cmd_follow, "ejecutar_gh", side_effect=[first, damaged_page, second, new_pages]):
+            self.assertEqual(cmd_follow.observe(URL, confirm_approval=True)["sha"], TWO)
+        denied = cmd_follow.GhFalla("HTTP 403 reviews unavailable")
+        with mock.patch.object(cmd_follow, "ejecutar_gh", side_effect=[first, new_pages, second, denied]):
+            partial = cmd_follow.observe(URL, confirm_approval=True)
+        self.assertEqual((partial["sha"], partial["reviews_complete"], partial["checks"][0]["state"]),
+                         (TWO, False, "FAILURE"))
+        with mock.patch.object(cmd_follow, "ejecutar_gh", side_effect=[first, new_pages, first, denied]):
+            with self.assertRaises(cmd_follow.WorkflowError):
+                cmd_follow.observe(URL, confirm_approval=True)
+        self.independent_history()
+        error = self.run_orquesta("follow", "7", "--until", "approval", "--once", "--json", cwd=self.repo)
+        self.assertEqual(error.returncode, 3)
+        self.assertFalse(error.stdout.strip())
+        self.assertIn("head changed", error.stderr)
+
+    def test_new_attempt_and_unrelated_check_have_independent_clocks(self):
+        self.install_actions_feed()
+        base = "https://github.com/example/project/actions/runs/7/job/"
+        def data(job, attempt, outcome, minute):
+            return {"name": "unit", "run_id": 7, "head_sha": ONE, "id": job, "run_attempt": attempt}, {
+                "name": "unit", "status": "COMPLETED", "conclusion": outcome, "detailsUrl": base + str(job),
+                "completedAt": f"2026-12-12T09:{minute:02}:00Z"}
+        def status(state, minute):
+            return {"context": "deploy", "state": state, "targetUrl": "https://ci.example/deploy",
+                    "startedAt": f"2026-12-12T09:{minute:02}:00Z"}
+        first, red = data(100, 1, "FAILURE", 10)
+        second, green = data(200, 2, "SUCCESS", 10)
+        self.set_state(observation(statusCheckRollup=[status("SUCCESS", 5), red], latest_jobs=[first], all_jobs=[first]))
+        self.assertEqual(self.cli("follow", "7", "--once")["decision"], "failed")
+        self.set_state(observation(statusCheckRollup=[status("FAILURE", 2), red, green], latest_jobs=[second],
+                                   all_jobs=[first, second]))
+        recovered = self.cli("resume")
+        self.assertEqual(recovered["decision"], "goal-met")
+        self.assertEqual({c["link"] for c in recovered["checks"]}, {base + "200", "https://ci.example/deploy"})
+        self.independent_history()
+        def other_run(service, outcome, minute):
+            return {"name": "unit", "status": "COMPLETED", "conclusion": outcome,
+                    "detailsUrl": "https://" + service + "/job/1", "completedAt": f"2026-12-12T09:{minute:02}:00Z"}
+        self.set_state(observation(statusCheckRollup=[other_run("build.example", "SUCCESS", 10)]))
+        self.assertEqual(self.cli("follow", "7", "--once")["decision"], "goal-met")
+        self.set_state(observation(statusCheckRollup=[other_run("second.example", "FAILURE", 2)]))
+        self.assertEqual(self.cli("resume")["decision"], "failed")
 
     def test_approval_lookup_is_only_needed_while_waiting_for_human_review(self):
         self.set_state(observation(pages=[]))
@@ -807,6 +903,8 @@ class FollowTests(OrquestaTestCase):
         result = self.cli("follow", "7", "--once")
         self.assertEqual(len(result["checks"]), 101)
         self.assertEqual(result["decision"], "failed")
+        query = next(arg for call in self.fake_calls("gh") for arg in call["argv"] if arg.startswith("query="))
+        self.assertIn("completedAt", query)
 
     def test_terminal_pr_supersedes_cached_open_when_actions_history_is_forbidden(self):
         self.fake("gh", """

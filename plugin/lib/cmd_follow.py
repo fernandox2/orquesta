@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -62,6 +63,14 @@ def pr_url(value):
             and not url.query and not url.fragment and re.fullmatch(r"/[^/]+/[^/]+/pull/[1-9][0-9]*/?", url.path))
 
 
+class ReviewHeadChanged(WorkflowError):
+    def __init__(self, url, previous, reported):
+        super().__init__(f"PR head changed while reading reviews: {previous[:12]} and {reported[:12]}")
+        self.url = url
+        self.previous = previous
+        self.reported = reported
+
+
 def head_review(url, head, aggregate):
     parsed = urlsplit(url)
     owner, repo, _, number = parsed.path.strip("/").split("/")
@@ -82,10 +91,16 @@ def head_review(url, head, aggregate):
     expected = None
     for index, page in enumerate(pages):
         pr = page["data"]["repository"]["pullRequest"]
+        if pr["url"].rstrip("/").lower() != url.rstrip("/").lower():
+            raise ValueError("invalid PR review page")
+        reported = pr["headRefOid"]
+        if not isinstance(reported, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", reported):
+            raise ValueError("missing review head")
+        if reported != head:
+            raise ReviewHeadChanged(url, head, reported)
+        if page.get("errors") or (pr["reviewDecision"] or "") != aggregate:
+            raise ValueError("incomplete review page or changed PR review decision")
         connection = pr["reviews"]
-        if (page.get("errors") or pr["url"].rstrip("/").lower() != url.rstrip("/").lower()
-                or pr["headRefOid"] != head or (pr["reviewDecision"] or "") != aggregate):
-            raise ValueError("PR changed while reading reviews")
         count = connection["totalCount"]
         observation = (count, pr["updatedAt"])
         if index == 0:
@@ -138,6 +153,16 @@ def head_review(url, head, aggregate):
     return opinion, [updated.timestamp(), max((t.timestamp() for t, _ in opinions.values()), default=0)]
 
 
+def check_time(value):
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo and stamp.year > 1:
+                return stamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass  # GitHub can emit a missing or default start time.
+
+
 def check_history(raw, head, url):
     if not isinstance(raw, (type(None), list)):
         raise ValueError("incomplete check rollup")
@@ -151,6 +176,16 @@ def check_history(raw, head, url):
         state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
         checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
                        "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
+        if item.get("context"):
+            checks[-1]["status_context"] = True
+        started = check_time(item.get("startedAt"))
+        event = check_time(item.get("completedAt")) if status == "COMPLETED" else None
+        if event is None:
+            event = check_time(item.get("createdAt"))
+        if event is not None or started is not None:
+            checks[-1]["event_time"] = event if event is not None else started
+            if started is not None and not item.get("context"):
+                checks[-1]["started_at"] = started
         retired.update(item.get("retired_job_ids", ()))
         if "attempt_evidence" in item:
             checks[-1]["attempt_evidence"] = item["attempt_evidence"]
@@ -163,6 +198,23 @@ def check_history(raw, head, url):
 
 
 def observe(pr, confirm_approval=False):
+    try:
+        return read_observation(pr, confirm_approval)
+    except ReviewHeadChanged as conflict:
+        # The review endpoint has positively identified another head. A 403 or
+        # an isolated repeat from the first replica cannot corroborate its SHA.
+        try:
+            current = read_observation(conflict.url, confirm_approval)
+        except ReviewHeadChanged:
+            raise
+        except WorkflowError as error:
+            raise conflict from error
+        if current["sha"] != conflict.reported and current.get("reviews_complete") is not True:
+            raise conflict
+        return current
+
+
+def read_observation(pr, confirm_approval):
     try:
         details_error = None
         try:
@@ -421,6 +473,8 @@ def current_observation(db, ref, allow_cached, goal=None, lease=None):
         try:
             snap = observe(ref, confirm_approval=True) if approval else observe(ref)
             url = snap["url"]
+        except ReviewHeadChanged as exc:
+            snap, url, problem = None, exc.url, str(exc)
         except WorkflowError as exc:
             if not allow_cached:
                 raise
@@ -428,6 +482,8 @@ def current_observation(db, ref, allow_cached, goal=None, lease=None):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM follows WHERE lower(url)=lower(?)", (url.rstrip("/"),)).fetchone()
         if not row:
+            if problem:
+                raise WorkflowError(problem)
             return snap, row, problem
         saved = json.loads(row["snapshot"])
         if problem:
@@ -484,10 +540,73 @@ def actionable_check_results(snapshot):
             if c["state"] in states and not c.get("resolution") and not c.get("attempt_unconfirmed")}
 
 
+def check_stream(url, check):
+    if check.get("status_context"):
+        # A commit status context is the same stream even when each build links to a different URL.
+        return ("status", check["name"])
+    job = action_job(url, check.get("link"))
+    if job:
+        return ("job", job[-2], job[-1])  # Membership and retirement determine which attempts are current.
+    try:
+        issuer = urlsplit(check["link"]).netloc.lower()
+    except ValueError:
+        issuer = check["link"]
+    return ("check", issuer, check.get("workflow", ""), check["name"])
+
+
+def reconcile_check_times(saved, current):
+    history = {}
+    for check in saved.get("historical_check_times", []) + saved["checks"]:
+        if "event_time" in check and not check.get("uncertainty") and not check.get("attempt_unconfirmed"):
+            history.setdefault(check_stream(current["url"], check), []).append(check)
+    if not history:
+        return current
+    streams = [check_stream(current["url"], check) for check in current["checks"]]
+    duplicate = {key for key, count in Counter(streams).items() if count > 1}
+    checks = []
+    matched = set()
+    for check, key in zip(current["checks"], streams):
+        candidates = history.get(key, [])
+        if key[0] == "check" and (len(candidates) > 1 or key in duplicate):
+            # Simultaneous checks with the same display name can be independent.
+            candidates = [item for item in candidates if item["link"] == check["link"]]
+        if candidates and not check.get("uncertainty") and not check.get("attempt_unconfirmed"):
+            matched.update((key, item["link"]) for item in candidates)
+            old = max(candidates, key=lambda c: (c["event_time"], c["state"] in FAILED, c["state"] in PENDING))
+            field = "event_time"
+            if key[0] == "check" and old["link"] != check["link"] and "started_at" in old and "started_at" in check:
+                field = "started_at"  # Order different executions by start, even if the older one finished later.
+            prior, incoming = old[field], check.get(field)
+            if incoming is not None and incoming < prior:
+                check = old
+            elif incoming is None or incoming == prior:
+                # A tie/undated success cannot defeat a known failure. A completed
+                # check run can advance from running at the same recorded start time.
+                same_run = key[0] != "status" and bool(check["link"]) and old["link"] == check["link"]
+                if ((old["state"] in FAILED and check["state"] not in FAILED)
+                        or (old["state"] in PENDING and check["state"] == "SUCCESS" and not (same_run and incoming == prior))):
+                    check = old
+                elif incoming is None:
+                    check = {**check, "event_time": old["event_time"]}
+        checks.append(check)
+    result = {**current, "checks": checks}
+    # A missing context has no current verdict. Status contexts on the same
+    # commit keep their own event history; Actions retirements are independently
+    # checked against the job API and must not be revived.
+    partial = not current.get("checks_complete", True)
+    omitted = [c for key, items in history.items() for c in items
+               if (key, c["link"]) not in matched and (partial or key[0] == "status")]
+    if omitted:
+        result["historical_check_times"] = omitted
+        if not partial and any(c["state"] in FAILED or c["state"] in PENDING for c in omitted):
+            result.update(checks_complete=False, checks_error="The rollup omitted a previously unresolved status context")
+    return result
+
+
 def reconcile_versions(saved, current):
     if saved["sha"] != current["sha"]:
         return current
-    result = dict(current)
+    result = dict(reconcile_check_times(saved, current))
     # GitHub's PR and review timestamps belong to their own responses.
     # A slower replica may still supply independent, new check results.
     if current.get("pr_updated_at", 0) and current["pr_updated_at"] < saved.get("pr_updated_at", 0):

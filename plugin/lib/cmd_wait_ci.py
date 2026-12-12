@@ -309,7 +309,7 @@ def complete_rollup(raw, head, url):
         query = """query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) {
           repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit {
             statusCheckRollup { contexts(first:100,after:$endCursor) { pageInfo {hasNextPage endCursor}
-              nodes { ... on CheckRun {name status conclusion detailsUrl startedAt
+              nodes { ... on CheckRun {name status conclusion detailsUrl startedAt completedAt
                 checkSuite {workflowRun {workflow {name}}}}
                 ... on StatusContext {context state targetUrl createdAt} }
             } }
