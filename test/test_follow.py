@@ -346,6 +346,63 @@ class FollowTests(OrquestaTestCase):
         self.assertEqual(len(result["checks"]), 101)
         self.assertEqual(result["decision"], "failed")
 
+    def test_terminal_pr_supersedes_cached_open_when_actions_history_is_forbidden(self):
+        self.fake("gh", """
+            if ARGV[:2] == ["pr", "view"]:
+                print(open(os.environ["TEST_PR_STATE"]).read())
+            else:
+                print("HTTP 403: Actions jobs are unavailable", file=sys.stderr)
+                sys.exit(1)
+        """)
+        for state in ("MERGED", "CLOSED"):
+            with self.subTest(state=state):
+                self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
+                self.cli("follow", "7", "--until", "approval", "--once")
+                dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+                with closing(cmd_follow.connect(dbfile)) as db:
+                    db.execute("UPDATE follows SET monitor=1, owner='worker', expires=?", (time.time() + 120,))
+                raw = observation(TWO, state=state)
+                link = "https://github.com/example/project/actions/runs/42/job/"
+                job = raw["statusCheckRollup"][0]
+                raw["statusCheckRollup"] = [{**job, "detailsUrl": link + "100"}, {**job, "detailsUrl": link + "101"}]
+                self.set_state(raw)
+                result = self.cli("resume")
+                self.assertEqual((result["decision"], result["sha"], result["fresh"]), (state.lower(), TWO, True))
+                self.assertFalse(result["monitoring"] or result["checks_complete"])
+                self.assertEqual(result["checks"], [])
+                self.assertIn("403", result["checks_error"])
+                with closing(cmd_follow.connect(dbfile)) as db:
+                    self.assertIsNone(cmd_follow.select(db, URL)["owner"])
+                self.set_state(observation(TWO, state=state, status="FAILURE"))
+                detailed = self.cli("resume")
+                self.assertTrue(detailed["checks_complete"])
+                self.assertEqual(detailed["checks"][0]["state"], "FAILURE")
+
+    def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
+        self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
+        self.cli("follow", "7", "--until", "approval", "--once")
+        self.fake("gh", """
+            needed = {"number", "url", "headRefOid", "state", "isDraft"}
+            if ARGV[:2] == ["pr", "view"] and set(ARGV[-1].split(",")) == needed:
+                data = json.load(open(os.environ["TEST_PR_STATE"]))
+                print(json.dumps({key: data[key] for key in needed}))
+            else:
+                print("HTTP 403: Review details are unavailable", file=sys.stderr)
+                sys.exit(1)
+        """)
+        self.set_state(observation(TWO))
+        pending = self.cli("resume", code=3)
+        self.assertFalse(pending["fresh"])
+        self.assertEqual(pending["sha"], ONE)
+        self.set_state(observation(TWO, state="MERGED"))
+        terminal = self.cli("resume")
+        self.assertEqual((terminal["decision"], terminal["sha"], terminal["fresh"]), ("merged", TWO, True))
+        self.assertFalse(terminal["checks_complete"] or terminal["monitoring"])
+        self.assertIsNone(terminal["review"])
+        self.assertIn("403", terminal["checks_error"])
+        followed = self.cli("follow", "7", "--until", "approval")
+        self.assertEqual((followed["decision"], followed["monitoring"], followed["checks_complete"]), ("merged", False, False))
+
     def test_both_plugins_share_state(self):
         sys.path.insert(0, str(Path(ROOT) / "scripts"))
         try:

@@ -235,13 +235,13 @@ def rope_report(root, request):
         if member:
             for path in other_bindings:
                 warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
-        configuration = {}
+        configuration, collection_context = {}, None
         if name:
-            policy_warnings, configuration = pytest_rename_configuration(root, by_file, set(request["files"]))
+            policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]))
             warnings.extend(policy_warnings)
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
                 "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations,
-                "configuration_inputs": configuration}
+                "configuration_inputs": configuration, "pytest_collection_context": collection_context}
     except (exceptions.RopeError, SyntaxError) as exc:
         raise policy.WorkflowError(str(exc)) from exc
     finally:
@@ -331,34 +331,96 @@ def pytest_options(path, data):
     return {**table, **table.get("ini_options", {})}
 
 
+def pytest_context(root):
+    # Explicit -c can point outside a source's ancestors. Include ignored project
+    # configurations as well as tracked ones and re-enumerate inside the transaction.
+    files = []
+    def unreadable(error):
+        raise error
+    for count, (folder, directories, names) in enumerate(os.walk(root, onerror=unreadable)):
+        if count >= 10000 or len(files) > 2000:
+            raise ValueError("project configuration exceeds the verified scan")
+        if "pyvenv.cfg" in names and Path(folder) != root:
+            directories.clear()
+            continue
+        directories[:] = [d for d in directories if d not in {".git", ".venv", "node_modules", "__pycache__", ".tox", ".nox"}]
+        for directory in directories:
+            if (Path(folder) / directory).is_symlink():
+                raise ValueError("linked directory outside the verified scan")
+        files.extend((Path(folder) / n).relative_to(root).as_posix() for n in names if n in (*PYTEST_CONFIG, "conftest.py"))
+    policies = [policy.read_policy(root, required=False), policy.read_policy(root, policy.base_commit(root), required=False)]
+    environment = [os.environ.get(key, "") for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")]
+    digest = hashlib.sha256(json.dumps([sorted(files), policies, environment], sort_keys=True).encode()).hexdigest()
+    return files, policies, digest
+
+
+def plain_pytest_args(args, cwd=None, root=None):
+    for arg in args:
+        if arg in ("-q", "-v", "-x", "--disable-warnings", "--strict-markers", "--strict-config"):
+            continue
+        if cwd is None or arg.startswith(("-", "@")):
+            return False
+        target = (cwd / arg.split("::", 1)[0]).resolve()
+        if (target != root and root not in target.parents) or not (target.is_dir() or target.suffix == ".py" and target.is_file()):
+            return False
+    return True
+
+
+def verified_collection_command(root, entry):
+    command = entry["command"]
+    if command[0] == "pytest":
+        args = command[1:]
+    elif command[:2] in (["python", "-m"], ["python3", "-m"]) and len(command) > 2:
+        if command[2] == "unittest":
+            return True
+        if command[2] != "pytest":
+            return False
+        args = command[3:]
+    else:
+        return False
+    cwd = (root / entry.get("cwd", ".")).resolve()
+    return (cwd == root or root in cwd.parents) and plain_pytest_args(args, cwd, root)
+
+
 def pytest_rename_configuration(root, changed, sources):
     warnings, inputs = [], {}
+    try:
+        candidates, policies, context = pytest_context(root)
+        if os.environ.get("PYTEST_PLUGINS") or not plain_pytest_args(shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))):
+            warnings.append("Environment overrides may customize pytest collection; inspect the preview.")
+        for configured in policies:
+            for check in policy.selected(configured.get("checks", []) + configured.get("benchmarks", []), changed, "critical"):
+                if not verified_collection_command(root, check):
+                    warnings.append(f"Cannot verify pytest collection from policy command {check['id']}; inspect the preview.")
+    except (OSError, ValueError, policy.WorkflowError) as error:
+        return [f"Cannot verify project pytest collection settings: {error}"], {}, None
     directories = {folder for p in changed for folder in Path(p).parents}
-    for directory in sorted(directories):
-        for name in (*PYTEST_CONFIG, "conftest.py"):
-            relative = directory / name
-            if name == "conftest.py" and relative.as_posix() in sources:
-                continue  # Its hook definitions and source stamp are checked by the language scan.
-            path = root / relative
-            try:
-                if path.resolve() != path:
-                    raise ValueError("linked configuration")
-                data = path.read_bytes()
-                inputs[str(path)] = hashlib.sha256(data).hexdigest()
-                if name == "conftest.py":
-                    raise ValueError("plugin outside the verified sources")
-                options = pytest_options(path, data)
-                flags = options.get("addopts", [])
-                if isinstance(flags, str):
-                    flags = shlex.split(flags)
-                if ({"python_functions", "python_files", "python_classes", "required_plugins"} & options.keys()
-                        or any(flag.startswith(("-p", "-c", "-o", "--override-ini", "--config-file")) for flag in flags)):
-                    warnings.append(f"Custom pytest collection settings in {relative} require manual review.")
-            except FileNotFoundError:
-                inputs[str(path)] = None
-            except (OSError, UnicodeError, ValueError, AttributeError, TypeError, configparser.Error):
-                warnings.append(f"Cannot verify pytest collection settings in {relative}; inspect the preview.")
-    return warnings, inputs
+    paths = {directory / name for directory in directories for name in (*PYTEST_CONFIG, "conftest.py")}
+    paths.update(Path(candidate) for candidate in candidates)
+    for relative in sorted(paths):
+        name = relative.name
+        if name == "conftest.py" and relative.as_posix() in sources:
+            continue  # Its hook definitions and source stamp are checked by the language scan.
+        path = root / relative
+        try:
+            if path.resolve() != path or path.exists() and not path.is_file():
+                raise ValueError("irregular configuration")
+            data = path.read_bytes()
+            inputs[str(path)] = hashlib.sha256(data).hexdigest()
+            if name == "conftest.py":
+                raise ValueError("plugin outside the verified sources")
+            options = pytest_options(path, data)
+            flags = options.get("addopts", [])
+            if isinstance(flags, str):
+                flags = shlex.split(flags)
+            if ({"python_functions", "python_files", "python_classes", "required_plugins"} & options.keys()
+                    or not plain_pytest_args(flags)):
+                warnings.append(f"Custom pytest collection settings in {relative} require manual review.")
+        except FileNotFoundError:
+            inputs[str(path)] = None
+        except (OSError, UnicodeError, ValueError, AttributeError, TypeError, configparser.Error):
+            warnings.append(f"Cannot verify pytest collection settings in {relative}; inspect the preview.")
+    return list(dict.fromkeys(warnings)), inputs, context
 
 
 def pytest_collection_hook(name):
@@ -687,12 +749,19 @@ def verify_configuration(inputs):
             raise policy.WorkflowError(f"TypeScript configuration changed or a runtime source changed: {path}. Run the command again.")
 
 
-def verify_sources(root, suffixes, expected):
+def verify_sources(root, suffixes, expected, collection_context=None):
+    if collection_context is not None:
+        try:
+            _, _, current = pytest_context(root)
+        except (OSError, ValueError, policy.WorkflowError) as error:
+            raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.") from error
+        if current != collection_context:
+            raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.")
     if sources(root, suffixes) != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
         raise policy.WorkflowError("Repository sources changed during analysis or publication. Run the command again.")
 
 
-def write_changes(root, edits, journal, configuration=None, source_stamps=None, suffixes=None):
+def write_changes(root, edits, journal, configuration=None, source_stamps=None, suffixes=None, collection_context=None):
     journal.parent.mkdir(parents=True, exist_ok=True)
     storage = new_archive(root)
     records = [{"path": path, "original": hashlib.sha256(before).hexdigest(),
@@ -713,7 +782,7 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
             records[i]["metadata"] = metadata
         verify_configuration(configuration or {})
         if expected is not None:
-            verify_sources(root, suffixes, expected)
+            verify_sources(root, suffixes, expected, collection_context)
         policy.write_json(storage / "manifest.json", transaction)
         policy.write_json(journal, transaction)
         started = True
@@ -734,7 +803,7 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
         if transaction["git"] != git_state(root):
             raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
         if expected is not None:
-            verify_sources(root, suffixes, expected)
+            verify_sources(root, suffixes, expected, collection_context)
         journal.unlink()
     except BaseException:
         if journal.exists():
@@ -782,6 +851,7 @@ def analyze(command, args):
         report["incomplete"] = True
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
+    collection_context = report.pop("pytest_collection_context", None)
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
     if not refs or not set(r["path"] for r in refs) <= set(paths):
@@ -862,7 +932,7 @@ def analyze(command, args):
         with rename_lock(lock):
             if journal.exists():
                 raise policy.WorkflowError("A previous rename needs recovery. Run the command again.")
-            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration, stamps, suffixes))
+            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration, stamps, suffixes, collection_context))
         report["status"] = "applied"
     return report
 

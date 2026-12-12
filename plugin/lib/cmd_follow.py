@@ -14,11 +14,13 @@ from urllib.parse import urlsplit
 import uuid
 
 from cmd_wait_ci import GhAusente, GhFalla, complete_rollup, ejecutar_gh
-from orquesta_platform import pid_alive, which
+from orquesta_platform import pid_alive
 from orquesta_policy import git_path, repo_root, WorkflowError
 
 
-FIELDS = "number,url,headRefOid,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup"
+PR_FIELDS = "number,url,headRefOid,state,isDraft"
+FIELDS = PR_FIELDS + ",reviewDecision,mergeStateStatus,statusCheckRollup"
+TERMINAL = ("CLOSED", "MERGED")
 FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 PENDING = {"EXPECTED", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
 TARGETS = ("checks", "approval", "merge")
@@ -131,46 +133,57 @@ def head_review(url, head, aggregate):
     return "APPROVED" if "APPROVED" in states else ""
 
 
+def check_history(raw, head, url):
+    if not isinstance(raw, (type(None), list)):
+        raise ValueError("incomplete check rollup")
+    checks = []
+    for item in complete_rollup(raw or [], head, url):
+        name = item.get("name") or item.get("context")
+        if not isinstance(name, str) or not name:
+            raise ValueError("check has no name")
+        status = item.get("status")
+        state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
+        checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
+                       "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
+    return sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))
+
+
 def observe(pr, confirm_approval=False):
-    gh = which("gh")
-    if not gh:
-        raise WorkflowError("gh is not installed or is not on PATH")
     try:
-        result = subprocess.run([gh, "pr", "view", pr, "--json", FIELDS], timeout=20,
-                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise WorkflowError(f"cannot read GitHub: {exc}") from exc
-    if result.returncode:
-        raise WorkflowError(result.stderr.strip() or "gh could not read this pull request")
-    try:
-        record = json.loads(result.stdout)
+        details_error = None
+        try:
+            record = ejecutar_gh(["pr", "view", pr, "--json", FIELDS], timeout=20)
+        except GhFalla as error:
+            # Review or check permissions may be narrower than access to the PR itself.
+            record = ejecutar_gh(["pr", "view", pr, "--json", PR_FIELDS], timeout=20)
+            if record.get("state") not in TERMINAL:
+                raise error
+            details_error = str(error)
         url, head, number = record["url"], record["headRefOid"], record["number"]
         if (not pr_url(url) or not isinstance(number, int) or int(url.rstrip("/").rsplit("/", 1)[1]) != number
                 or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head)
                 or record["state"] not in ("OPEN", "CLOSED", "MERGED")
-                or not isinstance(record["statusCheckRollup"], (type(None), list))
                 or not isinstance(record["isDraft"], bool)):
             raise ValueError("incomplete PR observation")
         if (pr.isdigit() and int(pr) != number) or (pr_url(pr) and pr.rstrip("/").lower() != url.rstrip("/").lower()):
             raise ValueError("GitHub returned a different PR")
-        # gh obtains the rollup and head in one query. Preserve workflow names
-        # for duplicate check names and keep unknown conclusions non-passing.
         checks = []
-        for item in complete_rollup(record["statusCheckRollup"] or [], head, url):
-            name = item.get("name") or item.get("context")
-            if not isinstance(name, str) or not name:
-                raise ValueError("check has no name")
-            status = item.get("status")
-            state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
-            checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
-                           "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
-        review = record["reviewDecision"] or ""
-        evidence = {}
-        if confirm_approval and record["state"] == "OPEN" and review in ("", "APPROVED"):
+        review, merge = None, None
+        if details_error is None:
+            review, merge = record["reviewDecision"] or "", record["mergeStateStatus"]
+            try:
+                checks = check_history(record["statusCheckRollup"], head, url)
+            except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as error:
+                if record["state"] not in TERMINAL:
+                    raise
+                details_error = str(error)
+        evidence = {"checks_complete": details_error is None}
+        if details_error is not None:
+            evidence["checks_error"] = details_error
+        elif confirm_approval and record["state"] == "OPEN" and review in ("", "APPROVED"):
             evidence["head_review"] = head_review(url, head, review)
         return {**evidence, "url": url, "number": number, "sha": head, "state": record["state"], "draft": record["isDraft"],
-                "review": review, "merge": record["mergeStateStatus"],
-                "checks": sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))}
+                "review": review, "merge": merge, "checks": checks}
     except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise WorkflowError(f"invalid GitHub PR observation: {exc}") from exc
 
@@ -224,7 +237,9 @@ def differences(previous, current):
             changes.append(f"{key}: {previous[key] or 'unset'} → {current[key] or 'unset'}")
     if previous.get("head_review") != current.get("head_review"):
         changes.append("Review evidence for the observed head changed")
-    if previous["checks"] != current["checks"]:
+    if previous.get("checks_complete", True) != current.get("checks_complete", True):
+        changes.append("Check history is complete" if current.get("checks_complete", True) else "Check history is incomplete")
+    elif previous["checks"] != current["checks"]:
         changes.append("Check results changed")
     return changes
 
@@ -409,6 +424,8 @@ def main(command, argv):
         for change in result["changes"]:
             print(change)
         print(result["next"])
+        if not result.get("checks_complete", True):
+            print(f"Check history unavailable: {result['checks_error']}")
         for check in result["checks"]:
             label = (check["workflow"] + " / ") if check["workflow"] else ""
             print(f"  {label}{check['name']} · {check['state']} {check['link']}".rstrip())

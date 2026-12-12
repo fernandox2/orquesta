@@ -932,3 +932,77 @@ class SymbolTests(OrquestaTestCase):
             with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "TypeScript configuration changed"):
                 cmd_symbols.analyze("rename", mock.Mock(location=(model.as_posix(), 1, 17), to="subtotal", apply=True))
         self.assertIn("function total", model.read_text())
+
+    def test_off_tree_pytest_configuration_and_opaque_checks_require_preview(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, test, config = Path("pricing.py"), Path("test_pricing.py"), Path("ci/pytest.ini")
+        source.write_text("def price(cents): return cents + 1\n")
+        test.write_text("from pricing import price\n\ndef checkValue(): assert price(5) == 6\n")
+        config.parent.mkdir()
+        config.write_text("[pytest]\npython_functions = check*\n")
+        policy_file = Path(cmd_symbols.policy.POLICY_FILE)
+        def use(command):
+            policy_file.write_text(json.dumps({"version": 1, "checks": [
+                {"id": "tests", "paths": ["**"], "command": command}]}))
+        args = ["rename", "pricing.py:1:5", "--to", "checkPrice"]
+        use(["pytest", "-c", config.as_posix(), test.name])
+        pytest = shutil.which("pytest")
+        if pytest:
+            subprocess.run([pytest, "-q", "-c", config.as_posix(), test.name], check=True,
+                           capture_output=True, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+        self.git("add", config.as_posix(), cwd=self.repo)
+        self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
+        self.git("rm", "--cached", config.as_posix(), cwd=self.repo)
+        with Path(".gitignore").open("a") as stream:
+            stream.write("ci/\n")
+        use(["pytest", "-q", test.name])
+        self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
+        config.rename(config.with_name("ci-only.ini"))
+        use(["pytest", "-c", "ci/ci-only.ini", test.name])
+        self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
+        use(["sh", "-c", "pytest -c ci/ci-only.ini test_pricing.py"])
+        self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
+        self.assertIn("from pricing import price", test.read_text())
+        use(["python", "-m", "pytest", "-q", test.name])
+        with mock.patch.dict(self.env, {"PYTEST_ADDOPTS": "-o python_functions=check*"}):
+            self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
+        self.payload(*args, "--apply")
+        self.assertIn("from pricing import checkPrice", test.read_text())
+
+    def test_new_nested_ignored_collection_inputs_abort_publication(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("def price(cents): return cents + 1\n")
+        with Path(".gitignore").open("a") as stream:
+            stream.write("ci/\n")
+        late = Path("ci/new/settings/pytest.ini")
+        publish = cmd_symbols.publish_source
+        def add_config(*args):
+            publish(*args)
+            late.parent.mkdir(parents=True)
+            late.write_text("[pytest]\npython_functions = check*\n")
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=add_config):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
+        self.assertIn("def price(", source.read_text())
+        self.assertTrue(late.is_file())
+
+    def test_new_local_policy_override_invalidates_rename(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("def price(cents): return cents + 1\n")
+        local = cmd_symbols.policy.local_policy_path(self.repo)
+        engine = cmd_symbols.engine_report
+        def change_command(*args):
+            report = engine(*args)
+            self.assertFalse(report["incomplete"], report["warnings"])
+            cmd_symbols.policy.write_json(local, {"version": 1, "checks": [
+                {"id": "ci", "paths": ["**"], "command": ["pytest", "-o", "python_functions=check*"]}]})
+            return report
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=change_command):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
+        self.assertIn("def price(", source.read_text())
