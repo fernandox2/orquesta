@@ -279,7 +279,7 @@ function analyze(input) {
     // exponentiation allocate results; overflow of this analysis stays in preview.
     const maxBits = 4096;
     let remainingNumericNodes = 100_000;
-    function numericValue(node, lookup) {
+    function numericValue(node, lookup, call) {
       if (--remainingNumericNodes < 0) return undefined;
       if (ts.isNumericLiteral(node)) return Number(node.text);
       if (ts.isBigIntLiteral(node)) {
@@ -290,10 +290,11 @@ function analyze(input) {
         return value.toString(2).length <= maxBits ? value : undefined;
       }
       if (ts.isIdentifier(node)) return lookup(node);
-      if (ts.isParenthesizedExpression(node)) return numericValue(node.expression, lookup);
+      if (ts.isCallExpression(node)) return call?.(node);
+      if (ts.isParenthesizedExpression(node)) return numericValue(node.expression, lookup, call);
       if (ts.isPrefixUnaryExpression(node)) {
         if (![syntax.PlusToken, syntax.MinusToken, syntax.TildeToken].includes(node.operator)) return undefined;
-        const value = numericValue(node.operand, lookup);
+        const value = numericValue(node.operand, lookup, call);
         if (value === undefined || value === dependent) return value;
         if (node.operator === syntax.PlusToken) return typeof value === "number" ? value : undefined;
         return node.operator === syntax.MinusToken ? -value : ~value;
@@ -302,7 +303,7 @@ function analyze(input) {
       const op = node.operatorToken.kind, compute = arithmetic.get(op);
       // Older targets lower ** to a call to the replaceable Math.pow.
       if (!compute || op === syntax.AsteriskAsteriskToken && emitTarget < ts.ScriptTarget.ES2016) return undefined;
-      const a = numericValue(node.left, lookup), b = numericValue(node.right, lookup);
+      const a = numericValue(node.left, lookup, call), b = numericValue(node.right, lookup, call);
       if (a === undefined || b === undefined) return undefined;
       if (a === dependent || b === dependent) return dependent;
       if (typeof a !== typeof b) return undefined;
@@ -317,7 +318,7 @@ function analyze(input) {
       const result = compute(a, b);
       return typeof result === "bigint" && result.toString(2).length > maxBits ? undefined : result;
     }
-    function requiredNumericArguments(fn, values) {
+    function numericBody(fn, values) {
       if (fn.asteriskToken || fn.modifiers?.some(m => m.kind === syntax.AsyncKeyword) ||
           fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === "this" ||
             p.initializer || p.dotDotDotToken || p.modifiers?.length)) return null;
@@ -339,7 +340,7 @@ function analyze(input) {
       let returned = fn.body;
       if (ts.isBlock(returned)) {
         const statements = returned.statements;
-        if (!statements.length) return required;
+        if (!statements.length) return { required };
         const last = statements[statements.length - 1];
         if (!ts.isReturnStatement(last)) return null;
         for (const statement of statements.slice(0, -1)) {
@@ -354,19 +355,39 @@ function analyze(input) {
         returned = last.expression;
       }
       if (!returned || ts.isStringLiteralLike(returned) ||
-          [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(returned.kind)) return required;
-      return numeric(returned) === undefined ? null : required;
+          [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(returned.kind)) return { required };
+      const value = numeric(returned);
+      return value === undefined ? null : { required, value };
     }
-    const numericInputs = selectedFunction && requiredNumericArguments(selectedFunction);
+    const numericInputs = selectedFunction && numericBody(selectedFunction)?.required;
+    function verifiedCall(args, lookup) {
+      if (!numericInputs || args.some(ts.isSpreadElement)) return null;
+      const values = new Map();
+      for (const i of numericInputs) {
+        if (!args[i]) return null;
+        const value = numericValue(args[i], lookup);
+        const type = checker.getTypeAtLocation(selectedFunction.parameters[i]).flags;
+        if (value === undefined || type & ts.TypeFlags.NumberLike && typeof value !== "number" ||
+            type & ts.TypeFlags.BigIntLike && typeof value !== "bigint") return null;
+        values.set(i, value);
+      }
+      return numericBody(selectedFunction, values);
+    }
     const frameWarning = "The function or its inputs may execute code that observes its stack frame; inspect the preview.";
     if (selectedFunction && !numericInputs) applyWarnings.add(frameWarning);
     let checkedNumericCall = false;
     const uses = new Set(editStarts.keys());
     const meaning = ts.SymbolFlags.Value | ts.SymbolFlags.Type | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
-    if (lexicalKind === "function") {
-      // Aliased imports retain their local names but still observe the renamed function.
+    const semanticLocations = [...locations];
+    if (lexicalKind) {
+      // The emitter may substitute a live import for an unchanged local alias.
+      // Its enclosing function's printed source then depends on the export name.
       for (const group of service.findReferences(target, offset) || []) {
-        for (const ref of group.references) uses.add(spanKey(ref.fileName, ref.textSpan.start));
+        for (const ref of group.references) {
+          const id = spanKey(ref.fileName, ref.textSpan.start);
+          if (!uses.has(id)) semanticLocations.push(ref);
+          uses.add(id);
+        }
       }
     }
     if (input.to && (!lexicalKind || ![input.to, name].every(n => /^[a-z][a-zA-Z0-9_]*$/.test(n)))) {
@@ -395,11 +416,19 @@ function analyze(input) {
     // outer functions, even when their own names did not change.
     const enclosing = new Set(), sourceBindings = new Set();
     let sourceUncertain = false;
+    const esModuleFormats = new Set([ts.ModuleKind.ES2015, ts.ModuleKind.ES2020, ts.ModuleKind.ES2022, ts.ModuleKind.ESNext]
+      .filter(kind => typeof kind === "number"));
     if (input.to) {
-      for (const loc of locations) {
+      for (const loc of semanticLocations) {
         const file = program.getSourceFile(loc.fileName);
         if (!file || !editable.has(key(file.fileName))) continue;
-        for (let node = ts.getTokenAtPosition(file, loc.textSpan.start); node && !ts.isSourceFile(node); node = node.parent) {
+        const token = ts.getTokenAtPosition(file, loc.textSpan.start);
+        // A native ES module still prints a named import's unedited local
+        // binding. Other emit formats can substitute a property read here.
+        if (!editStarts.has(spanKey(file.fileName, loc.textSpan.start)) &&
+            esModuleFormats.has(program.getEmitModuleFormatOfFile?.(file)) &&
+            checker.getSymbolAtLocation(token)?.declarations?.some(ts.isImportSpecifier)) continue;
+        for (let node = token; node && !ts.isSourceFile(node); node = node.parent) {
           if (ts.isClassLike(node)) sourceUncertain = true;
           if (ts.isFunctionLike(node) && node.body && node !== selectedFunction) enclosing.add(node);
         }
@@ -430,13 +459,18 @@ function analyze(input) {
       let expr = statements ? statements[0].expression : fn.body;
       if (!expr) return false;
       while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
-      const literalNumber = arg => numericValue(arg, id =>
-        selectedConstant && isSelectedProperty(bindingAt(id)) ? numericValue(selectedConstant, () => undefined) : undefined);
-      if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && isSelectedProperty(bindingAt(expr.expression))) {
-        return expr.arguments.every(arg => literalNumber(arg) !== undefined || ts.isStringLiteralLike(arg) ||
-          [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(arg.kind));
+      const constant = id => selectedConstant && isSelectedProperty(bindingAt(id))
+        ? numericValue(selectedConstant, () => undefined) : undefined;
+      function selectedCall(node) {
+        if (!selectedFunction || !ts.isIdentifier(node.expression) || !isSelectedProperty(bindingAt(node.expression))) return null;
+        // Even unused arguments are evaluated inside the enclosing frame.
+        if (!node.arguments.every(arg => numericValue(arg, constant) !== undefined || ts.isStringLiteralLike(arg) ||
+            [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(arg.kind))) return null;
+        return verifiedCall(node.arguments, constant);
       }
-      return ts.isIdentifier(expr) && isSelectedProperty(bindingAt(expr)) || literalNumber(expr) !== undefined;
+      if (ts.isCallExpression(expr)) return !!selectedCall(expr);
+      return ts.isIdentifier(expr) && isSelectedProperty(bindingAt(expr)) ||
+        numericValue(expr, constant, call => selectedCall(call)?.value) !== undefined;
     }
     for (const fn of enclosing) if (!directSourceCaller(fn)) sourceUncertain = true;
     const staticSourceExports = new Set();
@@ -445,12 +479,15 @@ function analyze(input) {
     if (input.to) {
       for (const file of program.getSourceFiles()) {
         const id = key(file.fileName);
-        if (!renamedFiles.has(id)) continue;
+        if (!editable.has(id)) continue;
         const module = checker.getSymbolAtLocation(file);
         if (!module) continue;
         const exports = checker.getExportsOfModule(module);
         const exposesSource = symbol => sourceBindings.has(symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
-        if (exports.some(symbol => symbol.getName() === name || exposesSource(symbol))) renamedExports.add(id);
+        // Resolved public symbols follow named reexports across unchanged forwarding
+        // modules. The native CommonJS default can expose the whole set at runtime.
+        if (exports.some(symbol => renamedFiles.has(id) && symbol.getName() === name ||
+            isSelectedProperty(symbol) || exposesSource(symbol))) renamedExports.add(id);
         // A literal CommonJS named export remains traceable through TS's alias
         // symbol. Every other use of this namespace or function is still checked.
         if (!sourceBindings.size || file.impliedNodeFormat === ts.ModuleKind.ESNext) continue;
@@ -468,6 +505,7 @@ function analyze(input) {
         }
       }
     }
+    const affectedModules = new Set([...renamedFiles, ...renamedExports]);
     function exposesModuleNamespace(node) {
       // A star can put the entire module object behind any exported name. An
       // import-equals reference can hand out the same object through CommonJS.
@@ -479,7 +517,7 @@ function analyze(input) {
       if (!(clause || ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) || !node.name) return false;
       const binding = checker.getSymbolAtLocation(node.name);
       const resolved = binding?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(binding) : binding;
-      if (resolved?.declarations?.some(d => ts.isSourceFile(d) && renamedFiles.has(key(d.fileName)))) return true;
+      if (resolved?.declarations?.some(d => ts.isSourceFile(d) && affectedModules.has(key(d.fileName)))) return true;
 
       // In Node, an ES default import from CommonJS can receive module.exports
       // even when TypeScript resolves it to an explicitly declared default.
@@ -488,7 +526,7 @@ function analyze(input) {
       const declaration = ts.findAncestor(node, parent => ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent));
       if (!declaration?.moduleSpecifier) return false;
       return checker.getSymbolAtLocation(declaration.moduleSpecifier)?.declarations?.some(d =>
-        ts.isSourceFile(d) && renamedFiles.has(key(d.fileName)) && d.impliedNodeFormat !== ts.ModuleKind.ESNext);
+        ts.isSourceFile(d) && affectedModules.has(key(d.fileName)) && d.impliedNodeFormat !== ts.ModuleKind.ESNext);
     }
     const processLoaders = new Set(["getBuiltinModule", "mainModule", "binding", "_linkedBinding", "dlopen"]);
     function exposesProcessImport(declaration, aliases) {
@@ -634,16 +672,7 @@ function analyze(input) {
                 const args = expression.parent.arguments;
                 // An annotation or cast cannot prevent an object from running its
                 // valueOf/Symbol.toPrimitive while this frame is active.
-                const values = new Map();
-                for (const i of numericInputs) {
-                  if (!args[i]) continue;
-                  const value = numericValue(args[i], () => undefined);
-                  const type = checker.getTypeAtLocation(selectedFunction.parameters[i]).flags;
-                  if (type & ts.TypeFlags.NumberLike && typeof value !== "number" ||
-                      type & ts.TypeFlags.BigIntLike && typeof value !== "bigint") continue;
-                  values.set(i, value);
-                }
-                if (args.some(ts.isSpreadElement) || !requiredNumericArguments(selectedFunction, values)) {
+                if (!verifiedCall(args, () => undefined)) {
                   applyWarnings.add(frameWarning);
                 }
               }

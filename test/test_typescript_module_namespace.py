@@ -449,3 +449,114 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
                 result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("stack frame", result.stderr)
+
+    def test_emitted_aliases_change_the_reflected_commonjs_function(self):
+        source = self.repo / "pricing.cts"
+        caller = self.repo / "caller.cts"
+        (self.repo / "consumer.mts").write_text(
+            'import {render} from "./caller.cjs";\n'
+            'if (render() !== 5 || !String(render).includes(".pr")) throw Error("changed");\n')
+        cases = [("function price() { return 5; }", "calculate()"), ("const price = 4;", "calculate + 1")]
+        for declaration, expression in cases:
+            with self.subTest(expression=expression):
+                source.write_text("export " + declaration + "\n")
+                original = ('import {price as calculate} from "./pricing.cjs";\n'
+                            'export function render() { return ' + expression + '; }\n')
+                caller.write_text(original)
+                self.assertEqual(self.run_consumer().returncode, 0)
+                emitted = Path(self.tmp, "built/caller.cjs")
+                self.assertIn(".price", emitted.read_text())
+                for file in (source, caller):
+                    file.write_text(file.read_text().replace("price", "subtotal"))
+                self.assertIn("changed", self.run_consumer().stderr)
+                self.assertIn(".subtotal", emitted.read_text())
+                for file in (source, caller):
+                    file.write_text(file.read_text().replace("subtotal", "price"))
+                column = source.read_text().index("price") + 1
+                result = self.run_orquesta("rename", "pricing.cts:1:" + str(column), "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("enclosing callable", result.stderr)
+                self.assertEqual(caller.read_text(), original)
+
+    def test_commonjs_forwarders_expose_edited_source_as_a_namespace(self):
+        source = self.repo / "pricing.cts"
+        original = ("const price = 5;\n"
+                    "export function render() { return price + 1; }\n")
+        source.write_text(original)
+        (self.repo / "middle.cts").write_text('export {render as display} from "./pricing.cjs";\n')
+        (self.repo / "api.cts").write_text('export {display as show} from "./middle.cjs";\n')
+        (self.repo / "consumer.mts").write_text(
+            'import api from "./api.cjs";\n'
+            'if (!Object.values(api).some(value => String(value).includes("return pr"))) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        source.write_text(original.replace("price", "subtotal"))
+        self.assertIn("changed", self.run_consumer().stderr)
+        source.write_text(original)
+        result = self.run_orquesta("rename", "pricing.cts:1:7", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("namespace", result.stderr)
+        self.assertEqual(source.read_text(), original)
+
+    def test_static_callers_compose_verified_return_values_with_primitive_arithmetic(self):
+        cases = [
+            ("number", "n ** 2", "price(5) + 1", "26"),
+            ("bigint", "n + 2n", "price(5n) * (price(1n) + 1n)", "28n"),
+        ]
+        for kind, body, expr, expected in cases:
+            with self.subTest(kind=kind):
+                source = self.repo / "pricing.cts"
+                source.write_text("export function price(n: " + kind + ") { return " + body + "; }\n")
+                caller = self.repo / "caller.cts"
+                caller.write_text('import {price as calculate} from "./pricing.cjs";\n'
+                                  'export function render() { return ' + expr.replace("price", "calculate") + '; }\n')
+                (self.repo / "consumer.mts").write_text(
+                    'import {render} from "./caller.cjs";\nif (render() !== ' + expected + ') throw Error();\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                emitted = Path(self.tmp, "built/caller.cjs")
+                self.assertIn(".price)", emitted.read_text())
+                result = self.run_orquesta("rename", "pricing.cts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.run_consumer().returncode, 0)
+                self.assertIn(".subtotal)", emitted.read_text())
+
+    def test_direct_static_caller_keeps_numeric_composition_after_the_edit(self):
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price(n: number) { return n * 2; }\n"
+                          "export function render() { return price(5) + 1; }\n")
+        (self.repo / "consumer.mts").write_text(
+            'import {render} from "./pricing.mjs";\nif (render() !== 11) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("return subtotal(5) + 1", source.read_text())
+        self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_caller_with_unverified_operand_remains_in_preview(self):
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price() { return 5; }\n"
+                          "export function render(value: any) { return price() + value; }\n")
+        (self.repo / "consumer.mts").write_text(
+            'import {render} from "./pricing.mjs";\nconst operand = { valueOf() { return 3; } };\n'
+            'if (render(operand) !== 8) throw Error();\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enclosing callable", result.stderr)
+
+    def test_native_esm_leaves_an_unedited_local_alias_in_the_observed_source(self):
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price() { return 5; }\n")
+        (self.repo / "caller.mts").write_text(
+            'import {price as calculate} from "./pricing.mjs";\n'
+            'export function render() { return calculate(); }\n')
+        (self.repo / "consumer.mts").write_text(
+            'import {render} from "./caller.mjs";\n'
+            'if (render() !== 5) throw Error();\nconsole.log(String(render));\n')
+        before = self.run_consumer()
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertIn("return calculate()", before.stdout)
+        result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.run_consumer()
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(after.stdout, before.stdout)
