@@ -83,13 +83,42 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.queries(), ["view"] * 3)
 
+        for restricted_rollup in (False, True):
+            with self.subTest(restricted_rollup=restricted_rollup):
+                count = Path(self.tmp) / "poll-count"
+                count.write_text("0")
+                self.fake("gh", f"""
+                    counter = {str(count)!r}
+                    with open(counter) as saved:
+                        n = int(saved.read())
+                    if ARGV[:2] != ["pr", "view"]:
+                        print("HTTP 403: unavailable pagination", file=sys.stderr)
+                        sys.exit(1)
+                    if "statusCheckRollup" in ARGV[-1]:
+                        n += 1
+                        with open(counter, "w") as saved:
+                            saved.write(str(n))
+                        if {restricted_rollup!r} and n < 4:
+                            print("HTTP 403: unavailable check rollup", file=sys.stderr)
+                            sys.exit(1)
+                    head = "b" * 40 if n >= 4 else "a" * 40
+                    checks = [dict(name="unit", conclusion="SUCCESS")] * (1 if n >= 4 else 100)
+                    print(json.dumps(dict(headRefOid=head, url="https://github.com/test/repo/pull/7", statusCheckRollup=checks)))
+                """)
+                before = len(self.fake_calls("gh"))
+                result = self.wait_ci("--sha", "b" * 12)
+                self.assertEqual((result.returncode, count.read_text()), (0, "4"), result.stderr)
+                calls = [call["argv"] for call in self.fake_calls("gh")[before:]]
+                self.assertTrue(all(call[:2] == ["pr", "view"] for call in calls))
+                self.assertEqual(sum(call[-1] == "headRefOid,url" for call in calls), 3 if restricted_rollup else 0)
+
     def test_diagnosis_uses_only_the_failed_job_on_the_snapshot_head(self):
         link = "https://github.com/test/repo/actions/runs/12/job/23"
         self.fake("gh", f"""
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps({{"headRefOid":"abcdef", "url":"https://github.com/test/repo/pull/7",
                     "statusCheckRollup":[{{"name":"unit","conclusion":"FAILURE","detailsUrl":{link!r}}}]}}))
-            elif ARGV[0] == "api" and any("/runs/12/jobs?filter=latest" in a for a in ARGV):
+            elif ARGV[0] == "api" and any("/runs/12/jobs?filter=" in a for a in ARGV):
                 print(json.dumps([dict(total_count=1,jobs=[dict(head_sha="abcdef",run_id=12,id=23,name="unit")])]))
             elif ARGV[0] == "api":
                 print(json.dumps({{"head_sha":os.getenv("TEST_JOB_SHA","abcdef"),"run_id":12,

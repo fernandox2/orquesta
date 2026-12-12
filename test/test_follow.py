@@ -245,6 +245,63 @@ class FollowTests(OrquestaTestCase):
         sleep.assert_called_once()
         self.assertEqual(len(requests), 3)
 
+    def test_resume_migrates_existing_follow_without_losing_its_snapshot(self):
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        dbfile.parent.mkdir()
+        with self.patched_environ():
+            saved = cmd_follow.observe(URL)
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("""CREATE TABLE follows (url TEXT PRIMARY KEY, number INTEGER, goal TEXT, required TEXT,
+                       snapshot TEXT, seen TEXT, observed REAL, selected REAL, monitor INTEGER, interval INTEGER,
+                       owner TEXT, expires REAL)""")
+            db.execute("INSERT INTO follows VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (URL, 7, "checks", "[]", json.dumps(saved), json.dumps(saved), 42, 42, 0, 30, None, 0))
+        self.set_state("offline")
+        result = self.cli("resume", "7", code=3)
+        self.assertEqual((result["fresh"], result["sha"], result["observed_at"]), (False, ONE, 42))
+        with closing(cmd_follow.connect(dbfile)) as db:
+            row = cmd_follow.select(db, URL)
+            self.assertEqual((row["lease_epoch"], json.loads(row["snapshot"])), (0, saved))
+
+    def test_finished_lease_rejects_late_worker_observations(self):
+        self.set_state(observation(status="IN_PROGRESS"))
+        self.cli("follow", "7", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with self.patched_environ():
+            pending = cmd_follow.observe(URL)
+            self.set_state(observation())
+            green = cmd_follow.observe(URL)
+        # A different head, even when complete, cannot revive a superseded generation.
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced), closing(cmd_follow.connect(dbfile)) as db:
+                db.execute("UPDATE follows SET owner='restricted',expires=0,monitor=1,snapshot=?",
+                           (json.dumps(pending),))
+                old_epoch = cmd_follow.select(db, URL)["lease_epoch"]
+                late = {**pending, "sha": TWO} if replaced else {**green, "checks_complete": False, "checks": [
+                    {"name": "Actions run 42", "state": "UNKNOWN", "resolution": "unreadable"}]}
+                responses = [pending, green] if replaced else [green]
+
+                def poll(_):
+                    if responses:
+                        with mock.patch.object(cmd_follow, "observe", side_effect=list(responses)):
+                            responses.clear()
+                            opts = cmd_follow.parse("resume", ["7"])
+                            if replaced:
+                                self.assertTrue(cmd_follow.run("resume", opts)["monitoring"])
+                            self.assertEqual(cmd_follow.run("resume", opts)["decision"], "goal-met")
+                    return late
+
+                with mock.patch.object(cmd_follow, "observe", side_effect=poll), \
+                        mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                        mock.patch.object(cmd_follow, "start_worker") as start, \
+                        mock.patch.object(cmd_follow.time, "sleep", side_effect=AssertionError("finished lease renewed")):
+                    cmd_follow.worker(dbfile, URL, "restricted")
+                self.assertEqual(start.call_count, int(replaced))
+                row = cmd_follow.select(db, URL)
+                self.assertEqual((row["owner"], row["lease_epoch"], json.loads(row["snapshot"])),
+                                 (None, old_epoch + int(replaced), green))
+                self.assertEqual(db.execute("SELECT count(*) FROM transitions").fetchone()[0], 0)
+
     def test_session_with_working_credentials_replaces_the_failed_worker(self):
         self.set_state(observation(status="IN_PROGRESS"))
         self.cli("follow", "7", "--once")
@@ -292,7 +349,7 @@ class FollowTests(OrquestaTestCase):
             # An equally restricted client leaves the backing-off worker in place.
             cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
             replacement.assert_not_called()
-            self.set_state(observation(TWO, statusCheckRollup=[{**check, "status": "IN_PROGRESS", "conclusion": ""}], latest_jobs=[job]))
+            self.set_state(observation(TWO, statusCheckRollup=[{**check, "status": "IN_PROGRESS", "conclusion": ""}], latest_jobs=[job], all_jobs=[job]))
             result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
             self.assertTrue(result["fresh"] and result["monitoring"])
             self.assertEqual(result["decision"], "waiting-checks")
@@ -419,7 +476,7 @@ class FollowTests(OrquestaTestCase):
             data = json.load(open(os.environ["TEST_PR_STATE"]))
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps(data))
-            elif ARGV[0] == "api" and any("/runs/42/jobs?filter=latest" in arg for arg in ARGV):
+            elif ARGV[0] == "api" and any("/runs/42/jobs?filter=" in arg for arg in ARGV):
                 if data["latest"] == "forbidden":
                     print("HTTP 403: Actions jobs are unavailable", file=sys.stderr)
                     sys.exit(1)
@@ -545,10 +602,21 @@ class FollowTests(OrquestaTestCase):
         first, second, third = job("unit", 10, 1), job("unit", 20, 2), job("lint", 30, 3)
         for attempt in (None, 1):
             ordinary = {**first, "run_attempt": attempt}
-            self.set_state(observation(statusCheckRollup=[check(first, "SUCCESS")], latest_jobs=[ordinary]))
+            self.set_state(observation(statusCheckRollup=[check(first, "SUCCESS")], latest_jobs=[ordinary], all_jobs=[ordinary]))
             before = len(self.fake_calls("gh"))
             self.assertEqual(wait("0").returncode, 0)
-            self.assertFalse(any("filter=all" in arg for call in self.fake_calls("gh")[before:] for arg in call["argv"]))
+            self.assertTrue(any("filter=all" in arg for call in self.fake_calls("gh")[before:] for arg in call["argv"]))
+        # Older GitHub responses omit run_attempt. Identifiers alone cannot order same-name jobs.
+        unit, other = ({k: v for k, v in job.items() if k != "run_attempt"} for job in (first, second))
+        for history, outcome, expected in (([unit], "SUCCESS", "goal-met"), ([unit], "FAILURE", "failed"),
+                                           ([unit, other], "SUCCESS", "waiting-checks"),
+                                           ([unit, other], "FAILURE", "waiting-checks"),
+                                           ("forbidden", "SUCCESS", "unknown-checks")):
+            with self.subTest(history=history, outcome=outcome):
+                self.set_state(observation(statusCheckRollup=[check(unit, outcome)], latest_jobs=[unit], all_jobs=history))
+                self.assertEqual(self.cli("follow", "7", "--once")["decision"], expected)
+                result = wait("1" if history == "forbidden" else "0")
+                self.assertEqual(result.returncode, {"goal-met": 0, "failed": 1, "waiting-checks": 2, "unknown-checks": 3}[expected])
         for attempt in (None, 1, 2):
             with self.subTest(hidden_attempt=attempt):
                 retained = first if attempt != 2 else second
@@ -621,7 +689,7 @@ class FollowTests(OrquestaTestCase):
                 waiting = cmd_follow.run("follow", cmd_follow.parse("follow", opts))
                 self.assertEqual((waiting["decision"], waiting["head_review"], waiting["monitoring"]), ("waiting-checks", "APPROVED", True))
                 worker.assert_called_once()
-                self.set_state(observation(statusCheckRollup=checks, review_rows=[review("approved")], latest_jobs=[action]))
+                self.set_state(observation(statusCheckRollup=checks, review_rows=[review("approved")], latest_jobs=[action], all_jobs=[action]))
                 complete = cmd_follow.run("resume", cmd_follow.parse("resume", []))
                 self.assertEqual((complete["decision"], complete["monitoring"]), ("goal-met", False))
 

@@ -106,13 +106,25 @@ def rollup_check(item):
             "link": item.get("detailsUrl") or item.get("targetUrl")}
 
 
-def snapshot_checks(pr):
-    value = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid,statusCheckRollup,url"])
-    if (not isinstance(value, dict) or not isinstance(value.get("headRefOid"), str)
-            or "statusCheckRollup" not in value or not isinstance(value.get("statusCheckRollup"), (type(None), list))
-            or not isinstance(value.get("url"), str)):
+def snapshot_checks(pr, expected_head=None):
+    try:
+        value = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid,statusCheckRollup,url"])
+    except GhFalla as error:
+        if not expected_head:
+            raise
+        # A token can read the PR head even when it cannot read the old checks.
+        value = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid,url"])
+        head = value.get("headRefOid") if isinstance(value, dict) else None
+        if isinstance(head, str) and head and not head.startswith(expected_head):
+            return head, value.get("url"), []
+        raise error
+    if not isinstance(value, dict) or not isinstance(value.get("headRefOid"), str) or not value["headRefOid"]:
+        raise GhFalla("unexpected head from gh pr view")
+    head, url = value["headRefOid"], value.get("url")
+    if expected_head and not head.startswith(expected_head):
+        return head, url, []
+    if not isinstance(url, str) or "statusCheckRollup" not in value or not isinstance(value["statusCheckRollup"], (type(None), list)):
         raise GhFalla("unexpected output from gh pr view")
-    head, url = value["headRefOid"], value["url"]
     raw = value["statusCheckRollup"] or []
     return head, url, [rollup_check(item) for item in complete_rollup(raw, head, url)]
 
@@ -198,14 +210,9 @@ def actions_attempts(items, job_ids, url, head, run):
     names = Counter(item["name"] for item in items)
     try:
         active = jobs_for_run(parsed.hostname, repo, run, head, "latest")
-        # The documented latest list suffices for an ordinary run with no rerun signal.
-        # A retained job can be obsolete even when both short views list exactly the same IDs.
-        ordinary = set(active.values()) in ({1}, {None}) and len({name for name, _ in active}) == len(active)
-        if ordinary and active.keys() == observed.keys() and len(observed) == len(items):
-            return items
-        if active.keys() & observed.keys() and (not ordinary or active.keys() <= observed.keys()):
-            # Job IDs and timestamps do not establish attempt order. Confirm omitted jobs
-            # were retired and that no newer attempt exists before trusting a partial match.
+        if active.keys() & observed.keys():
+            # The rollup and latest list can agree while both omit a rerun.
+            # Only the full history can confirm membership, even without run_attempt.
             history = jobs_for_run(parsed.hostname, repo, run, head, "all")
             if active.keys() <= observed.keys() and len(observed) == len(items) and retired_jobs_confirmed(active, observed, history):
                 return [item for key, item in observed.items() if key in active]
@@ -305,7 +312,7 @@ def complete_rollup(raw, head, url):
 
 
 def evaluar(opciones):
-    head, pr_url, checks = snapshot_checks(opciones["pr"])
+    head, pr_url, checks = snapshot_checks(opciones["pr"], opciones["sha"])
     if opciones["sha"] and not head.startswith(opciones["sha"]):
         return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
     opciones["snapshot"] = head, pr_url

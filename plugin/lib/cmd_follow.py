@@ -27,7 +27,8 @@ TARGETS = ("checks", "approval", "merge")
 SCHEMA = """CREATE TABLE IF NOT EXISTS follows (
     url TEXT PRIMARY KEY, number INTEGER NOT NULL, goal TEXT NOT NULL, required TEXT NOT NULL,
     snapshot TEXT NOT NULL, seen TEXT, observed REAL NOT NULL, selected REAL NOT NULL,
-    monitor INTEGER NOT NULL, interval INTEGER NOT NULL, owner TEXT, expires REAL NOT NULL DEFAULT 0
+    monitor INTEGER NOT NULL, interval INTEGER NOT NULL, owner TEXT, expires REAL NOT NULL DEFAULT 0,
+    lease_epoch INTEGER NOT NULL DEFAULT 0
 )"""
 
 
@@ -266,6 +267,16 @@ def connect(path):
     return db
 
 
+def ensure_schema(db):
+    db.execute(SCHEMA)
+    # An existing monitor and its snapshots survive upgrades. Serialize concurrent migrations.
+    if "lease_epoch" not in {col["name"] for col in db.execute("PRAGMA table_info(follows)")}:
+        db.execute("BEGIN IMMEDIATE")
+        if "lease_epoch" not in {col["name"] for col in db.execute("PRAGMA table_info(follows)")}:
+            db.execute("ALTER TABLE follows ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
+        db.commit()
+
+
 def select(db, ref):
     if ref is None:
         row = db.execute("SELECT * FROM follows ORDER BY selected DESC, url LIMIT 1").fetchone()
@@ -322,9 +333,15 @@ def worker(path, url, owner):
             if row["owner"] != owner or not row["monitor"]:
                 return
             interval = row["interval"]
+            epoch = row["lease_epoch"]
             snap, latest, problem = current_observation(db, url, allow_cached=True)
-            if not latest["monitor"] or latest["owner"] not in (None, owner):
+            if not latest["monitor"] or latest["lease_epoch"] != epoch or latest["owner"] not in (None, owner):
                 return
+            if latest["owner"] is None:
+                # Another session finished this lease. Only a complete observation of
+                # a different head, re-read after the competing write, can restart it.
+                if problem or not snap.get("checks_complete", True) or snap["sha"] == json.loads(latest["snapshot"])["sha"]:
+                    return
             if not problem:
                 payload = json.dumps(snap)
                 done = decision(snap, latest["goal"], json.loads(latest["required"]))[2]
@@ -365,7 +382,7 @@ def run(command, args):
     owner = None
     problem = None
     with closing(connect(path)) as db:
-        db.execute(SCHEMA)
+        ensure_schema(db)
         db.execute("""CREATE TABLE IF NOT EXISTS transitions(
                    id INTEGER PRIMARY KEY, url TEXT NOT NULL, observation TEXT NOT NULL)""")
         ref = args.pr if command == "follow" else select(db, args.pr)["url"]
@@ -374,6 +391,7 @@ def run(command, args):
         url = snap["url"]
         seen = row["seen"] if row else None
         current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)
+        epoch = row["lease_epoch"] if row else 0
         if command == "follow":
             goal, required, interval = args.until, sorted(set(args.require)), args.interval
             monitor = not args.once
@@ -391,6 +409,7 @@ def run(command, args):
         watching = monitor and (not done or problem is not None)
         if watching and not problem and (not current_owner or (expires <= now and not unreadable_checks(snap))):
             owner = current_owner = uuid.uuid4().hex
+            epoch += 1
             expires = now + interval + 45
         if not watching:
             current_owner, expires = None, 0
@@ -407,10 +426,10 @@ def run(command, args):
         if problem:
             result["error"] = problem
         db.execute("""INSERT OR REPLACE INTO follows
-                    (url,number,goal,required,snapshot,seen,observed,selected,monitor,interval,owner,expires)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (url,number,goal,required,snapshot,seen,observed,selected,monitor,interval,owner,expires,lease_epoch)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (url, snap["number"], goal, json.dumps(required), payload, seen if problem else payload, observed,
-                    now, int(monitor), interval, current_owner, expires))
+                    now, int(monitor), interval, current_owner, expires, epoch))
         db.commit()
     if owner:
         try:
