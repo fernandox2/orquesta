@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from orquesta_platform import native_path, which
+from orquesta_platform import native_path, popen_group, terminate_tree, which
 
 POLICY_FILE = ".orquesta.json"
 RISKS = ("mechanical", "logic", "critical")
@@ -339,6 +339,22 @@ def selected(entries_, paths, risk):
     ]
 
 
+def _isolated_check(command, cwd, environment, timeout):
+    """Terminate the check's process group on timeout or interruption.
+
+    POSIX retains the group after its leader exits. On Windows taskkill /T
+    follows live parent links and can only reach workers still in that tree.
+    """
+    with popen_group(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            terminate_tree(process, grace_seconds=0)
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def run_check(root, entry, deadline=None, include_stderr=False, environment=None):
     cwd = (root / entry.get("cwd", ".")).resolve()
     start = time.monotonic()
@@ -361,10 +377,12 @@ def run_check(root, entry, deadline=None, include_stderr=False, environment=None
         if timeout <= 0:
             return None, "task budget exhausted", 0
     try:
-        result = subprocess.run(
-            [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, env=environment,
-            timeout=timeout, encoding="utf-8", errors="replace",
-        )
+        command = [executable, *args]
+        if environment is None:
+            result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=timeout, encoding="utf-8", errors="replace")
+        else:
+            result = _isolated_check(command, cwd, environment, timeout)
         output = (result.stdout + "\n" + result.stderr) if include_stderr or result.returncode else result.stdout
         if result.returncode < 0:
             message = f"Process terminated by signal {-result.returncode}"
@@ -658,8 +676,9 @@ def run_test_check(root, entry, deadline=None, observation_status=None):
     return code, detail, seconds, None, None, []
 
 
-def metric(root, entry, deadline):
-    code, output, _ = run_check(root, entry, deadline)
+def metric(root, entry, deadline, environment=None):
+    options = {"environment": environment} if environment is not None else {}
+    code, output, _ = run_check(root, entry, deadline, **options)
     if code == 0:
         try:
             value = float(output.strip())
