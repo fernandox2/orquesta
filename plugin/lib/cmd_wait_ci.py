@@ -110,6 +110,20 @@ def snapshot_checks(pr):
     return head, url, [rollup_check(item) for item in complete_rollup(raw, head, url)]
 
 
+def action_job(pr_url, link_url):
+    try:
+        link = urlsplit(link_url or "")
+        pr = urlsplit(pr_url)
+    except ValueError:
+        return
+    project = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/pull/\d+/?", pr.path)
+    job = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/actions/runs/(\d+)/job/(\d+)/?", link.path)
+    if (not project or not job or not pr.hostname or link.scheme != "https" or link.netloc != pr.netloc
+            or project.groups() != job.groups()[:2]):
+        return
+    return pr.hostname, *job.groups()
+
+
 def current_job_ids(host, repo, run, head):
     pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
                          f"repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100"])
@@ -119,33 +133,35 @@ def current_job_ids(host, repo, run, head):
             raise ValueError
         by_name = {}
         for job in jobs:
-            check_id = re.fullmatch(r".*/check-runs/([0-9]+)", job["check_run_url"])
-            if not check_id or job["run_id"] != run or job["head_sha"] != head:
+            if type(job["id"]) is not int or job["id"] < 1 or job["run_id"] != run or job["head_sha"] != head:
                 raise ValueError
-            by_name.setdefault(job["name"], set()).add(int(check_id[1]))
+            by_name.setdefault(job["name"], set()).add(job["id"])
+        if sum(len(ids) for ids in by_name.values()) != len(jobs):
+            raise ValueError
         return by_name
     except (KeyError, TypeError, ValueError, IndexError):
         raise GhFalla("incomplete list of current jobs for the PR head") from None
 
 
 def latest_check_attempts(raw, url=None, head=None):
-    groups = {}
+    groups, job_ids = {}, {}
     for index, item in enumerate(raw):
         run = (item.get("checkSuite") or {}).get("workflowRun") or {}
         workflow = run.get("workflow") or {}
         if workflow.get("name"):
             item = {**item, "workflowName": workflow["name"]}
+        job = action_job(url, item.get("detailsUrl")) if url else None
         if item.get("context"):
             key = ("status", item["context"])
-        elif url and run.get("databaseId") and item.get("databaseId") and item.get("name"):
-            key = ("rerun", run["databaseId"], item["name"])
+        elif job and item.get("name"):
+            job_ids[item["detailsUrl"]] = int(job[4])
+            key = ("rerun", int(job[3]), item["name"])
         else:
             key = ("individual", index)
         groups.setdefault(key, []).append(item)
     current, jobs = [], {}
     for key, items in groups.items():
-        if (len(items) > 1 and key[0] == "rerun" and
-                any((item["checkSuite"]["workflowRun"].get("runAttempt") or 0) > 1 for item in items)):
+        if len(items) > 1 and key[0] == "rerun":
             # Distinct jobs may have identical display names. Only GitHub's
             # list of current check IDs establishes which attempts it replaced.
             parsed = urlsplit(url)
@@ -154,11 +170,11 @@ def latest_check_attempts(raw, url=None, head=None):
             if run not in jobs:
                 jobs[run] = current_job_ids(parsed.hostname, repo, run, head)
             active = jobs[run].get(name, set())
-            available = {item["databaseId"] for item in items}
+            available = {job_ids[item["detailsUrl"]] for item in items}
             if active - available:
                 raise GhFalla("check runs changed while reading the PR head")
             if active:
-                items = [item for item in items if item["databaseId"] in active]
+                items = [item for item in items if job_ids[item["detailsUrl"]] in active]
         elif len(items) > 1 and key[0] == "status":
             dates = []
             for item in items:
@@ -177,12 +193,7 @@ def complete_rollup(raw, head, url):
     # gh pr view requests only the first 100 contexts. Fetch later pages on the immutable commit.
     if any(not isinstance(item, dict) for item in raw):
         raise GhFalla("unexpected check in PR rollup")
-    labels = [(item.get("name"), item.get("workflowName")) for item in raw
-              if item.get("name") and ("__typename" in item or "startedAt" in item or item.get("workflowName"))]
-    # The short gh view omits workflow IDs and events. Resolve duplicate job
-    # names against the same immutable head before discarding a superseded run.
-    paginated = len(raw) >= 100
-    if paginated or len(labels) != len(set(labels)):
+    if len(raw) >= 100:
         parsed = urlsplit(url)
         project = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/pull/\d+/?", parsed.path)
         if not parsed.hostname or not project:
@@ -190,8 +201,8 @@ def complete_rollup(raw, head, url):
         query = """query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) {
           repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit {
             statusCheckRollup { contexts(first:100,after:$endCursor) { pageInfo {hasNextPage endCursor}
-              nodes { ... on CheckRun {databaseId name status conclusion detailsUrl startedAt
-                checkSuite {workflowRun {databaseId runAttempt event workflow {id name}}}}
+              nodes { ... on CheckRun {name status conclusion detailsUrl startedAt
+                checkSuite {workflowRun {workflow {name}}}}
                 ... on StatusContext {context state targetUrl createdAt} }
             } }
           } } }
@@ -203,7 +214,7 @@ def complete_rollup(raw, head, url):
                    page["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"]]
         except (TypeError, KeyError):
             raise GhFalla("incomplete check rollup for the PR head") from None
-        if (paginated and len(raw) < 100) or any(not isinstance(item, dict) for item in raw):
+        if len(raw) < 100 or any(not isinstance(item, dict) for item in raw):
             raise GhFalla("incomplete check rollup for the PR head")
     return latest_check_attempts(raw, url, head)
 
@@ -265,19 +276,12 @@ def log_evidence(repo, run, job):
 
 
 def diagnose(check, head, pr_url):
-    try:
-        link = urlsplit(check.get("link") or "")
-        pr = urlsplit(pr_url)
-    except ValueError:
+    job = action_job(pr_url, check.get("link"))
+    if not job:
         return
-    project = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/pull/\d+/?", pr.path)
-    job = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/actions/runs/(\d+)/job/(\d+)/?", link.path)
-    if (not project or not job or not pr.hostname or link.scheme != "https" or link.netloc != pr.netloc
-            or project.groups() != job.groups()[:2]):
-        return
-    owner, repository, run, job_id = job.groups()
+    host, owner, repository, run, job_id = job
     try:
-        details = ejecutar_gh(["api", "--hostname", pr.hostname, f"repos/{owner}/{repository}/actions/jobs/{job_id}"], timeout=12)
+        details = ejecutar_gh(["api", "--hostname", host, f"repos/{owner}/{repository}/actions/jobs/{job_id}"], timeout=12)
     except (GhFalla, GhAusente):
         return
     if not isinstance(details, dict) or details.get("head_sha") != head or str(details.get("run_id")) != run:
@@ -288,9 +292,9 @@ def diagnose(check, head, pr_url):
         if isinstance(step, dict) and step.get("conclusion") in ("failure", "timed_out", "cancelled"):
             number = step.get("number")
             name = " ".join(str(step.get("name") or "unknown step").split())[:180]
-            location = link._replace(query="", fragment=f"step:{number}:1").geturl() if type(number) is int else check["link"]
+            location = urlsplit(check["link"])._replace(query="", fragment=f"step:{number}:1").geturl() if type(number) is int else check["link"]
             print(f"  {name} · {location}")
-    for line in log_evidence(f"{pr.hostname}/{owner}/{repository}", run, job_id):
+    for line in log_evidence(f"{host}/{owner}/{repository}", run, job_id):
         print(f"  {line}")
 
 

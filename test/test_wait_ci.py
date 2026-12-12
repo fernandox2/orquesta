@@ -135,6 +135,9 @@ class WaitCiTests(OrquestaTestCase):
                 print(json.dumps({"headRefOid":"abc", "url":"https://github.com/test/repo/pull/7",
                                   "statusCheckRollup":[passed]*100}))
             elif ARGV[:2] == ["api","graphql"] and "oid=abc" in ARGV and "--paginate" in ARGV:
+                if any("runAttempt" in arg for arg in ARGV):
+                    print("Unknown field on Enterprise Server 3.19", file=sys.stderr)
+                    sys.exit(1)
                 def page(checks):
                     return {"data":{"repository":{"object":{"statusCheckRollup":{"contexts":{"nodes":checks}}}}}}
                 print(json.dumps([page([passed]*100), page([{"context":"external","state":"FAILURE"}])]))
@@ -147,20 +150,16 @@ class WaitCiTests(OrquestaTestCase):
         early, late = "2026-11-02T09:00:00Z", "2026-11-02T09:16:00Z"
         original = {"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": early}
         retry = {**original, "conclusion": "SUCCESS", "startedAt": late}
-        workflow = {"id": "workflow-17", "name": "CI"}
-        suite = {"workflowRun": {"databaseId": 17, "runAttempt": 2, "workflow": workflow, "event": "pull_request"}}
-        nodes = [{**r, "databaseId": key, "checkSuite": suite} for key, r in ((92, retry), (76, original))]
+        nodes = [{**r, "detailsUrl": "https://github.com/test/repo/actions/runs/17/job/" + str(key),
+                  "workflowName": "CI"} for key, r in ((92, retry), (76, original))]
         snap = {"headRefOid": "a" * 40, "url": "https://github.com/test/repo/pull/7", "number": 7,
                 "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "reviewDecision": "",
-                "statusCheckRollup": [original, retry]}
+                "statusCheckRollup": nodes}
         jobs = [{"check_run_url": "https://api.github.com/repos/test/repo/check-runs/" + str(key),
                  "id": key, "run_id": 17, "name": "unit", "head_sha": snap["headRefOid"]} for key in (92, 76)]
-        pages = [{"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": nodes}}}}}}]
         self.fake("gh", f"""
             if ARGV[:2] == ["pr","view"]:
                 print(json.dumps({snap!r}))
-            elif ARGV[:2] == ["api","graphql"] and "oid=" + "a" * 40 in ARGV:
-                print(json.dumps({pages!r}))
             elif ARGV[0] == "api" and any("/runs/17/jobs?filter=latest" in v for v in ARGV):
                 current = {jobs!r} if os.getenv("TEST_BOTH_JOBS") else {jobs!r}[:1]
                 print(json.dumps([dict(total_count=len(current), jobs=current)]))
@@ -181,9 +180,9 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         observed = json.loads(result.stdout)
         self.assertEqual((observed["decision"], len(observed["checks"])), ("failed", 2))
-        # Without a proven rerun, distinct jobs retain their own conclusions.
-        first = [{**r, "checkSuite": {"workflowRun": {"runAttempt": 1, "databaseId": 17}}} for r in nodes]
-        self.assertEqual(len(cmd_wait_ci.latest_check_attempts(first, snap["url"], snap["headRefOid"])), 2)
+        # External checks with no Actions job identity remain distinct.
+        external = [{**item, "detailsUrl": "https://checks.example/unit"} for item in nodes]
+        self.assertEqual(len(cmd_wait_ci.latest_check_attempts(external, snap["url"], snap["headRefOid"])), 2)
 
     def test_timeout_reports_unmatched_head(self):
         self.scenario(checks=[GREEN], heads=["aaaaaaaaaaaa1111"])
