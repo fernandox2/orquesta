@@ -101,7 +101,7 @@ def claim(raw, kind):
     return result
 
 
-def observed_test(root, current, report, check, path, name):
+def observed_test(root, current, report, check, path, name, calls):
     if (not valid_path(path) or not short_text(name, 512) or policy.explicit_test_file(check) != path
             or not report or report.get("fingerprint") != current.get("fingerprint") or not report.get("head")):
         return None
@@ -115,10 +115,11 @@ def observed_test(root, current, report, check, path, name):
         verified = name == policy.node_test_name(root, path) and typescript_test_shape(source) is not None
     if not verified:
         return None
+    targets = verified_test_targets(root, check, path, source, calls)
     # Git can check out LF blobs as CRLF. Both supported runners treat these line endings alike.
     digest = hashlib.sha256(source.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     return {"path": path, "name": name, "command": list(check["command"]), "cwd": check.get("cwd", "."),
-            "fingerprint": current["fingerprint"], "head": report["head"], "source_sha256": digest}
+            "fingerprint": current["fingerprint"], "head": report["head"], "source_sha256": digest, "called_sources": targets}
 
 
 def capture(root, current, data, brief, response, report, comparison=None):
@@ -144,7 +145,7 @@ def capture(root, current, data, brief, response, report, comparison=None):
             proof = current_observations.get(check_id)
             if proof is None and row.get("status") == "pass" and not row.get("cached"):
                 proof = observed_test(root, current, report, checks[check_id],
-                                      row.get("executed_test_file"), row.get("executed_test_name"))
+                                      row.get("executed_test_file"), row.get("executed_test_name"), row.get("observed_calls", []))
             if proof is not None and any(link["role"] == "test" and link["path"] == proof["path"]
                                          for link in item["dependencies"]):
                 executions[check_id] = proof
@@ -210,14 +211,16 @@ def compare(root, current, data, brief, previous, report, time_left):
         observed = checks.get(name, {})
         executed = None
         reported_name = None
+        calls = []
         if observed.get("status") != "pass":
             witnesses[name] = observed.get("status", "not-selected")
         elif not observed.get("cached"):
             witnesses[name] = "passed"
             executed = observed.get("executed_test_file")
             reported_name = observed.get("executed_test_name")
+            calls = observed.get("observed_calls", [])
         else:
-            code, detail, _, executed, reported_name = policy.run_test_check(
+            code, detail, _, executed, reported_name, calls = policy.run_test_check(
                 root, configured[name], deadline=time.monotonic() + time_left())
             if code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
@@ -228,7 +231,7 @@ def compare(root, current, data, brief, previous, report, time_left):
             witnesses[name] = "replayed"
         if not isinstance(executed, str) or not executed:
             continue
-        proof = observed_test(root, current, report, configured[name], executed, reported_name)
+        proof = observed_test(root, current, report, configured[name], executed, reported_name, calls)
         if proof:
             executed_tests[name] = executed
             executions[name] = proof
@@ -464,6 +467,8 @@ def python_test_shape(source):
             if (isinstance(value, ast.Constant) and type(value.value) in (str, int, float, bool)
                     and value.lineno == value.end_lineno):
                 replacements.append((value.lineno - 1, value.col_offset, value.end_col_offset, type(value.value).__name__))
+            else:
+                return None
     for row, start, end, kind in reversed(replacements):
         lines[row] = lines[row][:start] + ("<" + kind + ">").encode() + lines[row][end:]
     return b"\n".join(lines) if replacements else None
@@ -525,6 +530,145 @@ def typescript_test_shape(source):
             return None
         result.append(raw)
     return "\n".join(result) if count and phase == "closed" else None
+
+
+def ts_import_path(test_path, specifier):
+    # Node ESM loads an explicit relative file. Packages, extension mapping,
+    # directory indexes, aliases and transpiler-managed imports remain unverified.
+    if not re.fullmatch(r"\./(?:[A-Za-z_0-9-]+/)*[A-Za-z_0-9-]+\.(?:ts|mts)", specifier):
+        return None
+    return (Path(test_path).parent / specifier).as_posix()
+
+
+def direct_python_definition(root, path, name, line):
+    source = read_source(root, path)
+    if not source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except (ValueError, SyntaxError, RecursionError):
+        return False
+    # The supplementary run cannot prove the binding was the same during the
+    # original command if module initialization conditionally replaces the export.
+    found = False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.decorator_list:
+            if node.name == name:
+                if found or node.lineno != line:
+                    return False
+                found = True
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(alias.asname or alias.name == "*" or alias.name.split(".")[0] == name for alias in node.names):
+                return False
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id != name and isinstance(node.value, ast.Constant)):
+            continue
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        else:
+            return False
+    return found and not any(isinstance(node, (ast.Global, ast.Nonlocal))
+                             or isinstance(node, ast.Attribute) and node.attr in ("modules", "__dict__", "__setattr__")
+                             or isinstance(node, ast.Name) and node.id in ("setattr", "delattr", "vars", "locals")
+                             for node in ast.walk(tree))
+
+
+def ts_export_line(root, path, symbol):
+    source = read_source(root, path)
+    # Support a direct named declaration, before executable module statements.
+    # Duplicate mentions, identifier escapes and metaprogramming can rebind an ESM
+    # live export. Unrecognized module forms need the complete review.
+    if (not source or "\\" in source or any(ord(ch) > 127 for ch in source)
+            or len(re.findall(r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])", source)) != 1):
+        return None
+    pattern = re.compile(r"export[ \t]+function[ \t]+" + re.escape(symbol) + r"[ \t]*\(")
+    for line, text in enumerate(source.splitlines(), 1):
+        text = text.strip()
+        if pattern.match(text):
+            return line
+        if (text and not text.startswith("//") and not re.fullmatch(
+                r"""import[ \t]+\{[ \t\w,]+\}[ \t]+from[ \t]+(["'])node:[\w/-]+\1;""", text)):
+            break
+    return None
+
+
+def verified_test_targets(root, check, path, source, calls):
+    # Call sites come only from the complete, previously recognized assertion
+    # grammar. A matching spelling in another module cannot certify a claim.
+    bindings = {}
+    invoked = set()
+    if path.endswith(".py"):
+        tree = ast.parse(source)
+        helpers = [node for node in tree.body if isinstance(node, ast.ImportFrom)]
+        if len(helpers) != 1 or len(helpers[0].names) != 1:
+            return []
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 and node.module.isidentifier():
+                for alias in node.names:
+                    if not alias.asname:
+                        bindings[alias.name] = (Path(check.get("cwd", ".")) / (node.module + ".py")).as_posix()
+            elif isinstance(node, ast.ClassDef):
+                for assertion in node.body[0].body:
+                    invoked.add(assertion.value.args[0].func.id)
+        observed = {(row[0], row[1]): row[2] for row in calls
+                    if isinstance(row, list) and len(row) == 3 and valid_path(row[0])
+                    and short_text(row[1], 128) and type(row[2]) is int and row[2] > 0}
+        return [{"path": bindings[name], "symbol": name, "line": observed[bindings[name], name]}
+                for name in sorted(invoked) if name in bindings and (bindings[name], name) in observed
+                and direct_python_definition(root, bindings[name], name, observed[bindings[name], name])]
+    helper = None
+    for text in source.splitlines():
+        match = TS_HELPER_IMPORT.fullmatch(text.strip())
+        if match:
+            if helper or match[2]:
+                return []
+            helper = match
+        assertion = TS_ASSERTION.fullmatch(text.strip())
+        if assertion:
+            invoked.add(assertion[1])
+    if not helper or invoked != {helper[1]}:
+        return []
+    target = ts_import_path(path, helper[4])
+    line = ts_export_line(root, target, helper[1]) if target else None
+    return [{"path": target, "symbol": helper[1], "line": line}] if line else []
+
+
+def verified_consumer(root, link, source):
+    # Establish only a static direct call. A consumer need not be executed by the
+    # test. Unknown binding scopes and dynamic, package or aliased imports get full review.
+    path, symbol = link["path"], source["symbol"]
+    text = read_source(root, path, MAX_TEST_BYTES)
+    if not text or link.get("symbol") != symbol or path == source["path"]:
+        return False
+    if path.endswith(".py") and source["path"].endswith(".py"):
+        if Path(path).parent != Path(source["path"]).parent:
+            return False
+        try:
+            tree = ast.parse(text)
+        except (ValueError, SyntaxError, RecursionError):
+            return False
+        if len(tree.body) != 2:
+            return False
+        imp, statement = tree.body
+        if (not isinstance(imp, ast.ImportFrom) or imp.level or imp.module != Path(source["path"]).stem
+                or len(imp.names) != 1 or imp.names[0].name != symbol or imp.names[0].asname):
+            return False
+        if (not isinstance(statement, ast.Assign) or len(statement.targets) != 1
+                or not isinstance(statement.targets[0], ast.Name) or statement.targets[0].id == symbol):
+            return False
+        call = statement.value
+        return (isinstance(call, ast.Call) and not call.keywords and all(isinstance(v, ast.Constant) for v in call.args)
+                and isinstance(call.func, ast.Name) and call.func.id == symbol and link.get("line") == call.lineno)
+    if Path(path).suffix not in (".mts", ".ts") or Path(source["path"]).suffix not in (".mts", ".ts"):
+        return False
+    lines = [(line, raw.strip()) for line, raw in enumerate(text.splitlines(), 1) if raw.strip()]
+    if len(lines) != 2:
+        return False
+    imp = TS_HELPER_IMPORT.fullmatch(lines[0][1])
+    invocation = re.fullmatch(rf"(?:export[ \t]+)?const[ \t]+({TS_IDENT})[ \t]*=[ \t]*"
+                              + re.escape(symbol) + rf"\([ \t]*(?:{TS_LITERAL})?[ \t]*\);", lines[1][1])
+    return bool(imp and not imp[2] and imp[1] == symbol and ts_import_path(path, imp[4]) == source["path"]
+                and invocation and invocation[1] != symbol and link.get("line") == lines[1][0])
 
 
 def validated_test_edit(root, path, commit, source):
@@ -626,6 +770,15 @@ def delta_context(root, current, data, previous, comparison, report):
                     "source_sha256": hashlib.sha256(content.replace(b"\r\n", b"\n")).hexdigest()}
         if seed != expected:
             return None, "unverified-seed-test"
+    for item in comparison["claims"]:
+        sources = [link for link in item["dependencies"] if link["role"] == "source"]
+        if len(sources) != 1:
+            return None, "unverified-source-witness"
+        target = {key: sources[0].get(key) for key in ("path", "symbol", "line")}
+        if target not in original[item["check"]]["called_sources"]:
+            return None, "unverified-source-witness"
+        if any(not verified_consumer(root, link, target) for link in item["dependencies"] if link["role"] == "consumer"):
+            return None, "unverified-consumer"
     status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
     if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):
         return None, "scope-expanded"

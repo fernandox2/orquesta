@@ -515,12 +515,12 @@ def python_test_method(root, entry, target):
 
 
 # Use CPython's normal -m entry point, with the original arguments, cwd and import path.
-# The observer writes to a private side file outside the checkout when that exact
-# unittest method returns. Project checks are never run a second time to obtain evidence.
+# This is an optional second execution after the original command passes. Its result
+# can certify a witness but can never pass, fail or replace the required check.
 PYTHON_TEST_OBSERVER = r"""
 def _orquesta_test():
-    import os, runpy, sys
-    executable, expected, module, cls, method, line, proof = SETTINGS
+    import json, os, runpy, sys
+    root, executable, expected, module, cls, method, line, proof = SETTINGS
     cwd = os.getcwd()
     sys.path[0] = cwd
     sys.argv[0] = "-m"
@@ -541,16 +541,41 @@ def _orquesta_test():
     except (OSError, SyntaxError, ValueError, RecursionError):
         pass
     active = None
+    calls = {}
+    def record_call(frame):
+        code = frame.f_code
+        path = os.path.realpath(code.co_filename)
+        if not path.startswith(root + os.sep) or not path.endswith(".py") or len(calls) >= 16:
+            return
+        key = (os.path.relpath(path, root).replace(os.sep, "/"), code.co_name, code.co_firstlineno)
+        if key in calls:
+            return
+        calls[key] = False
+        # Only an actual top-level function defined in this module's checked-out source.
+        module_file = getattr(frame.f_globals.get("__spec__"), "origin", None)
+        if (not same(path, module_file) or not same(path, frame.f_globals.get("__file__"))
+                or getattr(frame.f_globals.get(code.co_name), "__code__", None) is not code):
+            return
+        try:
+            with open(path, "rb") as stream:
+                source = stream.read(262145)
+            if len(source) <= 262144:
+                compiled = compile(source, code.co_filename, "exec", dont_inherit=True)
+                calls[key] = any(item == code for item in compiled.co_consts)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            pass
     def observe(frame, event, result):
         nonlocal active
         if event == "return" and frame is active:
             sys.setprofile(None)
             try:
                 with open(proof, "xb") as stream:
-                    stream.write(b"returned")
+                    stream.write(json.dumps([k for k, verified in calls.items() if verified]).encode("ascii"))
             except OSError:
                 pass
             return
+        if active is not None and event == "call" and frame.f_back is active:
+            record_call(frame)
         code = frame.f_code
         if event != "call" or code.co_name != method or code.co_firstlineno != line:
             return
@@ -572,28 +597,40 @@ _orquesta_test()
 
 def run_test_check(root, entry, deadline=None):
     target = explicit_test_file(entry)
-    if target and target.endswith(".py"):
-        program, *args = entry["command"]
-        executable = (which(program) or sys.executable) if program in ("python", "python3") else program
-        unsafe_env = any(os.environ.get(name) for name in
-                         ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONINSPECT", "PYTHONSTARTUP"))
-        method = python_test_method(root, entry, target) if not unsafe_env and native_executable(executable) else None
-        if method:
-            with tempfile.TemporaryDirectory(prefix="orquesta-test-observation-") as folder:
-                observer = Path(folder) / "observe.py"
-                proof = Path(folder) / "returned"
-                settings = (executable, str(root / target), *method, str(proof))
-                observer.write_text("SETTINGS = " + ascii(settings) + "\n" + PYTHON_TEST_OBSERVER, encoding="utf-8")
-                command = [executable, *args[:args.index("-m")], str(observer), args[-1]]
-                code, detail, seconds = run_check(root, {**entry, "command": command}, deadline, include_stderr=True)
-                name = ".".join(method[:3])
-                observed = proof.is_file() and proof.stat().st_size == len(b"returned") and proof.read_bytes() == b"returned"
-                verified = code == 0 and passed_single_test(target, detail, name, observed)
-                return code, detail, seconds, target if verified else None, name if verified else None
+    # The project gate always runs verbatim, including on cache replay. An optional
+    # observation has no authority over its exit status, diagnostics or cache.
     code, detail, seconds = run_check(root, entry, deadline, include_stderr=bool(target))
-    name = node_test_name(root, target) if code == 0 else None
-    verified = code == 0 and passed_single_test(target, detail, name)
-    return code, detail, seconds, target if verified else None, name if verified else None
+    if code != 0 or not target:
+        return code, detail, seconds, None, None, []
+    if not target.endswith(".py"):
+        name = node_test_name(root, target)
+        if passed_single_test(target, detail, name):
+            return code, detail, seconds, target, name, []
+        return code, detail, seconds, None, None, []
+    program, *args = entry["command"]
+    executable = (which(program) or sys.executable) if program in ("python", "python3") else program
+    unsafe_env = any(os.environ.get(name) for name in
+                     ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONINSPECT", "PYTHONSTARTUP"))
+    method = python_test_method(root, entry, target) if not unsafe_env and native_executable(executable) else None
+    if method:
+        name = ".".join(method[:3])
+        if re.search(r"(?m)^Ran 1 test in ", detail) and re.search(r"(?m)^OK\s*\Z", detail):
+            try:
+                with tempfile.TemporaryDirectory(prefix="orquesta-test-observation-") as folder:
+                    observer = Path(folder) / "observe.py"
+                    proof = Path(folder) / "returned"
+                    settings = (str(root), executable, str(root / target), *method, str(proof))
+                    observer.write_text("SETTINGS = " + ascii(settings) + "\n" + PYTHON_TEST_OBSERVER, encoding="utf-8")
+                    command = [executable, *args[:args.index("-m")], str(observer), args[-1]]
+                    status, observed, extra = run_check(root, {**entry, "command": command}, deadline, include_stderr=True)
+                    seconds = round(seconds + extra, 3)
+                    if status == 0 and proof.is_file() and proof.stat().st_size <= 16384:
+                        calls = json.loads(proof.read_text("ascii"))
+                        if isinstance(calls, list) and passed_single_test(target, observed, name, True):
+                            return code, detail, seconds, target, name, calls
+            except (OSError, UnicodeError, ValueError):
+                pass
+    return code, detail, seconds, None, None, []
 
 
 def metric(root, entry, deadline):
@@ -698,7 +735,8 @@ def invalidated_checks(root, generations):
 
 
 def cached_pass(item, fingerprint, now, generation):
-    return (bool(item) and item["fingerprint"] == fingerprint and item.get("generation") == generation
+    return (bool(item) and item.get("original_command") is True
+            and item["fingerprint"] == fingerprint and item.get("generation") == generation
             and 0 <= now - item["passed_at"] < CACHE_SECONDS)
 
 
@@ -760,13 +798,13 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
             continue
         test_file = name = None
         if observe_tests:
-            code, output, seconds, test_file, name = run_test_check(root, entry, deadline)
+            code, output, seconds, test_file, name, calls = run_test_check(root, entry, deadline)
         else:
             code, output, seconds = run_check(root, entry, deadline)
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
         if test_file:
-            result.update(executed_test_file=test_file, executed_test_name=name)
+            result.update(executed_test_file=test_file, executed_test_name=name, observed_calls=calls)
         if cache_file and code != 0:
             invalidate_cached_check(root, entry["id"], current["fingerprint"], cache=cache)
         if code is None:
@@ -777,7 +815,8 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
             failures[entry["id"]] = output.rstrip()[-FAILURE_TAIL:]
         if (cache and cache_file and code == 0
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
-            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(), "generation": generation}
+            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(),
+                                   "generation": generation, "original_command": True}
         results.append(result)
     results.extend(run_benchmarks(root, current["base"], benchmarks, deadline, cache_file))
     if not verification_state_matches(root, policy, current, verified_head):
