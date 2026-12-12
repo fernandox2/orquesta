@@ -777,6 +777,9 @@ class FollowTests(OrquestaTestCase):
         final = review_page(ONE, "", [review("b", state="DISMISSED", second=2)], total=2)
         self.set_state(observation(pages=[first, final]))
         self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
+        queries = [arg for call in self.fake_calls("gh") for arg in call["argv"] if arg.startswith("query=")]
+        self.assertTrue(queries)
+        self.assertTrue(all(len(query.splitlines()) == 1 for query in queries))
         for pages in ([first], [review_page(ONE, "", [], total=1)], [first, first],
                       [first, review_page(ONE, "", [review("a")], total=2)],
                       [review_page(ONE, "APPROVED", [review("a")])], []):
@@ -956,9 +959,6 @@ class FollowTests(OrquestaTestCase):
         self.assertEqual(self.cli("follow", "7", "--until", "merge", "--once")["decision"], "waiting-merge")
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED", pages=[]))
         self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
-        queries = [arg for call in self.fake_calls("gh") for arg in call["argv"] if arg.startswith("query=")]
-        self.assertTrue(queries)
-        self.assertTrue(all(len(query.splitlines()) == 1 for query in queries))
 
     def test_pagination_reads_the_same_head_before_marking_checks_complete(self):
         raw = observation()
