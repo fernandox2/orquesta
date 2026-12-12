@@ -17,6 +17,8 @@ MAX_LINKS = 6
 MAX_FILES = 64
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_CONTEXT_BYTES = 8192
+MAX_TEST_BYTES = 64 * 1024
+MAX_LOOKUP_BYTES = 256 * 1024
 ROLES = ("source", "test", "consumer")
 CLAIM_INSTRUCTIONS = (
     ' Optionally report up to six specific claims examined in a "claims" array. Each has a short "statement" '
@@ -295,7 +297,7 @@ def new_symbol_links(root, comparison, time_left):
         if deadline - time.monotonic() < 0.1:
             status["reason"] = "time-budget"
             return
-        content = read_source(root, path)
+        content = read_source(root, path, MAX_LOOKUP_BYTES)
         if not content:
             continue
         lines = content.splitlines()
@@ -345,11 +347,12 @@ def new_symbol_links(root, comparison, time_left):
             return
 
 
-MAX_TEST_BYTES = 64 * 1024
-
-
 def python_test_shape(source):
     """Keep all bytes except literal examples in a single, identifiable test."""
+    if "\r" in source.replace("\r\n", "") or any(
+        re.search(r"coding[=:][ \t]*[-\w.]+", line) for line in source.split("\n", 2)[:2]
+    ):
+        return None
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):

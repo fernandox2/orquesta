@@ -1,5 +1,6 @@
 import json
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -227,9 +228,10 @@ class SuccessiveReviewTests(unittest.TestCase):
                                           "symbol": "quantity", "line": 1}
                                          for path in ("first.ts", "second.ts")]}],
         }
-        with (mock.patch.object(evidence.time, "monotonic", side_effect=[0.0, 0.0, 2.1]),
-              mock.patch.object(evidence, "read_source", return_value="quantity\n") as read,
-              mock.patch.object(evidence, "process_output") as launch):
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(evidence.time, "monotonic", side_effect=[0.0, 0.0, 2.1]))
+            read = stack.enter_context(mock.patch.object(evidence, "read_source", return_value="quantity\n"))
+            launch = stack.enter_context(mock.patch.object(evidence, "process_output"))
             evidence.new_symbol_links(Path.cwd(), comparison, lambda: 60)
         self.assertEqual(comparison["symbol_lookup"]["reason"], "time-budget")
         self.assertEqual(read.call_count, 1)
