@@ -809,3 +809,55 @@ class SymbolTests(OrquestaTestCase):
                                     env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("1 test collected", result.stdout)
+
+    def test_custom_pytest_collection_requires_preview(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, consumer = Path("pricing.py"), Path("test_pricing.py")
+        source.write_text("def price(cents): return cents + 1\n")
+        config = Path("pytest.ini")
+        hooks = Path("conftest.py")
+        cases = [
+            (config, "[pytest]\npython_functions = check*\n", "checkValue"),
+            (Path("pyproject.toml"), '[tool.pytest.ini_options]\npython_functions = ["check*"]\n', "checkValue"),
+            (hooks, 'import pytest\ndef pytest_pycollect_makeitem(collector, name, obj):\n'
+                    '    if name.startswith("check") and callable(obj):\n'
+                    '        return pytest.Function.from_parent(collector, name=name)\n', "test_value"),
+        ]
+        args = ["rename", "pricing.py:1:5", "--to", "checkPrice"]
+        pytest = shutil.which("pytest")
+        for settings, text, test_name in cases:
+            with self.subTest(settings=settings):
+                settings.write_text(text)
+                consumer.write_text(f"from pricing import price\n\ndef {test_name}(): assert price(5) == 6\n")
+                preview = self.payload(*args)
+                self.assertIn("def checkPrice", preview["patch"])
+                self.assertTrue(preview["incomplete"])
+                refused = self.invoke(*args, "--apply")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("pytest collection", refused.stderr)
+                if pytest:
+                    subprocess.run([pytest, "-q", consumer.name], check=True, capture_output=True,
+                                   env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+                settings.unlink()
+        config.write_text("[pytest]\naddopts = -q\ntestpaths = .\n")
+        self.payload(*args, "--apply")
+        self.assertIn("from pricing import checkPrice", consumer.read_text())
+
+    def test_new_ignored_pytest_configuration_invalidates_rename(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, config = Path("pricing.py"), Path("pytest.ini")
+        source.write_text("def price(cents): return cents + 1\n")
+        with Path(".gitignore").open("a") as stream:
+            stream.write("pytest.ini\n")
+        engine = cmd_symbols.engine_report
+        def configure_collection(*args):
+            report = engine(*args)
+            self.assertIsNone(report["configuration_inputs"][str(config.resolve())])
+            config.write_text("[pytest]\npython_functions = check*\n")
+            return report
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=configure_collection):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
+        self.assertIn("def price(", source.read_text())

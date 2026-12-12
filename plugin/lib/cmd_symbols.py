@@ -4,6 +4,7 @@ import argparse
 import ast
 import builtins
 import codecs
+import configparser
 import ctypes
 import errno
 import hashlib
@@ -14,6 +15,7 @@ import keyword
 import os
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -220,8 +222,13 @@ def rope_report(root, request):
         if member:
             for path in other_bindings:
                 warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
+        configuration = {}
+        if name:
+            policy_warnings, configuration = pytest_rename_configuration(root, by_file, set(request["files"]))
+            warnings.extend(policy_warnings)
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
-                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations}
+                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations,
+                "configuration_inputs": configuration}
     except (exceptions.RopeError, SyntaxError) as exc:
         raise policy.WorkflowError(str(exc)) from exc
     finally:
@@ -286,6 +293,68 @@ def ordinary_python_name(name):
             and not name.startswith(("test", "pytest", "setup_", "teardown_")))
 
 
+PYTEST_CONFIG = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "pytest.toml", ".pytest.toml")
+
+
+def pytest_options(path, data):
+    if path.suffix != ".toml":
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(data.decode("utf-8-sig"))
+        section = "tool:pytest" if path.name == "setup.cfg" else "pytest"
+        return dict(parser[section]) if parser.has_section(section) else {}
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError:
+            if b"pytest" not in data and b"\\u" not in data and b"\\U" not in data:
+                return {}
+            raise ValueError("TOML parser unavailable")
+    config = tomllib.loads(data.decode("utf-8-sig"))
+    if path.name == "pyproject.toml":
+        config = config.get("tool", {})
+    table = config.get("pytest", {})
+    return {**table, **table.get("ini_options", {})}
+
+
+def pytest_rename_configuration(root, changed, sources):
+    warnings, inputs = [], {}
+    directories = {folder for p in changed for folder in Path(p).parents}
+    for directory in sorted(directories):
+        for name in (*PYTEST_CONFIG, "conftest.py"):
+            relative = directory / name
+            if name == "conftest.py" and relative.as_posix() in sources:
+                continue  # Its hook definitions and source stamp are checked by the language scan.
+            path = root / relative
+            try:
+                if path.resolve() != path:
+                    raise ValueError("linked configuration")
+                data = path.read_bytes()
+                inputs[str(path)] = hashlib.sha256(data).hexdigest()
+                if name == "conftest.py":
+                    raise ValueError("plugin outside the verified sources")
+                options = pytest_options(path, data)
+                flags = options.get("addopts", [])
+                if isinstance(flags, str):
+                    flags = shlex.split(flags)
+                if ({"python_functions", "python_files", "python_classes", "required_plugins"} & options.keys()
+                        or any(flag.startswith(("-p", "-c", "-o", "--override-ini", "--config-file")) for flag in flags)):
+                    warnings.append(f"Custom pytest collection settings in {relative} require manual review.")
+            except FileNotFoundError:
+                inputs[str(path)] = None
+            except (OSError, UnicodeError, ValueError, AttributeError, TypeError, configparser.Error):
+                warnings.append(f"Cannot verify pytest collection settings in {relative}; inspect the preview.")
+    return warnings, inputs
+
+
+def pytest_collection_hook(name):
+    return isinstance(name, str) and (name.startswith(("pytest_collect", "pytest_pycollect")) or name in {
+        "pytest_ignore_collect", "pytest_itemcollected", "pytest_make_collect_report", "pytest_generate_tests",
+        "pytest_deselected", "pytest_configure", "pytest_addhooks", "pytest_plugins", "pytest_plugin_registered",
+    })
+
+
 def python_apply_boundary(tree, symbol):
     nodes = list(ast.walk(tree))
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
@@ -295,6 +364,11 @@ def python_apply_boundary(tree, symbol):
                "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
     name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
     for node in nodes:
+        if (pytest_collection_hook(getattr(node, "name", None)) or pytest_collection_hook(getattr(node, "asname", None))
+                or isinstance(node, ast.Name) and pytest_collection_hook(node.id)
+                or isinstance(node, ast.keyword) and node.arg == "specname" and isinstance(node.value, ast.Constant)
+                and pytest_collection_hook(node.value.value)):
+            return "Custom pytest collection hook or plugin"
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
             return "The symbol is also present in runtime string data"
         if isinstance(node, ast.Name):
@@ -595,6 +669,8 @@ def verify_configuration(inputs):
             except (FileNotFoundError, NotADirectoryError):
                 changed = True
         if changed:
+            if file.name in (*PYTEST_CONFIG, "conftest.py"):
+                raise policy.WorkflowError(f"Python pytest collection configuration changed: {path}. Run the command again.")
             raise policy.WorkflowError(f"TypeScript configuration changed or a runtime source changed: {path}. Run the command again.")
 
 
