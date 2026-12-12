@@ -23,6 +23,13 @@ WORKFLOW_COMMANDS = {
     "benchmark": "compare paired model trials",
 }
 
+SHARED_COMMANDS = {
+    "impact": ("cmd_symbols", "inspect references to a symbol"),
+    "rename": ("cmd_symbols", "preview or apply a symbol rename"),
+    "follow": ("cmd_follow", "track a pull request and its next decision"),
+    "resume": ("cmd_follow", "reconcile a followed PR with GitHub"),
+}
+
 CLAUDE_COMMANDS = {
     "task": ("cmd_task", "start or resume a task in its own worktree"),
     "handoff": ("cmd_handoff", "continue a task's conversation in another account"),
@@ -42,6 +49,7 @@ CODEX_COMMANDS = {
     **{name: CLAUDE_COMMANDS[name] for name in ("tasks", "clean", "wait-ci")},
 }
 COMMANDS = {name: (None, description) for name, description in WORKFLOW_COMMANDS.items()}
+COMMANDS.update(SHARED_COMMANDS)
 COMMANDS.update(CODEX_COMMANDS if CODEX_PACKAGE else CLAUDE_COMMANDS)
 
 LEGACY_NAMES = {
@@ -102,7 +110,7 @@ def dispatch(name, args):
     spec = importlib.util.spec_from_file_location(module_name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    code = module.main(args)
+    code = module.main(name, args) if name in SHARED_COMMANDS else module.main(args)
     return 0 if code is None else code
 
 

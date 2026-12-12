@@ -1,9 +1,11 @@
+import ast
 import fnmatch
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from orquesta_platform import native_path, which
+from orquesta_platform import native_path, popen_group, terminate_tree, which
 
 POLICY_FILE = ".orquesta.json"
 RISKS = ("mechanical", "logic", "critical")
@@ -121,6 +123,8 @@ def validate_policy(policy):
                 raise WorkflowError(f"{name} must run inside the repository")
             if entry.get("minimum_risk", "mechanical") not in RISKS:
                 raise WorkflowError(f"{name} has an invalid minimum risk")
+            if "fast_feedback" in entry and (field != "checks" or entry["fast_feedback"] not in ("vitest", "pytest", "unittest")):
+                raise WorkflowError(f"{name} fast_feedback must name a supported test runner (vitest, pytest or unittest)")
             if field == "benchmarks":
                 ratio = entry.get("max_ratio")
                 if not number(ratio) or ratio <= 0:
@@ -311,6 +315,12 @@ def snapshot(root, base, policy):
     return {"base": base, "fingerprint": fingerprint, "paths": paths, "untracked": untracked}
 
 
+def verification_state_matches(root, data, current, head):
+    effective = read_policy(root, current["base"])
+    return (effective == data and snapshot(root, current["base"], effective) == current
+            and git_text(root, "rev-parse", "HEAD") == head)
+
+
 def risk_for(paths, policy, minimum="mechanical"):
     risk = RISKS.index(minimum)
     for path in paths:
@@ -329,18 +339,36 @@ def selected(entries_, paths, risk):
     ]
 
 
-def run_check(root, entry, deadline=None):
+def _isolated_check(command, cwd, environment, timeout):
+    """Terminate the check's process group on timeout or interruption.
+
+    POSIX retains the group after its leader exits. On Windows taskkill /T
+    follows live parent links and can only reach workers still in that tree.
+    """
+    with popen_group(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            terminate_tree(process, grace_seconds=0)
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def run_check(root, entry, deadline=None, include_stderr=False, environment=None):
     cwd = (root / entry.get("cwd", ".")).resolve()
     start = time.monotonic()
     if cwd != root and root not in cwd.parents:
         return None, "working directory is outside the repository", 0
     program, *args = entry["command"]
-    if program in ("python", "python3"):
-        executable = which(program) or sys.executable
-    elif Path(program).parent != Path(".") or program.startswith(("./", ".\\")):
+    if Path(program).parent != Path(".") or program.startswith(("./", ".\\")):
         executable = str(cwd / program)
+    elif environment is not None:
+        executable = shutil.which(program, path=environment["PATH"])
     else:
         executable = which(program)
+        if not executable and program in ("python", "python3"):
+            executable = sys.executable
     if not executable:
         return None, f"{program} is missing", 0
     timeout = entry.get("timeout", 300)
@@ -349,11 +377,16 @@ def run_check(root, entry, deadline=None):
         if timeout <= 0:
             return None, "task budget exhausted", 0
     try:
-        result = subprocess.run(
-            [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-            timeout=timeout, encoding="utf-8", errors="replace",
-        )
-        output = result.stdout if result.returncode == 0 else (result.stdout + "\n" + result.stderr)
+        command = [executable, *args]
+        if environment is None:
+            result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=timeout, encoding="utf-8", errors="replace")
+        else:
+            result = _isolated_check(command, cwd, environment, timeout)
+        output = (result.stdout + "\n" + result.stderr) if include_stderr or result.returncode else result.stdout
+        if result.returncode < 0:
+            message = f"Process terminated by signal {-result.returncode}"
+            output = f"{output.rstrip()}\n{message}" if output.strip() else message
         return result.returncode, output, round(time.monotonic() - start, 3)
     except subprocess.TimeoutExpired:
         return None, "check timed out", round(time.monotonic() - start, 3)
@@ -361,8 +394,291 @@ def run_check(root, entry, deadline=None):
         return None, str(error), round(time.monotonic() - start, 3)
 
 
-def metric(root, entry, deadline):
-    code, output, _ = run_check(root, entry, deadline)
+def explicit_test_file(entry):
+    """A single named file, with no discovery, filters, custom loaders, or wrappers."""
+    program, *args = entry["command"]
+    if program in ("python", "python3", sys.executable):
+        if args[:1] == ["-B"]:
+            args = args[1:]
+        if len(args) != 3 or args[:2] != ["-m", "unittest"] or not args[-1].endswith(".py"):
+            return None
+        module = Path(args[-1]).with_suffix("")
+        if module.name == "__init__" or not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part) for part in module.parts):
+            return None
+    elif program == "node":
+        if len(args) != 2 or args[0] != "--test" or not args[-1].endswith((".ts", ".mts", ".cts", ".tsx")):
+            return None
+    else:
+        return None
+    target = Path(args[-1])
+    if target.is_absolute() or ".." in target.parts or args[-1].startswith("-") or re.search(r"[?*\[\]{}]", args[-1]):
+        return None
+    return (Path(entry.get("cwd", ".")) / target).as_posix()
+
+
+NODE_TEST_DECLARATION = re.compile(
+    r"""test\((?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'),[ \t]*\(\)[ \t]*=>[ \t]*\{"""
+)
+
+
+def node_test_name(root, path):
+    if not path or Path(path).suffix not in (".ts", ".mts", ".cts", ".tsx"):
+        return None
+    try:
+        source = root / path
+        if source.resolve() != source or not source.is_file():
+            return None
+        with source.open("rb") as stream:
+            content = stream.read(65537)
+        if len(content) > 65536:
+            return None
+        lines = content.decode("utf-8").splitlines()
+    except (OSError, UnicodeError, RuntimeError):
+        return None
+    names = []
+    for line in lines:
+        match = NODE_TEST_DECLARATION.fullmatch(line.strip())
+        if match:
+            names.append(match[1] or match[2])
+    if len(names) != 1:
+        return None
+    name = names[0]
+    # Node also reports an unmatched/empty file as a successful subtest bearing its path.
+    if (not name.isprintable() or len(name) > 256 or name.strip() != name or "#" in name
+            or name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == Path(path).name.casefold()):
+        return None
+    return name
+
+
+def native_executable(executable):
+    if not executable or not os.path.isabs(executable):
+        return False
+    try:
+        with open(executable, "rb") as stream:
+            header = stream.read(4)
+    except OSError:
+        return False
+    return (header == b"\x7fELF" or header[:2] == b"MZ" or
+            header.hex() in ("feedface", "cefaedfe", "feedfacf", "cffaedfe",
+                             "cafebabe", "bebafeca", "cafebabf", "bfbafeca"))
+
+
+def plain_node_runner():
+    if any(value and (name in ("NODE_OPTIONS", "NODE_PATH") or name.startswith("NODE_TEST_"))
+           for name, value in os.environ.items()):
+        return False
+    executable = which("node")
+    if not native_executable(executable):
+        return False
+    try:
+        run = subprocess.run([executable, "-p", "JSON.stringify([process.release.name,process.execPath])"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=2, check=True)
+        runtime, actual = json.loads(run.stdout)
+        return runtime == "node" and os.path.samefile(executable, actual)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def passed_single_test(path, output, expected_name=None, python_method_observed=False):
+    if not path:
+        return False
+    if path.endswith(".py"):
+        return bool(expected_name and python_method_observed and re.search(r"(?m)^Ran 1 test in ", output)
+                    and re.search(r"(?m)^OK\s*\Z", output))
+    if not expected_name or expected_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == Path(path).name.casefold():
+        return False
+    lines = output.splitlines()
+    counts = re.findall(r"(?m)^(?:#|ℹ) (tests|suites|pass|fail|cancelled|skipped|todo) (\d+)[ \t]*$", output)
+    expected = {"tests": "1", "suites": "0", "pass": "1", "fail": "0", "cancelled": "0", "skipped": "0", "todo": "0"}
+    if len(counts) != len(expected) or dict(counts) != expected:
+        return False
+    if "TAP version 13" in lines:
+        outcomes = [line for line in lines if re.match(r"^(?:ok|not ok) \d+", line)]
+        named = (outcomes == [f"ok 1 - {expected_name}"]
+                 and [line for line in lines if line.startswith("# Subtest: ")] == [f"# Subtest: {expected_name}"]
+                 and [line for line in lines if line.startswith("1..")] == ["1..1"])
+    else:
+        outcomes = [line for line in lines if line.startswith(("✔ ", "✖ "))]
+        named = (len(outcomes) == 1 and re.fullmatch(
+            r"✔ " + re.escape(expected_name) + r" \(\d+(?:\.\d+)?ms\)", outcomes[0]) is not None)
+    return named and plain_node_runner()
+
+
+def python_test_method(root, entry, target):
+    source = root / target
+    cwd = (root / entry.get("cwd", ".")).resolve()
+    if source.resolve() != source or cwd != root and root not in cwd.parents or cwd not in source.parents:
+        return None
+    relative = source.relative_to(cwd).with_suffix("")
+    # Unittest imports a dotted module for its file argument. Namespace packages and
+    # a sibling package of the same name can resolve to a different implementation.
+    if (not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part) for part in relative.parts)
+            or source.with_suffix("").is_dir()):
+        return None
+    for parent in source.parents:
+        if parent == cwd:
+            break
+        init = parent / "__init__.py"
+        if not init.is_file() or init.is_symlink():
+            return None
+    try:
+        with source.open("rb") as stream:
+            contents = stream.read(65537)
+        if len(contents) > 65536:
+            return None
+        tree = ast.parse(contents)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+    tests = [(cls.name, method.name, method.lineno) for cls in tree.body if isinstance(cls, ast.ClassDef)
+             for method in cls.body if isinstance(method, ast.FunctionDef) and method.name.startswith("test")]
+    if len(tests) != 1:
+        return None
+    cls, method, line = tests[0]
+    return ".".join(relative.parts), cls, method, line
+
+
+# Use CPython's normal -m entry point, with the original arguments, cwd and import path.
+# This is an optional second execution after the original command passes. Its result
+# can certify a witness but can never pass, fail or replace the required check.
+PYTHON_TEST_OBSERVER = r"""
+def _orquesta_test():
+    import json, os, runpy, sys
+    root, executable, expected, module, cls, method, line, proof = SETTINGS
+    cwd = os.getcwd()
+    sys.path[0] = cwd
+    sys.argv[0] = "-m"
+    def same(path, other):
+        try:
+            return path and os.path.samefile(path, other)
+        except (OSError, TypeError, ValueError):
+            return False
+    expected_code = None
+    try:
+        with open(expected, "rb") as source:
+            compiled = compile(source.read(65537), expected, "exec", dont_inherit=True)
+        for klass in compiled.co_consts:
+            if getattr(klass, "co_name", None) == cls:
+                for func in klass.co_consts:
+                    if getattr(func, "co_name", None) == method and func.co_firstlineno == line:
+                        expected_code = func
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        pass
+    active = None
+    calls = {}
+    def record_call(frame):
+        code = frame.f_code
+        path = os.path.realpath(code.co_filename)
+        if not path.startswith(root + os.sep) or not path.endswith(".py") or len(calls) >= 16:
+            return
+        key = (os.path.relpath(path, root).replace(os.sep, "/"), code.co_name, code.co_firstlineno)
+        if key in calls:
+            return
+        calls[key] = False
+        # Only an actual top-level function defined in this module's checked-out source.
+        module_file = getattr(frame.f_globals.get("__spec__"), "origin", None)
+        if (not same(path, module_file) or not same(path, frame.f_globals.get("__file__"))
+                or getattr(frame.f_globals.get(code.co_name), "__code__", None) is not code):
+            return
+        try:
+            with open(path, "rb") as stream:
+                source = stream.read(262145)
+            if len(source) <= 262144:
+                compiled = compile(source, code.co_filename, "exec", dont_inherit=True)
+                calls[key] = any(item == code for item in compiled.co_consts)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            pass
+    def observe(frame, event, result):
+        nonlocal active
+        if event == "return" and frame is active:
+            sys.setprofile(None)
+            try:
+                with open(proof, "xb") as stream:
+                    stream.write(json.dumps([k for k, verified in calls.items() if verified]).encode("ascii"))
+            except OSError:
+                pass
+            return
+        if active is not None and event == "call" and frame.f_back is active:
+            record_call(frame)
+        code = frame.f_code
+        if event != "call" or code.co_name != method or code.co_firstlineno != line:
+            return
+        classes = type(frame.f_locals.get("self"))
+        spec = frame.f_globals.get("__spec__")
+        unittest = sys.modules.get("unittest")
+        if (frame.f_globals.get("__name__") == module and classes.__module__ == module and classes.__qualname__ == cls
+                and getattr(classes.__dict__.get(method), "__code__", None) is code and code == expected_code
+                and same(code.co_filename, expected) and same(getattr(spec, "origin", None), expected)
+                and same(frame.f_globals.get("__file__"), expected)
+                and same(getattr(unittest, "__file__", None), os.path.join(os.path.dirname(os.__file__), "unittest", "__init__.py"))):
+            active = frame
+    if sys.implementation.name == "cpython" and sys.getprofile() is None and same(sys.executable, executable):
+        sys.setprofile(observe)
+    runpy._run_module_as_main("unittest")
+_orquesta_test()
+"""
+
+
+def test_replay_timeout(entry):
+    path = explicit_test_file(entry)
+    runs = 2 if path and path.endswith(".py") else 1
+    return runs * entry.get("timeout", 300)
+
+
+def run_test_check(root, entry, deadline=None, observation_status=None):
+    target = explicit_test_file(entry)
+    # The project gate always runs verbatim, including on cache replay. An optional
+    # observation has no authority over its exit status, diagnostics or cache.
+    code, detail, seconds = run_check(root, entry, deadline, include_stderr=bool(target))
+    if code != 0 or not target:
+        return code, detail, seconds, None, None, []
+    if not target.endswith(".py"):
+        name = node_test_name(root, target)
+        if passed_single_test(target, detail, name):
+            return code, detail, seconds, target, name, []
+        return code, detail, seconds, None, None, []
+    program, *args = entry["command"]
+    executable = (which(program) or sys.executable) if program in ("python", "python3") else program
+    unsafe_env = any(os.environ.get(name) for name in
+                     ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONINSPECT", "PYTHONSTARTUP"))
+    method = python_test_method(root, entry, target) if not unsafe_env and native_executable(executable) else None
+    if method:
+        name = ".".join(method[:3])
+        if re.search(r"(?m)^Ran 1 test in ", detail) and re.search(r"(?m)^OK\s*\Z", detail):
+            try:
+                with tempfile.TemporaryDirectory(prefix="orquesta-test-observation-") as folder:
+                    observer = Path(folder) / "observe.py"
+                    proof = Path(folder) / "returned"
+                    settings = (str(root), executable, str(root / target), *method, str(proof))
+                    observer.write_text("SETTINGS = " + ascii(settings) + "\n" + PYTHON_TEST_OBSERVER, encoding="utf-8")
+                    command = [executable, *args[:args.index("-m")], str(observer), args[-1]]
+                    if deadline is not None and deadline - time.monotonic() < entry.get("timeout", 300):
+                        if observation_status is not None:
+                            observation_status["test_observation"] = "insufficient-budget"
+                        return code, detail, seconds, None, None, []
+                    status, observed, extra = run_check(root, {**entry, "command": command}, deadline, include_stderr=True)
+                    seconds = round(seconds + extra, 3)
+                    if status != 0 and observation_status is not None:
+                        if status is None:
+                            reason = "timed-out" if observed == "check timed out" else "unavailable"
+                            failure = {"status": reason}
+                        elif status < 0:
+                            failure = {"status": "signaled", "signal": -status}
+                        else:
+                            failure = {"status": "failed", "exit_code": status}
+                        observation_status["observer_failure"] = failure
+                    if status == 0 and proof.is_file() and proof.stat().st_size <= 16384:
+                        calls = json.loads(proof.read_text("ascii"))
+                        if isinstance(calls, list) and passed_single_test(target, observed, name, True):
+                            return code, detail, seconds, target, name, calls
+            except (OSError, UnicodeError, ValueError):
+                pass
+    return code, detail, seconds, None, None, []
+
+
+def metric(root, entry, deadline, environment=None):
+    options = {"environment": environment} if environment is not None else {}
+    code, output, _ = run_check(root, entry, deadline, **options)
     if code == 0:
         try:
             value = float(output.strip())
@@ -373,7 +689,7 @@ def metric(root, entry, deadline):
     raise WorkflowError(f"{entry['id']} must succeed and print one positive number")
 
 
-def run_benchmarks(root, base, entries_, deadline):
+def run_benchmarks(root, base, entries_, deadline, cache_file):
     if not entries_:
         return []
     with tempfile.TemporaryDirectory(prefix="orquesta-benchmark-") as temp:
@@ -390,6 +706,8 @@ def run_benchmarks(root, base, entries_, deadline):
                               "max_ratio": entry["max_ratio"], "status": "pass" if ratio <= entry["max_ratio"] else "fail"}
                 except WorkflowError as error:
                     result = {"status": "pending", "detail": str(error)}
+                if result["status"] != "pass":
+                    invalidate_generation(cache_file, "benchmark:" + entry["id"])
                 results.append({"id": entry["id"], "seconds": round(time.monotonic() - start, 3), **result})
             return results
         finally:
@@ -416,8 +734,54 @@ def load_checks_cache(path):
             and isinstance(item.get("fingerprint"), str) and number(item.get("passed_at"))}
 
 
-def cached_pass(item, fingerprint, now):
-    return bool(item) and item["fingerprint"] == fingerprint and 0 <= now - item["passed_at"] < CACHE_SECONDS
+def generation_file(cache_file, name):
+    key = hashlib.sha256(name.encode()).hexdigest()
+    return cache_file.parent / "check-generations" / key
+
+
+def invalidate_generation(cache_file, name):
+    write_json(generation_file(cache_file, name), os.urandom(16).hex())
+
+
+def review_generation_key(task, fingerprint):
+    return f"review:{task}:{fingerprint}"
+
+
+def extra_gate_keys(benchmarks, review_task, fingerprint):
+    keys = {"git-diff": "gate:git-diff"}
+    keys.update((entry["id"], "benchmark:" + entry["id"]) for entry in benchmarks)
+    if review_task:
+        keys["independent-review"] = review_generation_key(review_task, fingerprint)
+    return keys
+
+
+def check_generation(cache_file, name):
+    try:
+        token = json.loads(generation_file(cache_file, name).read_bytes())
+    except FileNotFoundError:
+        return None  # Matches entries created before generations were introduced.
+    except (OSError, ValueError) as exc:
+        raise WorkflowError(f"Cannot read cache generation for {name}: {exc}") from exc
+    if not isinstance(token, str):
+        raise WorkflowError(f"Invalid cache generation for {name}")
+    return token
+
+
+def invalidated_checks(root, generations):
+    if not isinstance(generations, dict):
+        raise WorkflowError("Missing required check verification state")
+    if not generations:
+        return []
+    path = checks_cache_file(root)
+    if path is None:
+        raise WorkflowError("Cannot identify the verification state in this worktree")
+    return [name for name, generation in generations.items() if check_generation(path, name) != generation]
+
+
+def cached_pass(item, fingerprint, now, generation):
+    return (bool(item) and item.get("original_command") is True
+            and item["fingerprint"] == fingerprint and item.get("generation") == generation
+            and 0 <= now - item["passed_at"] < CACHE_SECONDS)
 
 
 def save_checks_cache(path, stored):
@@ -429,12 +793,33 @@ def save_checks_cache(path, stored):
         pass
 
 
+def invalidate_cached_check(root, name, fingerprint, cache=True):
+    path = checks_cache_file(root)
+    if path:
+        # A concurrent verifier may still have the old cache in memory when it publishes another pass.
+        invalidate_generation(path, name)
+        if not cache:
+            return
+        stored = load_checks_cache(path)
+        if stored.get(name, {}).get("fingerprint") == fingerprint:
+            del stored[name]
+            save_checks_cache(path, stored)
+
+
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
-                 cache=False, failures=None):
+                 cache=False, failures=None, force_checks=False, review_task=None, observe_tests=False):
+    verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
     benchmarks = selected(policy.get("benchmarks", []), paths, risk)
+    cache_file = checks_cache_file(root)
+    if cache_file is None:
+        raise WorkflowError("Cannot identify the verification state in this worktree")
+    extra = extra_gate_keys(benchmarks, review_task if risk != "mechanical" else None, current["fingerprint"])
+    generations = {key: check_generation(cache_file, key) for key in extra.values()}
     git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
+    if not git_check:
+        invalidate_generation(cache_file, extra["git-diff"])
     results = [{"id": "git-diff", "status": "pass" if git_check else "fail", "seconds": 0}]
     if not paths:
         results.append({"id": "change", "status": "pending", "detail": "no changes against the base"})
@@ -446,31 +831,53 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                   and not any(in_scope(p, entry["paths"]) for entry in benchmarks)]
     if unmeasured:
         results.append({"id": "performance-coverage", "status": "pending", "paths": unmeasured})
-    cache_file = checks_cache_file(root) if cache else None
-    stored = load_checks_cache(cache_file) if cache_file else {}
+    # Generations identify subsequent failures even when the caller requires freshly run checks.
+    stored = load_checks_cache(cache_file) if cache and planned else {}
     passed = {}
     for entry in planned:
-        if cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time()):
+        generation = check_generation(cache_file, entry["id"]) if cache_file else None
+        generations[entry["id"]] = generation
+        if not force_checks and cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time(), generation):
             results.append({"id": entry["id"], "exit_code": 0, "seconds": 0, "status": "pass", "cached": True})
             continue
-        code, output, seconds = run_check(root, entry, deadline)
-        result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
+        test_file = name = None
+        observation_status = {}
+        if observe_tests:
+            code, output, seconds, test_file, name, calls = run_test_check(root, entry, deadline, observation_status)
+        else:
+            code, output, seconds = run_check(root, entry, deadline)
+        result = {"id": entry["id"], "exit_code": code, "seconds": seconds, **observation_status,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
+        if test_file:
+            result.update(executed_test_file=test_file, executed_test_name=name, observed_calls=calls)
+        if cache_file and code != 0:
+            invalidate_cached_check(root, entry["id"], current["fingerprint"], cache=cache)
+        if code is None:
+            result["detail"] = output
         if code != 0 and output.strip():
             print(f"[{entry['id']}] {output.rstrip()}", file=sys.stderr)
         if result["status"] == "fail" and failures is not None:
             failures[entry["id"]] = output.rstrip()[-FAILURE_TAIL:]
-        if (cache_file and code == 0
+        if (cache and cache_file and code == 0
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
-            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time()}
+            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(),
+                                   "generation": generation, "original_command": True}
         results.append(result)
-    if passed:
-        save_checks_cache(cache_file, {**stored, **passed})
-    results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
-    if snapshot(root, current["base"], policy)["fingerprint"] != current["fingerprint"]:
+    results.extend(run_benchmarks(root, current["base"], benchmarks, deadline, cache_file))
+    if not verification_state_matches(root, policy, current, verified_head):
         results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
-    report = {"version": 1, "risk": risk, "head": git_text(root, "rev-parse", "HEAD"),
+    elif passed:
+        save_checks_cache(cache_file, {**stored, **passed})
+    for item in results:
+        key = extra.get(item["id"], item["id"])
+        if key in generations and item["status"] == "pass" and check_generation(cache_file, key) != generations[key]:
+            item.update(status="pending", detail="a newer failure invalidated the check during verification")
+    report = {"version": 1, "risk": risk, "head": verified_head, "check_generations": generations,
               **current, "checks": results}
+    if "independent-review" in extra:
+        report["review_task"] = review_task
+        if check_generation(cache_file, extra["independent-review"]) != generations[extra["independent-review"]]:
+            report["checks"].append({"id": "snapshot", "status": "pending", "detail": "a newer review invalidated verification"})
     return apply_review(report, review, require_review)
 
 
@@ -483,6 +890,11 @@ def apply_review(report, review, require_review=True):
                  and review.get("base") == report["base"] and review.get("risk") == risk
                  and review.get("provider") in ("claude", "codex") and review.get("session")
                  and isinstance(review.get("blocking"), list))
+        task = report.get("review_task")
+        if valid and task and not review["blocking"]:
+            generation = report["check_generations"][review_generation_key(task, report["fingerprint"])]
+            if generation is not None:
+                valid = review.get("task") == task and review.get("review_generation") == generation
         status = "pending" if not valid else ("fail" if review["blocking"] else "pass")
         results.append({"id": "independent-review", "status": status,
                         "reviewer": review.get("model") if valid else None,

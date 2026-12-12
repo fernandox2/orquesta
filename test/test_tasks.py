@@ -63,6 +63,12 @@ class TasksTests(OrquestaTestCase):
                     print("n" + {str(self.opened)!r})
             """)
 
+    def test_green_requires_at_least_one_pass_and_known_conclusions(self):
+        for conclusions in (["SKIPPED"], ["NEUTRAL"], ["SUCCESS", "UNRECOGNIZED"]):
+            with self.subTest(conclusions=conclusions):
+                checks = [{"status": "COMPLETED", "conclusion": value} for value in conclusions]
+                self.assertIsNone(cmd_tasks.estado_del_ci({"statusCheckRollup": checks}))
+
     def tasks(self, *args, cwd=None, status=0):
         result = self.run_orquesta("tasks", *args, cwd=cwd or self.repo)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)

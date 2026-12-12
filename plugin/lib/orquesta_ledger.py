@@ -8,7 +8,8 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from orquesta_policy import WorkflowError
+import orquesta_policy as policy
+from orquesta_policy import RISKS, WorkflowError
 from orquesta_registro import directorio_de_datos, resolve_data_dir
 
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_repo ON tasks (provider, repo, started);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_session
     ON tasks (provider, session) WHERE status = 'open' AND session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS task_verifications (
+    task TEXT PRIMARY KEY REFERENCES tasks(id), head TEXT NOT NULL, generations TEXT NOT NULL, risk TEXT
+);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), role TEXT NOT NULL,
     started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
@@ -51,6 +55,11 @@ CREATE TABLE IF NOT EXISTS quota_samples (
     observed REAL NOT NULL, resets REAL NOT NULL, used REAL NOT NULL,
     PRIMARY KEY (provider, account, window, observed, resets)
 );
+CREATE TABLE IF NOT EXISTS blocked_reviews (
+    task TEXT NOT NULL REFERENCES tasks(id), observed REAL NOT NULL, state TEXT NOT NULL,
+    languages TEXT NOT NULL, causes TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS blocked_reviews_time ON blocked_reviews (observed);
 CREATE TABLE IF NOT EXISTS qualifications (
     provider TEXT NOT NULL, kind TEXT NOT NULL, policy_version INTEGER NOT NULL,
     measured REAL NOT NULL, pairs INTEGER NOT NULL, PRIMARY KEY (provider, kind, policy_version)
@@ -67,13 +76,14 @@ def connect():
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(SCHEMA)
-        if ATTEMPT_COLUMNS.keys() - {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                existing = {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}
-                for name, sql_type in ATTEMPT_COLUMNS.items():
-                    if name not in existing:
-                        db.execute(f"ALTER TABLE attempts ADD COLUMN {name} {sql_type}")
+        for table, columns in (("attempts", ATTEMPT_COLUMNS), ("task_verifications", {"risk": "TEXT"})):
+            if columns.keys() - {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                    for name, sql_type in columns.items():
+                        if name not in existing:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
         yield db
 
 
@@ -110,7 +120,10 @@ def start_task(provider, repo, root, kind, variant="workflow", session=None, tra
 
 def active_task(provider, session):
     with connect() as db:
-        row = db.execute("SELECT * FROM tasks WHERE provider=? AND session=? AND status='open'",
+        row = db.execute("""SELECT tasks.*, proof.head AS checked_head, proof.generations AS checked_generations,
+                                   proof.risk AS checked_risk
+                            FROM tasks LEFT JOIN task_verifications AS proof ON proof.task=tasks.id
+                            WHERE provider=? AND session=? AND status='open'""",
                          (provider, session)).fetchone()
     return dict(row) if row else None
 
@@ -147,6 +160,11 @@ def start_attempt(task, role, model=None, effort=None):
     return identifier
 
 
+def discard_unlaunched_attempt(identifier):
+    with connect() as db, db:
+        db.execute("DELETE FROM attempts WHERE id=? AND status='open' AND session IS NULL", (identifier,))
+
+
 def end_attempt(identifier, result, seconds, status):
     with connect() as db, db:
         db.execute(
@@ -174,21 +192,107 @@ def editor_sessions(task):
         ) if row["session"]}
 
 
-def record_check(task, provider, result):
-    passed = result["status"] == "pass"
+def record_blocked_review(task, report):
+    suffixes = {Path(p).suffix.lower() for p in report["paths"]}
+    languages = []
+    if ".py" in suffixes:
+        languages.append("python")
+    if suffixes & {".ts", ".tsx", ".mts", ".cts"}:
+        languages.append("typescript")
+    causes = set()
+    for check in report["checks"]:
+        if check["status"] == "pass":
+            continue
+        detail = check.get("detail") or ""
+        if check["id"] in ("check-coverage", "performance-coverage", "snapshot", "change", "git-diff"):
+            causes.add(check["id"])
+        elif detail.endswith(" is missing"):
+            causes.add("missing-tool")
+        elif detail == "check timed out":
+            causes.add("timeout")
+        else:
+            causes.add("check-" + check["status"])
     with connect() as db, db:
-        updated = db.execute(
-            """UPDATE tasks SET checks=checks+1, first_pass=coalesce(first_pass, ?), fingerprint=?
-               WHERE id=? AND provider=? AND status='open'""",
-            (int(passed), result["fingerprint"] if passed else None, task, provider),
-        )
-        if updated.rowcount != 1:
+        db.execute("INSERT INTO blocked_reviews (task,observed,state,languages,causes) VALUES(?,?,?,?,?)",
+                   (task, time.time(), report["status"], ",".join(languages) or "other", ",".join(sorted(causes))))
+
+
+def blocked_review_totals(provider, since):
+    with connect() as db:
+        rows = db.execute("""SELECT b.state,b.languages,b.causes,count(*) AS calls
+                          FROM blocked_reviews b JOIN tasks t ON b.task=t.id
+                          WHERE t.provider=? AND b.observed>=?
+                          GROUP BY b.state,b.languages,b.causes ORDER BY b.state,b.languages,b.causes""", (provider, since))
+        groups = [{"state": row["state"], "languages": row["languages"].split(","),
+                   "causes": row["causes"].split(","), "calls": row["calls"]} for row in rows]
+    return {"calls": sum(row["calls"] for row in groups), "groups": groups}
+
+
+def proof_matches(row, proof):
+    """Validate the checked revision and all required gate generations while holding the writer."""
+    root = Path(row["root"])
+    base = proof["base"]
+    try:
+        route = json.loads(row["route"] or "{}")
+        if route and route.get("base") != base:
+            return False
+        data = policy.read_policy(root, base)
+        current = policy.snapshot(root, base, data)
+        risk = policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
+        checks = policy.selected(data.get("checks", []), current["paths"], risk)
+        benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
+        extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, proof["fingerprint"])
+        required = {check["id"] for check in checks} | set(extra.values())
+        saved = proof.get("check_generations")
+        return (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
+                and isinstance(saved, dict) and required.issubset(saved)
+                and current["fingerprint"] == proof["fingerprint"] and not policy.invalidated_checks(root, saved)
+                and policy.git_text(root, "rev-parse", "HEAD") == proof.get("head"))
+    except (OSError, TypeError, ValueError, WorkflowError):
+        return False
+
+
+def publish_verification(task, provider, result, count_check, finish_as=None, on_pass=None):
+    with connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT id, kind, root, route, session FROM tasks WHERE id=? AND provider=? AND status='open'",
+                         (task, provider)).fetchone()
+        if row is None:
             raise WorkflowError("Cannot record verification for an inactive task")
+        if result["status"] == "pass" and not proof_matches(row, result):
+            stale = {"id": "snapshot", "status": "pending",
+                     "detail": "The verified HEAD, change, route or required gates changed before publication."}
+            result = {**result, "status": "pending", "checks": [*result["checks"], stale]}
+            result.pop("review", None)
+        passed = result["status"] == "pass"
+        if passed and on_pass is not None:
+            on_pass()
+        if count_check:
+            db.execute("UPDATE tasks SET checks=checks+1, first_pass=coalesce(first_pass, ?), fingerprint=? WHERE id=?",
+                       (int(passed), result["fingerprint"] if passed else None, task))
+            if passed and row["session"]:
+                db.execute("INSERT OR REPLACE INTO task_verifications(task, head, generations, risk) VALUES (?, ?, ?, ?)",
+                           (task, result["head"], json.dumps(result["check_generations"], sort_keys=True), result["risk"]))
+            else:
+                db.execute("DELETE FROM task_verifications WHERE task=?", (task,))
+        if finish_as:
+            db.execute("UPDATE tasks SET status=?, ended=? WHERE id=?",
+                       (finish_as if passed else "unverified", time.time(), task))
+    return result
 
 
-def finish_task(task, provider, status):
+def record_check(task, provider, result, finish=False, on_pass=None):
+    return publish_verification(task, provider, result, count_check=True,
+                                finish_as="accepted" if finish else None, on_pass=on_pass)
+
+
+def finish_task(task, provider, status, verification=None, on_pass=None):
     if status not in FINAL_STATES:
         raise ValueError(status)
+    if status == "accepted":
+        if verification is None:
+            raise WorkflowError("An accepted task requires a current verification report")
+        return record_check(task, provider, verification, finish=True, on_pass=on_pass)
     with connect() as db, db:
         db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND provider=? AND status='open'",
                    (status, time.time(), task, provider))
@@ -197,6 +301,22 @@ def finish_task(task, provider, status):
 def finish_session(row, status, event, result):
     now = time.time()
     with connect() as db, db:
+        if status == "accepted":
+            # While the hook waits for the writer, both the worktree and the saved verification can change.
+            db.execute("BEGIN IMMEDIATE")
+            latest = db.execute("SELECT kind, root, route, checks FROM tasks WHERE id=? AND status='open'",
+                                (row["id"],)).fetchone()
+            base = json.loads(row["route"] or "{}").get("base")
+            try:
+                generations = json.loads(row["checked_generations"])
+            except (TypeError, ValueError):
+                generations = None
+            proof = {"base": base, "fingerprint": row["fingerprint"], "head": row["checked_head"],
+                     "risk": row["checked_risk"], "check_generations": generations}
+            if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
+                    or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
+                    or not proof_matches(row, proof)):
+                status = "unverified"
         updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
                              (status, now, row["id"]))
         if updated.rowcount == 1:
@@ -336,6 +456,8 @@ def review_totals(rows):
     for task in rows:
         for attempt in task["attempts"]:
             mode, _, reason = (attempt.get("review") or "").partition(":")
+            if mode == "delta" and mode not in groups:
+                groups[mode] = {"attempts": 0, "tokens": 0, "reasons": {}}
             if mode not in groups:
                 continue
             group = groups[mode]

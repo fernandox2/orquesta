@@ -280,7 +280,7 @@ def sincronizar_copia_estable(raiz_plugin, cuenta, aplicar):
     cambiados = []
     libraries = [
         nombre for nombre in os.listdir(os.path.join(raiz_plugin, "lib"))
-        if nombre.endswith(".py") and os.path.isfile(os.path.join(raiz_plugin, "lib", nombre))
+        if nombre.endswith((".py", ".cjs")) and os.path.isfile(os.path.join(raiz_plugin, "lib", nombre))
     ]
     shell = os.listdir(os.path.join(raiz_plugin, "shell"))
     if aplicar:

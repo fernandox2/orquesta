@@ -19,6 +19,10 @@ COMMANDS = {
     "verify": "check a change and its review evidence",
     "metrics": "report task usage and outcomes",
     "benchmark": "compare paired model trials",
+    "impact": "inspect references to a symbol",
+    "rename": "preview or apply a symbol rename",
+    "follow": "track a pull request and its next decision",
+    "resume": "reconcile a followed PR with GitHub",
     "task": "start or resume a task in its own worktree",
     "handoff": "continue a task's conversation in another account",
     "tasks": "list open tasks",
@@ -85,7 +89,11 @@ class DispatchTableTests(unittest.TestCase):
         table = {name: description for name, (module, description) in orquesta_main.COMMANDS.items()}
         self.assertEqual(list(table.items()), list(COMMANDS.items()))
         for name, (module, _) in orquesta_main.COMMANDS.items():
-            if name not in orquesta_main.WORKFLOW_COMMANDS:
+            if name in ("impact", "rename"):
+                self.assertEqual(module, "cmd_symbols")
+            elif name in ("follow", "resume"):
+                self.assertEqual(module, "cmd_follow")
+            elif name not in orquesta_main.WORKFLOW_COMMANDS:
                 self.assertEqual(module, "cmd_" + name.replace("-", "_"))
         self.assertEqual(orquesta_main.LEGACY_NAMES, LEGACY)
 

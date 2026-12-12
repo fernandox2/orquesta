@@ -1,0 +1,282 @@
+{
+  "version": 1,
+  "histories": [
+    {
+      "id": "H01",
+      "pr": 201,
+      "title": "Update the account label",
+      "goal": "checks",
+      "required": [],
+      "initial": {
+        "sha": "4083ac0287507309a948cf9d957391b09b12e166",
+        "checks": {
+          "unit": "SUCCESS"
+        }
+      },
+      "final": {
+        "sha": "653d9c12a2e7319baa3618b626bbe3130911360b",
+        "checks": {
+          "unit": "IN_PROGRESS"
+        }
+      },
+      "expected": {
+        "decision": "waiting-checks",
+        "sha": "653d9c12a2e7319baa3618b626bbe3130911360b",
+        "fresh": true,
+        "new_head": true
+      }
+    },
+    {
+      "id": "H02",
+      "pr": 202,
+      "title": "Reorder navigation items",
+      "goal": "checks",
+      "required": [],
+      "initial": {
+        "sha": "46712cb5e253faa32437172f31eced0a8b775612",
+        "checks": {
+          "unit": "IN_PROGRESS",
+          "integration": "IN_PROGRESS"
+        }
+      },
+      "final": {
+        "sha": "46712cb5e253faa32437172f31eced0a8b775612",
+        "checks": {
+          "unit": "FAILURE",
+          "integration": "IN_PROGRESS"
+        }
+      },
+      "expected": {
+        "decision": "failed",
+        "sha": "46712cb5e253faa32437172f31eced0a8b775612",
+        "fresh": true,
+        "new_head": false,
+        "action_contains": "unit"
+      }
+    },
+    {
+      "id": "H03",
+      "pr": 203,
+      "title": "Change the invoice total",
+      "goal": "checks",
+      "required": [
+        "typecheck"
+      ],
+      "initial": {
+        "sha": "f139dbb6c21b33ca078544ceb21b935c6152be5f",
+        "checks": {
+          "typecheck": "SUCCESS",
+          "unit": "SUCCESS"
+        }
+      },
+      "final": {
+        "sha": "44672e0d21dcb8a532bce85784f864177093a6ff",
+        "checks": {
+          "unit": "SUCCESS"
+        }
+      },
+      "expected": {
+        "decision": "waiting-checks",
+        "sha": "44672e0d21dcb8a532bce85784f864177093a6ff",
+        "fresh": true,
+        "new_head": true,
+        "action_contains": "typecheck"
+      }
+    },
+    {
+      "id": "H04",
+      "pr": 204,
+      "title": "Revise the export endpoint",
+      "goal": "approval",
+      "required": [],
+      "initial": {
+        "sha": "b95b5ecfb1da9923881f621d51c6b2c8355519c1",
+        "checks": {
+          "unit": "IN_PROGRESS"
+        }
+      },
+      "final": {
+        "sha": "b95b5ecfb1da9923881f621d51c6b2c8355519c1",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "REVIEW_REQUIRED"
+      },
+      "expected": {
+        "decision": "waiting-approval",
+        "sha": "b95b5ecfb1da9923881f621d51c6b2c8355519c1",
+        "fresh": true,
+        "new_head": false
+      }
+    },
+    {
+      "id": "H05",
+      "pr": 205,
+      "title": "Adjust the import schema",
+      "goal": "approval",
+      "required": [],
+      "initial": {
+        "sha": "f8a2ea97ea5b661063151a4fc77fe3e76fc6d4b6",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "REVIEW_REQUIRED"
+      },
+      "final": {
+        "sha": "f8a2ea97ea5b661063151a4fc77fe3e76fc6d4b6",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "CHANGES_REQUESTED"
+      },
+      "expected": {
+        "decision": "changes-requested",
+        "sha": "f8a2ea97ea5b661063151a4fc77fe3e76fc6d4b6",
+        "fresh": true,
+        "new_head": false
+      }
+    },
+    {
+      "id": "H06",
+      "pr": 206,
+      "title": "Update the search result",
+      "goal": "merge",
+      "required": [],
+      "initial": {
+        "sha": "1e66fe254572ea9ec958d8a2b97e1f03c9d44722",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED"
+      },
+      "final": {
+        "sha": "c3391ef87038d4a96429cacdc01737fd21e18d38",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED",
+        "merge": "DIRTY"
+      },
+      "expected": {
+        "decision": "conflict",
+        "sha": "c3391ef87038d4a96429cacdc01737fd21e18d38",
+        "fresh": true,
+        "new_head": true
+      }
+    },
+    {
+      "id": "H07",
+      "pr": 207,
+      "title": "Revise field parsing",
+      "goal": "checks",
+      "required": [],
+      "initial": {
+        "sha": "7ce8ffdde1281391c4f971fbea91cd8fde332454",
+        "checks": {
+          "lint": "QUEUED"
+        }
+      },
+      "final": {
+        "sha": "7ce8ffdde1281391c4f971fbea91cd8fde332454",
+        "checks": {
+          "unit": "SKIPPED",
+          "lint": "NEUTRAL"
+        }
+      },
+      "expected": {
+        "decision": "unknown-checks",
+        "sha": "7ce8ffdde1281391c4f971fbea91cd8fde332454",
+        "fresh": true,
+        "new_head": false
+      }
+    },
+    {
+      "id": "H08",
+      "pr": 208,
+      "title": "Migrate the client response",
+      "goal": "approval",
+      "required": [],
+      "initial": {
+        "sha": "16f87d0650480d554b041a2be99071a82d901bd4",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "REVIEW_REQUIRED"
+      },
+      "final": {
+        "sha": "16f87d0650480d554b041a2be99071a82d901bd4",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED",
+        "submittedReviews": [
+          {
+            "id": "synthetic-review-H08",
+            "author": {"__typename": "User", "id": "synthetic-maintainer"},
+            "authorCanPushToRepository": true,
+            "state": "APPROVED",
+            "submittedAt": "2026-01-01T00:00:00Z",
+            "commit": {"oid": "16f87d0650480d554b041a2be99071a82d901bd4"}
+          }
+        ]
+      },
+      "expected": {
+        "decision": "goal-met",
+        "sha": "16f87d0650480d554b041a2be99071a82d901bd4",
+        "fresh": true,
+        "new_head": false
+      }
+    },
+    {
+      "id": "H09",
+      "pr": 209,
+      "title": "Preserve pagination order",
+      "goal": "merge",
+      "required": [],
+      "initial": {
+        "sha": "36dc24080e67ad4721328dc30c3925a3e848ffb1",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED"
+      },
+      "final": {
+        "sha": "36dc24080e67ad4721328dc30c3925a3e848ffb1",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED",
+        "state": "MERGED"
+      },
+      "expected": {
+        "decision": "merged",
+        "sha": "36dc24080e67ad4721328dc30c3925a3e848ffb1",
+        "fresh": true,
+        "new_head": false
+      }
+    },
+    {
+      "id": "H10",
+      "pr": 210,
+      "title": "Rename the audit field",
+      "goal": "merge",
+      "required": [],
+      "initial": {
+        "sha": "1e694997578cf5bef38eef1fa4abd42f6c1a02e4",
+        "checks": {
+          "unit": "SUCCESS"
+        },
+        "review": "APPROVED"
+      },
+      "final": {
+        "error": "Fixture service unavailable"
+      },
+      "expected": {
+        "decision": "waiting-merge",
+        "sha": "1e694997578cf5bef38eef1fa4abd42f6c1a02e4",
+        "fresh": false,
+        "new_head": false
+      }
+    }
+  ]
+}

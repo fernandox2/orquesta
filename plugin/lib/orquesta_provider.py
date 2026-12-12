@@ -2,8 +2,10 @@ import ast
 import json
 import os
 import re
+import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import orquesta_policy as policy
@@ -212,9 +214,10 @@ def run(root, role, assignment, instructions, brief, timeout):
     readonly = compact or role in ("query", "explore", "review")
     tools = "" if compact else ("Read,Glob,Grep" if readonly else "Read,Glob,Grep,Edit,Write")
     session = str(uuid.uuid4())
+    prompt_flag = "--system-prompt" if compact else "--append-system-prompt"
     argv = [executable, "-p", "--output-format", "json", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--tools", tools, "--permission-mode", "plan" if readonly else "acceptEdits",
-            "--session-id", session, "--system-prompt" if compact else "--append-system-prompt", instructions]
+            "--session-id", session]
     if assignment["model"]:
         argv.extend(["--model", assignment["model"]])
     env = {**os.environ, "ORQUESTA_MANAGED": "1"}
@@ -223,7 +226,16 @@ def run(root, role, assignment, instructions, brief, timeout):
         argv.extend(["--effort", assignment["effort"], "--disable-slash-commands"])
     env.pop("CLAUDECODE", None)
     started = time.time()
-    code, output, errors = process_output(argv, root, brief, timeout, env)
+    with ExitStack() as resources:
+        if os.name == "nt" and Path(executable).suffix.lower() in (".cmd", ".bat"):
+            # cmd.exe reparses a batch launcher's arguments, including pipes in quoted JSON examples.
+            directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="orquesta-prompt-"))
+            prompt_path = Path(directory) / "instructions.txt"
+            prompt_path.write_text(instructions, encoding="utf-8")
+            argv.extend([prompt_flag + "-file", str(prompt_path)])
+        else:
+            argv.extend([prompt_flag, instructions])
+        code, output, errors = process_output(argv, root, brief, timeout, env)
     data = json_object(output)
     usage = claude_usage(data.get("usage"))
     models_used = object_or_empty(data.get("modelUsage"))

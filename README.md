@@ -219,9 +219,8 @@ Claude reviews a logic change in compact mode when its checks pass: one
 request without tools carries the requirements, the check results, the patch
 and the guidance Claude Code does not load by itself, which is `AGENTS.md` at
 the root and the guidance files of the changed directories. A binary file,
-symlink or submodule, a patch or guidance over 16 KB, or checks that did not
-pass lead to a full review, which reads files itself. So does a compact
-reviewer that asks for more context. Critical changes and Codex always use
+symlink or submodule, or a patch or guidance over 16 KB leads to a full review, which reads files itself. Failed or pending required checks stop review. So does a compact
+reviewer that asks for more context. Critical changes and ordinary Codex reviews use
 the full review, and `--variant full` requests it. `run`, `review` and
 `verify` reuse a check that passed in the last hour for the same base,
 content and policy, and a retry receives the end of each failed check's output.
@@ -252,6 +251,8 @@ For an existing repository, the base's policy supplies the checks and routing
 rules. Review policy changes before adopting them on the default branch.
 
 Generate a receipt with `orquesta review --base <sha> --output <receipt> --brief -`.
+If `run --json` already accepted the change, export its existing receipt with
+`jq -e '.verification.review' run.json > "$RECEIPT"`. Keep both files outside the checkout.
 Use the same base and a clean committed checkout for
 `orquesta verify --ci --base <sha> --review-receipt <receipt> --json`, which
 ignores the local policy and the checks cache. Supply the
@@ -261,8 +262,22 @@ changed content. Running the command through a required CI job enforces its
 result at merge time. For local monitoring, `orquesta wait-ci --require <check>`
 expects the named check to pass.
 
+## Faster feedback while working on a change
+
+- `run --fast-feedback --retries 1 --brief -` can return a focused test failure to the implementer before running a full suite. Set `"fast_feedback": "vitest"`, `"pytest"` or `"unittest"` on the corresponding check in the base policy. Unrecognized commands fall back to the project's check. The full required checks must pass before review. The [paired retry measurements](benchmark/fast-feedback.md) include the cost of the successful retry.
+- The TypeScript measurements used `npm test` with a plain `vitest run` script. With npm 7 or later, Orquesta runs matching `.test` and `.spec` files through that script. It also supports direct `vitest run` and `pnpm exec vitest run` checks. Scripts launched through `pnpm test`, `yarn test` or older npm releases use the full suite to preserve the package manager's lifecycle environment.
+- `wait-ci 42 --require unit --diagnose` locates the failed Actions job on the observed commit. When available, it shows the failed step or test and a link to its log.
+- `impact src/price.ts:8:12` lists references to the symbol at the one-based position. `rename src/price.ts:8:12 --to unitPrice` previews a patch. TypeScript uses the project's compiler and tsconfig. Python uses Rope from the project's `.venv` or the launcher's Python environment.
+- Add `--check` to run the project's applicable checks against the proposed rename in a disposable local Git checkout. This optional preview leaves your source files and index in place. Use `--apply` in the task worktree to run the checks and write the patch if they pass and the inputs are still current. You can go straight from the ordinary preview to `--apply`. Running both `--check` and `--apply` runs the checks twice. A failing check or a project that Orquesta cannot reproduce leaves the proposed edits in preview.
+- The result identifies the checks that ran. A test of the public API can catch a broken consumer. A policy that runs only `git diff --check` provides whitespace evidence. In eight local Python and TypeScript scenarios, verification blocked all four renames that broke the configured test and applied the four that preserved it. A recognized test runner must report a passing test. When the project has no committed policy, local rules supplement the detected checks. Performance budgets compare the candidate with the trusted Git base. [Scenarios, commands and limits](benchmark/rename.md)
+- Python's automatic rename supports ordinary module-level functions with verifiable static callers, including the module initialization and helper bodies needed for analysis. TypeScript supports module constants with primitive literal values and synchronous functions that return a literal or use verified numeric inputs. For example, `price(n) { return n * 2 + 1 }` can be renamed when its visible callers use values such as `price(5)`. A static caller can combine that numeric result with a literal. Exponentiation requires an ES2016 target or later, and BigInt arithmetic requires ES2020 or later. An unknown numeric input, a dynamic lookup or a consumer that can observe an edited function's source requires manual review. Other preview-only cases include Python classes and parameters, TypeScript properties and JSX components. When `markdown-it-py` is available, Orquesta uses CommonMark to find executable examples in documentation. Otherwise it scans potential code blocks conservatively.
+- Verification copies Git-visible working files, staged state and supported local dependencies. It invokes no model. Project checks run as your user in a temporary directory and can access resources your account permits. Use checks you trust. If relevant files, dependencies or Git state change during verification, rerun the command on the new inputs. After applying, Orquesta prints a recovery directory under the shared Git directory. Its manifest maps edited paths to their displaced originals. Keep it until editors have finished saving, then remove it to reclaim disk space.
+- To try evidence reuse, use `review --incremental` or `run --incremental-review` and keep the same worktree, PR base and brief so Orquesta can check earlier claims against the new revision. The pilot narrows a review only when it can verify the earlier revision, its references and the specific test execution. The required check always runs with its configured command on a fresh check or a witness replay. After an eligible Python check passes, the pilot runs it once more to observe the specific unittest method and the source function it calls. A direct Node test uses the original run. A cached witness gets the project check’s configured timeout. When the total budget cannot fit an optional observation, the reviewer receives the full change. If Orquesta times out during a replay, it retains the original cached pass. A failure or signal from the required command invalidates that pass. For Python, a nested package consumer needs a verifiable explicit relative import. Contract or caller changes reopen the full PR. Use `review --full --base <sha> --brief -` to request a fresh review of the whole change. Compare full-PR review, latest-diff review and reusable evidence with the [Python and TypeScript benchmark](benchmark/review-rounds.md). In the [120 live review invocations](benchmark/review-rounds-results.md), every second round required full review. The pilot remains opt-in.
+- `follow 42 --until approval --require unit` starts a local background watcher. `resume 42` shows the current head, changes since the last visit and the next action from either provider. `--once` takes a single observation. `resume 42 --stop` stops the watcher. If GitHub confirms the PR identity but restricts details, `resume` reports its current SHA and state, marks checks and reviews as unavailable, and labels the previous result with its SHA and time. If the PR identity cannot be refreshed, it returns the last observation with its time and exits with code 3. The [follow pilot](benchmark/follow.md) measures decision accuracy and time to resume work.
+
 ## Measuring the new workflow
 
+The JSON field `blocked_reviews` counts review invocations stopped before a model call, grouped by language and cause.
 The report includes tokens attributed to native turns and managed attempts.
 It labels incomplete usage, estimated API cost, billed cost when available,
 and observed changes in account quota windows. Account quota may cover

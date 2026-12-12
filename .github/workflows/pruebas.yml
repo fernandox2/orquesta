@@ -27,6 +27,20 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lsof zsh
 
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+
+      - name: Install symbol engines and test dependencies for Linux
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/symbol-python"
+          "$RUNNER_TEMP/symbol-python/bin/python" -m pip install rope==1.14.0 markdown-it-py==2.2.0 pytest==9.0.3
+          npm install --prefix "$RUNNER_TEMP/symbol-node" --no-audit --no-fund --ignore-scripts typescript@6.0.3
+          echo "$RUNNER_TEMP/symbol-python/bin" >> "$GITHUB_PATH"
+          echo "ORQUESTA_TEST_TYPESCRIPT=$RUNNER_TEMP/symbol-node/node_modules/typescript" >> "$GITHUB_ENV"
+
       - name: Python tests and Codex package
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
@@ -50,11 +64,6 @@ jobs:
       - name: Eval tooling tests
         if: runner.os != 'Windows'
         run: bash test/evals.test.sh
-
-      - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
-        with:
-          node-version: 24
 
       - uses: actions/setup-go@v5
         if: runner.os == 'Linux'

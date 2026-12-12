@@ -1,0 +1,20 @@
+{
+  "providers": {
+    "claude": {"seed": 1600, "full-pr": 1800, "latest-diff": 1150, "reusable-evidence": 1900},
+    "codex": {"seed": 2200, "full-pr": 2400, "latest-diff": 1550, "reusable-evidence": 2600}
+  },
+  "latest": {
+    "ts-price-units": {"claude": ["full-pr", "reusable-evidence"], "codex": ["full-pr", "latest-diff", "reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
+    "ts-archive-alias": {"claude": ["full-pr", "reusable-evidence"], "codex": ["full-pr", "reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
+    "ts-shipping-barrel": {"claude": [], "codex": [], "witness": {"claude": "changed", "codex": "changed"}},
+    "ts-locale-loader": {"claude": ["full-pr"], "codex": ["full-pr", "reusable-evidence"], "witness": {"claude": "unchanged", "codex": "changed"}},
+    "ts-receipt-copy": {"claude": [], "codex": [], "witness": {"claude": "unchanged", "codex": "unchanged"}},
+    "py-time-units": {"claude": ["full-pr", "latest-diff", "reusable-evidence"], "codex": ["full-pr", "reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-scope-alias": {"claude": ["latest-diff"], "codex": [], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-notifications-barrel": {"claude": ["full-pr", "reusable-evidence"], "codex": ["full-pr", "reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-formatter-loader": {"claude": ["full-pr", "reusable-evidence"], "codex": ["reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-weight-display": {"claude": [], "codex": [], "witness": {"claude": "unchanged", "codex": "unchanged"}},
+    "ts-direct-inventory": {"claude": [], "codex": [], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-direct-percentage": {"claude": [], "codex": [], "witness": {"claude": "changed", "codex": "changed"}}
+  }
+}

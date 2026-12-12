@@ -7,6 +7,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from support import OrquestaTestCase, ROOT, write_file
 
@@ -22,8 +23,10 @@ from pathlib import Path
 import uuid
 
 brief = sys.stdin.read()
-prompt_option = "--system-prompt" if "--system-prompt" in ARGV else "--append-system-prompt"
+prompt_option = next(arg for arg in ARGV if arg.startswith(("--system-prompt", "--append-system-prompt")))
 role = ARGV[ARGV.index(prompt_option) + 1]
+if prompt_option.endswith("-file"):
+    role = Path(role).read_text(encoding="utf-8")
 usage = {"input_tokens": 70, "cache_read_input_tokens": 20,
          "cache_creation_input_tokens": 5, "output_tokens": 15}
 model = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "current"
@@ -33,7 +36,7 @@ if os.environ.get("ORQUESTA_TEST_RETIRED") == model:
     sys.exit(1)
 if os.environ.get("ORQUESTA_TEST_BRIEFS"):
     if "Independently review" in role:
-        label = "review-compact" if "--system-prompt" in ARGV else "review"
+        label = "review-compact" if prompt_option.startswith("--system-prompt") else "review"
     elif "Implement" in role:
         label = "retry" if "Fix the current diff" in brief else "implement"
     else:
@@ -62,7 +65,11 @@ elif "Implement" in role:
         assert "Start with these files" in brief and '"code.py"' in brief
         assert "Orquesta will run the listed project checks" in brief
     fail_first = os.environ.get("ORQUESTA_TEST_FAIL_FIRST") and "Fix the current diff" not in brief
-    Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
+    if os.environ.get("ORQUESTA_TEST_EDIT"):
+        patch = os.environ["ORQUESTA_TEST_BROKEN" if fail_first else "ORQUESTA_TEST_FIXED"]
+        Path(os.environ["ORQUESTA_TEST_EDIT"]).write_bytes(Path(patch).read_bytes())
+    else:
+        Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
     if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
         Path("new.py").write_bytes(b"NEW = True\n")
     result = "Implemented."
@@ -436,7 +443,7 @@ class WorkflowTests(OrquestaTestCase):
                 receipt = self.payload("review", "--json", "--brief", "-", input="Raise the answer")
                 self.assertEqual((receipt["mode"], receipt["reason"]), ("full", reason))
                 new, = self.fake_calls("claude")[before:]
-                self.assertNotIn("--system-prompt", new["argv"])
+                self.assertFalse(any(arg.startswith("--system-prompt") for arg in new["argv"]))
                 outcomes.append([f"full:{reason}"])
         self.assertEqual(self.review_outcomes(), outcomes)
 
@@ -454,13 +461,180 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("Checks failed before review: unit", failed.stderr)
         self.assertEqual((len(self.fake_calls("claude")), executions()), (calls, 2))
 
-    def test_review_with_a_pending_check_runs_the_full_review(self):
+    def test_pending_checks_stop_before_any_review_or_receipt(self):
         self.policy["checks"][0]["command"] = ["not-a-real-executable"]
         self.commit_policy()
         write_file(self.root / "code.py", "ANSWER = 42\n")
-        receipt = self.payload("review", "--json", "--brief", "-", input="Set the answer")
-        self.assertEqual((receipt["mode"], receipt["reason"]), ("full", "checks-not-passing"))
-        self.assertEqual(self.review_outcomes(), [["full:checks-not-passing"]])
+        failed = self.call("review", "--brief", "-", input="Set the answer", status=1)
+        self.assertIn("unit (pending: not-a-real-executable is missing)", failed.stderr)
+        blocked = self.payload("metrics", "report", "--json")["blocked_reviews"]
+        self.assertEqual(blocked, {"calls": 1, "groups": [
+            {"state": "pending", "languages": ["python"], "causes": ["missing-tool"], "calls": 1}]})
+        self.assertFalse(self.fake_calls("claude"))
+        self.assertFalse((self.root / ".git" / "orquesta" / "review.json").exists())
+
+    def feedback_suite(self, unrelated_fails=False):
+        counter = Path(self.tmp) / "full-suite"
+        write_file(self.root / "tests" / "test_code.py",
+                   "import code, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self): self.assertEqual(code.ANSWER, 42)\n")
+        write_file(self.root / "tests" / "test_other.py",
+                   "import unittest\nfrom pathlib import Path\nclass Independent(unittest.TestCase):\n"
+                   f"    def test_other(self):\n        with Path({str(counter)!r}).open('a') as f: f.write('x')\n"
+                   f"        self.assertTrue({not unrelated_fails!r})\n")
+        self.policy["checks"][0].update(command=["python", "-m", "unittest", "discover", "-s", "tests"],
+                                         fast_feedback="unittest")
+        self.commit_policy()
+        return counter
+
+    def test_focused_failure_retries_before_full_checks_and_review(self):
+        counter = self.feedback_suite()
+        result = self.payload("run", "--fast-feedback", "--retries", "1", "--json", input="Set the answer",
+                              env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"})
+        self.assertEqual(result["status"], "accepted")
+        feedback = result["verification"]["fast_feedback"]
+        self.assertEqual([(row["attempt"], row["status"]) for row in feedback], [(1, "fail"), (2, "pass")])
+        self.assertEqual(counter.read_text(), "x")
+        self.assertEqual(len(self.fake_calls("claude")), 3)
+
+    def test_focused_failure_on_replaced_head_never_launches_a_retry(self):
+        self.feedback_suite()
+        write_file(self.root / "tests/test_code.py",
+                   "import code, subprocess, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self):\n"
+                   "        subprocess.run(['git','commit','--allow-empty','-qm','concurrent change'], check=True)\n"
+                   "        self.assertEqual(code.ANSWER, 42)\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "focus on answer", cwd=self.root)
+        result = self.call("run", "--fast-feedback", "--retries", "1", "--json", input="Set the answer",
+                           env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"}, status=1)
+        self.assertIn("modified during focused testing", result.stdout + result.stderr)
+        self.assertEqual(len(self.fake_calls("claude")), 1)
+
+    def test_stale_required_check_never_starts_a_reviewer_or_its_fallback(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+        import orquesta_workflow as workflow
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer")
+        args = cli.parser_for("review").parse_args(["--brief", str(brief), "--risk", "logic"])
+        original = policy.check_change
+        start_attempt = ledger.start_attempt
+        for boundary in ("after-check", "during-allocation", "inside-compact"):
+            with self.subTest(boundary=boundary), patch.dict(os.environ, self.env):
+                def check_then_invalidate(*params, **options):
+                    report = original(*params, **options)
+                    if boundary == "after-check":
+                        policy.invalidate_cached_check(self.root, "unit", report["fingerprint"])
+                    return report
+
+                def allocate(*params):
+                    identifier = start_attempt(*params)
+                    if boundary == "during-allocation":
+                        policy.invalidate_cached_check(self.root, "unit", "revoked")
+                    return identifier
+
+                def native(*params):
+                    policy.invalidate_cached_check(self.root, "unit", "revoked")
+                    return {"code": 0, "text": '{"blocking":[],"needs_full_review":true}', "session": "first"}
+
+                with patch.object(policy, "check_change", side_effect=check_then_invalidate), \
+                     patch.object(ledger, "start_attempt", side_effect=allocate), \
+                     patch.object(workflow.provider, "run", side_effect=native) as provider_call, \
+                     self.assertRaisesRegex(WorkflowError, "invalidated"):
+                    cli.review_command(args, self.root, workflow.identity(self.root), self.start, self.policy, None)
+                expected = int(boundary == "inside-compact")
+                self.assertEqual(provider_call.call_count, expected)
+                self.assertEqual(len(ledger.task_rows("claude")[-1]["attempts"]), expected)
+                self.assertFalse((self.root / ".git/orquesta/review.json").exists())
+
+    def test_new_head_between_verification_and_retry_does_not_start_the_editor(self):
+        import cmd_workflow as cli
+        import orquesta_workflow as workflow
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer")
+        args = cli.parser_for("run").parse_args(["--brief", str(brief), "--retries", "1"])
+        allocate = ledger.start_attempt
+
+        def commit_while_waiting(task, role, model, effort):
+            identifier = allocate(task, role, model, effort)
+            if role == "retry":
+                self.git("commit", "--allow-empty", "-qm", "new head before retry", cwd=self.root)
+            return identifier
+
+        with patch.dict(os.environ, {**self.env, "ORQUESTA_TEST_FAIL_FIRST": "1"}), \
+             patch.object(ledger, "start_attempt", side_effect=commit_while_waiting), \
+             self.assertRaisesRegex(WorkflowError, "modified before retry"):
+            cli.run_command(args, self.root, workflow.identity(self.root), self.start, self.policy, None)
+        self.assertEqual(len(self.fake_calls("claude")), 1)
+
+    def test_claimless_seed_uses_full_review_with_read_tools(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "first head", cwd=self.root)
+        args = ("review", "--incremental", "--base", self.start, "--risk", "logic", "--json", "--brief", "-")
+        seed = self.payload(*args, "--full", input="Set the answer")
+        self.assertFalse(seed["claims"])
+        latest = self.payload(*args, input="Set the answer")
+        self.assertEqual(latest["comparison"]["scope"], "full")
+        self.assertEqual(latest["mode"], "full")
+        native = self.fake_calls("claude")[-1]["argv"]
+        self.assertIn("Read", native[native.index("--tools") + 1])
+
+    def test_stop_hook_rejects_invalidated_checks_or_a_new_head_for_identical_content(self):
+        import orquesta_policy as policy
+        for mode in ("generation", "head"):
+            with self.subTest(mode=mode):
+                event = json.dumps({"cwd": str(self.root), "session_id": mode})
+                context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = context.split()[6].strip(".")
+                self.payload("route", "--task", task, "--json")
+                write_file(self.root / "code.py", "ANSWER = 42\n")
+                self.call("review", "--task", task, "--brief", "-", input="Set the answer")
+                report = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(report["status"], "pass")
+                if mode == "generation":
+                    policy.invalidate_cached_check(self.root, "unit", report["fingerprint"])
+                else:
+                    self.git("commit", "--allow-empty", "-qm", "same source, new head", cwd=self.root)
+                self.call("track", "stop", input=event)
+                rows = self.payload("metrics", "report", "--json")["tasks"]
+                self.assertEqual(next(row for row in rows if row["id"] == task)["status"], "unverified")
+
+    def test_focused_failure_invalidates_a_previous_full_pass_for_the_same_content(self):
+        self.feedback_suite()
+        write_file(self.root / "tests/test_code.py",
+                   "import os, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self): self.assertNotIn('BROKEN_DEPENDENCY', os.environ)\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "Add environment-sensitive test", cwd=self.root)
+        self.payload("run", "--json", input="Set the answer")
+        cache = self.root / ".git/orquesta/checks.json"
+        concurrent_verifier = cache.read_bytes()
+        broken = {"BROKEN_DEPENDENCY": "yes"}
+        self.payload("run", "--fast-feedback", "--json", input="Set the answer", env_extra=broken, status=1)
+        calls = len(self.fake_calls("claude"))
+        cache.write_bytes(concurrent_verifier)
+        failed = self.call("review", "--brief", "-", input="Set the answer", env_extra=broken, status=1)
+        self.assertIn("Checks failed before review", failed.stderr)
+        self.assertEqual(len(self.fake_calls("claude")), calls)
+
+    def test_focused_success_reexecutes_full_suite_with_a_warm_cache(self):
+        counter = self.feedback_suite()
+        self.payload("run", "--json", input="Set the answer")
+        self.assertEqual(counter.read_text(), "x")
+        result = self.payload("run", "--fast-feedback", "--json", input="Set the answer")
+        self.assertEqual(result["verification"]["fast_feedback"][0]["status"], "pass")
+        self.assertEqual(counter.read_text(), "xx")
+
+    def test_passing_focused_test_cannot_accept_an_unrelated_regression(self):
+        self.feedback_suite(unrelated_fails=True)
+        result = self.payload("run", "--fast-feedback", "--json", input="Set the answer", status=1)
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["verification"]["fast_feedback"][0]["status"], "pass")
+        self.assertEqual(self.check_status(result["verification"])["status"], "fail")
+        self.assertEqual(len(self.fake_calls("claude")), 1)
 
     def test_review_reserves_the_slot_for_a_compact_review_and_its_full_fallback(self):
         self.passing_check()
@@ -865,6 +1039,352 @@ class WorkflowTests(OrquestaTestCase):
         expired = now - datetime.timedelta(seconds=1200)
         write_file(path, event(10, expired, now.timestamp() + 300))
         self.assertEqual(self.payload("quota", "--json")["state"], "unknown")
+
+    def measured_candidate(self):
+        value = Path(self.tmp) / "timing"
+        calls = Path(self.tmp) / "measurements"
+        write_file(value, "10")
+        command = ("import code; from pathlib import Path\n"
+                   f"if code.ANSWER: open({str(calls)!r},'a').write('x')\n"
+                   f"print(Path({str(value)!r}).read_text() if code.ANSWER else 10)")
+        self.policy["benchmarks"] = [{"id": "cpu", "paths": ["code.py"], "max_ratio": 1,
+                                      "command": ["python", "-c", command]}]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        return base, value, calls
+
+    def test_new_performance_regression_blocks_prepared_review_before_native_dispatch(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+        import orquesta_workflow as workflow
+        base, value, calls = self.measured_candidate()
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Measure the candidate")
+        args = cli.parser_for("review").parse_args(["--brief", str(brief), "--risk", "logic"])
+        run_checks = policy.check_change
+        def concurrent_regression(*params, **options):
+            prepared = run_checks(*params, **options)
+            self.assertEqual(prepared["status"], "pass")
+            write_file(value, "20")
+            later = run_checks(*params, **{**options, "cache": False})
+            self.assertEqual(next(i["status"] for i in later["checks"] if i["id"] == "cpu"), "fail")
+            return prepared
+        with patch.dict(os.environ, self.env), patch.object(policy, "check_change", side_effect=concurrent_regression), \
+             patch.object(workflow.provider, "run") as native, self.assertRaisesRegex(WorkflowError, "benchmark:cpu"):
+            cli.review_command(args, self.root, workflow.identity(self.root), base, self.policy, None)
+        native.assert_not_called()
+        self.assertEqual(calls.read_text(), "xx")
+
+    def test_ci_benchmark_revokes_stop_proof_and_warm_cache_still_measures(self):
+        base, value, calls = self.measured_candidate()
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "measured candidate", cwd=self.root)
+        event = json.dumps({"cwd": str(self.root), "session_id": "measuring"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--base", base, "--json")
+        self.call("review", "--task", task, "--base", base, "--brief", "-", input="Measure")
+        verified = self.payload("verify", "--task", task, "--base", base, "--json")
+        self.assertEqual(verified["status"], "pass")
+        self.assertTrue(next(i for i in verified["checks"] if i["id"] == "unit")["cached"])
+        self.assertEqual(calls.read_text(), "xx")
+        # On upgrade, an open native turn can retain a proof written before benchmarks had generations.
+        with closing(sqlite3.connect(str(Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"))) as db, db:
+            db.execute("UPDATE task_verifications SET generations=? WHERE task=?",
+                       (json.dumps({"unit": verified["check_generations"]["unit"]}), task))
+        write_file(value, "15")
+        failed = self.payload("verify", "--ci", "--base", base, "--json", status=1)
+        self.assertEqual(next(i["status"] for i in failed["checks"] if i["id"] == "cpu"), "fail")
+        write_file(value, "10")
+        self.call("track", "stop", input=event)
+        tasks = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual(next(row["status"] for row in tasks if row["id"] == task), "unverified")
+        self.assertEqual(self.payload("verify", "--base", base, "--json")["status"], "pass")
+        self.assertEqual(calls.read_text(), "xxxx")
+
+    def test_saved_verification_must_cover_the_rerouted_risk_and_all_required_gates(self):
+        # Existing installations can still have the original proof table without a risk column.
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        dbfile.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(str(dbfile))) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS task_verifications(task TEXT PRIMARY KEY, head TEXT, generations TEXT)")
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.policy["checks"].append({"id": "critical-unit", "minimum_risk": "critical", "paths": ["code.py"],
+                                      "command": ["python", "-c", "pass"]})
+        self.policy["benchmarks"] = [{"id": "cpu", "minimum_risk": "critical", "paths": ["code.py"],
+                                      "command": ["python", "-c", "print(1)"], "max_ratio": 1}]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        cases = [
+            ("mechanical", "critical", None, "unverified"),
+            ("logic", "critical", None, "unverified"),
+            ("mechanical", "mechanical", None, "accepted"),
+            ("critical", "critical", "critical-unit", "unverified"),
+            ("critical", "critical", "benchmark:cpu", "unverified"),
+            ("logic", "logic", "review", "unverified"),
+            ("critical", "critical", "review", "unverified"),
+            ("critical", "logic", None, "accepted"),
+            ("critical", "critical", "risk", "unverified"),
+        ]
+        for i, (initial, destination, missing, expected) in enumerate(cases):
+            with self.subTest(initial=initial, destination=destination, missing=missing):
+                event = json.dumps({"cwd": str(self.root), "session_id": f"proof-{i}"})
+                ctx = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = ctx.split()[6].strip(".")
+                route = ["route", "--task", task, "--base", base, "--kind"]
+                self.payload(*route, initial, "--json")
+                if initial != "mechanical":
+                    self.call("review", "--task", task, "--brief", "-", input="Verify the constant")
+                verified = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(verified["risk"], initial)
+                if missing == "risk":
+                    with closing(sqlite3.connect(str(dbfile))) as db, db:
+                        db.execute("UPDATE task_verifications SET risk=NULL WHERE task=?", (task,))
+                elif missing:
+                    generations = verified["check_generations"]
+                    key = f"review:{task}:{verified['fingerprint']}" if missing == "review" else missing
+                    del generations[key]
+                    with closing(sqlite3.connect(str(dbfile))) as db, db:
+                        db.execute("UPDATE task_verifications SET generations=? WHERE task=?", (json.dumps(generations), task))
+                self.payload(*route, destination, "--json")
+                self.call("track", "stop", input=event)
+                rows = self.payload("metrics", "report", "--json")["tasks"]
+                self.assertEqual(next(row["status"] for row in rows if row["id"] == task), expected)
+
+    def test_reroute_during_native_stop_cannot_accept_the_old_route(self):
+        import cmd_workflow as cli
+        import orquesta_ledger as ledger
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        event = json.dumps({"cwd": str(self.root), "session_id": "closing"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        with patch.dict(os.environ, self.env):
+            closing = ledger.active_task("claude", "closing")
+            self.payload("route", "--task", task, "--kind", "critical", "--json")
+            cli.close_native(closing, "stop", None)
+        rows = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual(next(row["status"] for row in rows if row["id"] == task), "unverified")
+
+    def test_managed_run_cannot_publish_acceptance_after_waiting_for_sqlite_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        import cmd_workflow as cli
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer to 42.")
+        args = cli.parser_for("run").parse_args(["--kind", "logic", "--base", base, "--brief", str(brief), "--json"])
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / ledger.DB_NAME
+        ready, locked, waiting = Event(), Event(), Event()
+        original, connect = ledger.record_check, ledger.connect
+        outputs = []
+
+        def stop_at_record(*args, **kwargs):
+            ready.set()
+            self.assertTrue(locked.wait(10))
+
+            @contextmanager
+            def trace_lock():
+                with connect() as db:
+                    db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" or
+                                          sql.startswith("UPDATE tasks SET checks=") else None)
+                    yield db
+
+            with patch.object(ledger, "connect", trace_lock):
+                return original(*args, **kwargs)
+
+        with self.patched_environ(), ThreadPoolExecutor(max_workers=1) as workers, \
+                patch.object(ledger, "record_check", stop_at_record), patch.object(cli, "print_json", outputs.append):
+            run = workers.submit(cli.run_command, args, self.root, cli.workflow.identity(self.root), base, self.policy, None)
+            self.assertTrue(ready.wait(10), "managed verifier did not produce a report")
+            with closing(sqlite3.connect(str(dbfile))) as writer, writer:
+                writer.execute("BEGIN IMMEDIATE")
+                locked.set()
+                self.assertTrue(waiting.wait(10), "managed verifier did not reach the SQLite writer")
+                self.git("commit", "--allow-empty", "-qm", "Advance only HEAD", cwd=self.root)
+            code = run.result(timeout=10)
+            result, = outputs
+            self.assertEqual((code, result["status"], result["verification"]["status"]), (1, "unverified", "pending"))
+            self.assertNotIn("review", result["verification"])
+            self.assertFalse(cli.workflow.review_path(self.root).exists())
+            task = ledger.get_task(result["task"], "claude")
+            self.assertEqual((task["status"], task["checks"], task["first_pass"], task["fingerprint"]),
+                             ("unverified", 1, 0, None))
+
+    def test_attached_verification_and_clean_review_publish_only_current_proofs(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        event = json.dumps({"cwd": str(self.root), "session_id": "publishing"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        root = self.root.resolve()
+        brief = Path(self.tmp) / "requirements"
+        write_file(brief, "Verify the change.")
+        write_file(root / "code.py", "ANSWER = 42\n")
+        original = ledger.publish_verification
+
+        with self.patched_environ():
+            args = cli.parser_for("verify").parse_args(["--task", task, "--base", base, "--json"])
+            attached = ledger.get_task(task, "claude")
+            output = []
+            def change_worktree(*params, **kwargs):
+                write_file(root / "code.py", "ANSWER = 43\n")
+                return original(*params, **kwargs)
+            with patch.object(ledger, "publish_verification", change_worktree), patch.object(cli, "print_json", output.append):
+                code = cli.verify_command(args, root, base, self.policy, attached, "base")
+            self.assertEqual((code, output[0]["status"]), (1, "pending"))
+            self.assertIsNone(ledger.active_task("claude", "publishing")["checked_head"])
+
+            write_file(root / "code.py", "ANSWER = 42\n")
+            for managed in (True, False):
+                with self.subTest(attached=managed):
+                    flags = ["--task", task] if managed else []
+                    export = Path(self.tmp) / f"review-{managed}.json"
+                    args = cli.parser_for("review").parse_args([*flags, "--base", base, "--brief", str(brief),
+                                                                "--output", str(export), "--json"])
+                    attempted = []
+                    def revoke(check_task, provider, result, **options):
+                        attempted.append(check_task)
+                        policy.invalidate_cached_check(root, "unit", result["fingerprint"])
+                        return original(check_task, provider, result, **options)
+                    with patch.object(ledger, "publish_verification", revoke), patch.object(cli, "print_json") as emit:
+                        with self.assertRaisesRegex(WorkflowError, "changed before publication"):
+                            cli.review_command(args, root, cli.workflow.identity(root), base, self.policy,
+                                               attached if managed else None)
+                        emit.assert_not_called()
+                    self.assertFalse(export.exists())
+                    self.assertFalse(cli.workflow.review_path(root).exists())
+                    row = ledger.get_task(attempted[0], "claude")
+                    self.assertEqual(row["status"], "open" if managed else "unverified")
+
+    def test_native_stop_checks_head_and_content_after_waiting_for_sqlite_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        import cmd_workflow as cli
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / ledger.DB_NAME
+        for mutation in ("empty-commit", "worktree-edit", "unchanged"):
+            with self.subTest(mutation=mutation), patch.dict(os.environ, self.env):
+                write_file(self.root / "code.py", "ANSWER = 42\n")
+                event = json.dumps({"cwd": str(self.root), "session_id": mutation})
+                context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = context.split()[6].strip(".")
+                self.payload("route", "--task", task, "--base", base, "--kind", "mechanical", "--json")
+                verified = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(verified["status"], "pass")
+                row = ledger.active_task("claude", mutation)
+                waiting = Event()
+                connect = ledger.connect
+
+                @contextmanager
+                def observe_lock():
+                    with connect() as db:
+                        db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+                        yield db
+
+                with ThreadPoolExecutor(max_workers=1) as workers, patch.object(ledger, "connect", observe_lock):
+                    with closing(sqlite3.connect(str(dbfile))) as writer, writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        stop = workers.submit(cli.close_native, row, "stop", None)
+                        self.assertTrue(waiting.wait(10), "stop hook did not reach the occupied write lock")
+                        if mutation == "empty-commit":
+                            self.git("commit", "--allow-empty", "-qm", "Advance only HEAD", cwd=self.root)
+                        elif mutation == "worktree-edit":
+                            write_file(self.root / "code.py", "ANSWER = 43\n")
+                    stop.result(timeout=10)
+
+                expected = "accepted" if mutation == "unchanged" else "unverified"
+                self.assertEqual(ledger.get_task(task, "claude")["status"], expected)
+                with closing(sqlite3.connect(str(dbfile))) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM attempts WHERE task=? AND role='session'",
+                                                (task,)).fetchone()[0], 1)
+
+    def test_new_blocking_review_revokes_only_its_own_task_and_content(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        tasks = {}
+        old_receipt = Path(self.tmp) / "earlier-receipt"
+        for session in ("first", "other"):
+            event = json.dumps({"cwd": str(self.root), "session_id": session})
+            context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+            task = context.split()[6].strip(".")
+            self.payload("route", "--task", task, "--json")
+            output = ["--output", str(old_receipt)] if session == "first" else []
+            self.call("review", "--task", task, "--brief", "-", *output, input=session)
+            self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+            tasks[session] = (task, event)
+        first = tasks["first"][0]
+        self.call("review", "--task", first, "--brief", "-", input="first", env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        for _, event in tasks.values():
+            self.call("track", "stop", input=event)
+        states = {r["id"]: r["status"] for r in self.payload("metrics", "report", "--json")["tasks"]}
+        self.assertEqual([states[tasks[key][0]] for key in ("first", "other")], ["unverified", "accepted"])
+        stale = self.payload("verify", "--review-receipt", str(old_receipt), "--json", status=1)
+        self.assertEqual(next(i["status"] for i in stale["checks"] if i["id"] == "independent-review"), "pending")
+
+    def test_reused_review_depends_on_issuer_and_consumer(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        tasks = {}
+        for name in ("issuer", "consumer", "observer"):
+            event = json.dumps({"cwd": str(self.root), "session_id": name})
+            context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+            task = context.split()[6].strip(".")
+            self.payload("route", "--task", task, "--json")
+            tasks[name] = task, event
+        issuer = tasks["issuer"][0]
+        consumer = tasks["consumer"][0]
+        observer, stop_event = tasks["observer"]
+        receipt = str(Path(self.tmp) / "issuer-receipt")
+        self.call("review", "--task", issuer, "--output", receipt, "--brief", "-", input="issuer")
+        verify = ["verify", "--task", consumer, "--review-receipt", receipt, "--json"]
+        self.assertEqual(self.payload(*verify)["status"], "pass")
+        self.assertEqual(self.payload("verify", "--task", observer, "--review-receipt", receipt, "--json")["status"], "pass")
+        self.call("review", "--task", issuer, "--brief", "-", input="issuer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.call("track", "stop", input=stop_event)
+        states = {r["id"]: r["status"] for r in self.payload("metrics", "report", "--json")["tasks"]}
+        self.assertEqual(states[observer], "unverified")
+        self.assertEqual(self.payload(*verify, status=1)["status"], "pending")
+        self.call("review", "--task", issuer, "--output", receipt, "--brief", "-", input="issuer")
+        self.assertEqual(self.payload(*verify)["status"], "pass")
+        self.call("review", "--task", consumer, "--brief", "-", input="consumer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual(self.payload(*verify, status=1)["status"], "pending")
+        self.git("commit", "-qam", "answer", cwd=self.root)
+        checkout = Path(self.tmp) / "fresh-ci"
+        self.git("worktree", "add", "--detach", str(checkout), "HEAD", cwd=self.root)
+        ci = self.run_orquesta("verify", "--ci", "--base", self.start, "--review-receipt", receipt, "--json", cwd=checkout)
+        self.assertEqual(ci.returncode, 0, ci.stdout + ci.stderr)
+        self.assertEqual(json.loads(ci.stdout)["status"], "pass")
+
+    def test_observed_git_whitespace_failure_revokes_an_existing_check_generation(self):
+        import orquesta_policy as policy
+        self.git("config", "core.whitespace", "-trailing-space", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42  \n")
+        current = policy.snapshot(self.root, self.start, self.policy)
+        passed = policy.check_change(self.root, current, self.policy, "logic", require_review=False)
+        self.assertEqual(passed["status"], "pass")
+        self.git("config", "core.whitespace", "trailing-space", cwd=self.root)
+        failed = policy.check_change(self.root, current, self.policy, "logic", require_review=False)
+        self.assertEqual(next(i["status"] for i in failed["checks"] if i["id"] == "git-diff"), "fail")
+        self.assertEqual(policy.invalidated_checks(self.root, passed["check_generations"]), ["gate:git-diff"])
 
     def test_performance_gate_runs_the_same_benchmark_against_base(self):
         self.policy["performance_paths"] = ["code.py"]

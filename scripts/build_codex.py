@@ -8,7 +8,8 @@ SOURCE = ROOT / "codex-plugin"
 COMMON_LIBRARIES = (
     "orquesta_main.py", "orquesta_platform.py", "orquesta_registro.py", "orquesta_policy.py",
     "orquesta_ledger.py", "orquesta_usage.py", "orquesta_route.py", "orquesta_workflow.py",
-    "cmd_workflow.py", "orquesta_benchmark.py", "cmd_tasks.py", "cmd_clean.py", "cmd_wait_ci.py",
+    "cmd_follow.py", "cmd_symbols.py", "orquesta_rename_verify.py", "orquesta_typescript.cjs", "orquesta_review_evidence.py",
+    "orquesta_feedback.py", "cmd_workflow.py", "orquesta_benchmark.py", "cmd_tasks.py", "cmd_clean.py", "cmd_wait_ci.py",
 )
 
 

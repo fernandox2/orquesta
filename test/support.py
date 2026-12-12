@@ -238,6 +238,14 @@ class OrquestaTestCase(unittest.TestCase):
             )
         return completed.stdout.strip()
 
+    def rename_fixture_checks(self, repo):
+        # These fixtures exercise the language/publication boundary. Other
+        # tests configure and run actual Python and Node project suites.
+        directory = repo / ".git" / "orquesta"
+        directory.mkdir(exist_ok=True)
+        (directory / "policy.json").write_text(json.dumps({"version": 1, "checks": [
+            {"id": "patch", "paths": ["**"], "command": ["git", "diff", "--check", "--no-ext-diff"]}]}))
+
     def git_repo(self, path, remote=True):
         os.makedirs(path, exist_ok=True)
         self.git("init", "-q", cwd=path)
