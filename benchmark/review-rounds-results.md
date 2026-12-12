@@ -31,6 +31,17 @@ Token counts include input, cache reads, cache writes and output from both round
 
 The 20% savings criterion for enabling incremental review remains unqualified. The measured candidate allowed the two test-only histories to narrow when the reviewer linked the implementation, caller and executed test. Later product revisions keep these alias and reexport cases at full scope and add two direct-import controls to the default corpus. Missing links required a full independent review. The plugin exposes evidence reuse as an explicit pilot.
 
+## Additional live controls on the hardened pilot
+
+At `180eb23`, both providers ran all three strategies twice per history on two new direct-import histories (one Python, one TypeScript). Both final heads passed the independent runtime oracle. All 24 additional review invocations completed. The source, consumer and executed test were eligible to be linked in both rounds, as checked by the fixture regression. Neither model supplied sufficient links to narrow the second review in these four provider/history pairs. The two-case run is too small to qualify an economy or quality target.
+
+| Provider | Full PR total tokens (accepted of 2) | Latest diff | Reusable evidence |
+|---|---:|---:|---:|
+| Claude | 144,898 (2) | 133,329 (2) | 131,607 (2) |
+| Codex | 232,799 (2) | 217,276 (1) | 223,999 (2) |
+
+The [direct-control archive](results/direct-review-controls-2026-12-12.zip) contains the native observations and package fingerprints. Its SHA-256 is `1c7cb2678f707a4a46cc449cde0820cc567d2081dcd0158602eaf82250e2ae0f`. These totals are separate from the original 120 invocations.
+
 ## Reproduction and scope
 
 The [result archive](results/review-rounds-2026-12-12.zip) contains the original CLI observations, blinded adjudications, rescored reports and subsequent native smoke checks. Its SHA-256 is `60666c93b69e224eb923c9f19582ee1215ce63786035a0d9b0a49ed4dfafbb84`. The reports record fixture and package hashes, Git revisions, CLI and model IDs. Follow the [measurement and adjudication protocol](review-rounds.md) to inspect or repeat a run.

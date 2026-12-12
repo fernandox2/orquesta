@@ -155,26 +155,22 @@ def latest_check_attempts(raw, url=None, head=None):
             key = ("status", item["context"])
         elif job and item.get("name"):
             job_ids[item["detailsUrl"]] = int(job[4])
-            key = ("rerun", int(job[3]), item["name"])
+            key = ("actions", int(job[3]))
         else:
             key = ("individual", index)
         groups.setdefault(key, []).append(item)
-    current, jobs = [], {}
+    current = []
     for key, items in groups.items():
-        if len(items) > 1 and key[0] == "rerun":
-            # Distinct jobs may have identical display names. Only GitHub's
-            # list of current check IDs establishes which attempts it replaced.
+        if key[0] == "actions":
+            # A rerun can drop a matrix job completely. Resolve the entire run,
+            # including unique names, using the job IDs for this exact commit.
             parsed = urlsplit(url)
             repo = "/".join(parsed.path.split("/")[1:3])
-            run, name = key[1:]
-            if run not in jobs:
-                jobs[run] = current_job_ids(parsed.hostname, repo, run, head)
-            active = jobs[run].get(name, set())
+            active = current_job_ids(parsed.hostname, repo, key[1], head)
             available = {job_ids[item["detailsUrl"]] for item in items}
-            if active - available:
+            if any(ids - available for ids in active.values()):
                 raise GhFalla("check runs changed while reading the PR head")
-            if active:
-                items = [item for item in items if job_ids[item["detailsUrl"]] in active]
+            items = [item for item in items if job_ids[item["detailsUrl"]] in active.get(item["name"], set())]
         elif len(items) > 1 and key[0] == "status":
             dates = []
             for item in items:

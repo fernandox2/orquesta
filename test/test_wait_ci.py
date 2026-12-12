@@ -89,6 +89,8 @@ class WaitCiTests(OrquestaTestCase):
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps({{"headRefOid":"abcdef", "url":"https://github.com/test/repo/pull/7",
                     "statusCheckRollup":[{{"name":"unit","conclusion":"FAILURE","detailsUrl":{link!r}}}]}}))
+            elif ARGV[0] == "api" and any("/runs/12/jobs?filter=latest" in a for a in ARGV):
+                print(json.dumps([dict(total_count=1,jobs=[dict(head_sha="abcdef",run_id=12,id=23,name="unit")])]))
             elif ARGV[0] == "api":
                 print(json.dumps({{"head_sha":os.getenv("TEST_JOB_SHA","abcdef"),"run_id":12,
                                   "steps":[{{"name":"Run tests","number":3,"conclusion":"failure"}}]}}))
@@ -152,6 +154,8 @@ class WaitCiTests(OrquestaTestCase):
         retry = {**original, "conclusion": "SUCCESS", "startedAt": late}
         nodes = [{**r, "detailsUrl": "https://github.com/test/repo/actions/runs/17/job/" + str(key),
                   "workflowName": "CI"} for key, r in ((92, retry), (76, original))]
+        lint = {**retry, "name": "lint", "detailsUrl": "https://github.com/test/repo/actions/runs/17/job/93",
+                "workflowName": "CI"}
         snap = {"headRefOid": "a" * 40, "url": "https://github.com/test/repo/pull/7", "number": 7,
                 "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "reviewDecision": "",
                 "statusCheckRollup": nodes}
@@ -159,9 +163,15 @@ class WaitCiTests(OrquestaTestCase):
                  "id": key, "run_id": 17, "name": "unit", "head_sha": snap["headRefOid"]} for key in (92, 76)]
         self.fake("gh", f"""
             if ARGV[:2] == ["pr","view"]:
-                print(json.dumps({snap!r}))
+                snap = {snap!r}
+                if os.getenv("TEST_DROPPED"):
+                    snap["statusCheckRollup"] = [dict(r, conclusion="SUCCESS") for r in snap["statusCheckRollup"]]
+                    snap["statusCheckRollup"].append({lint!r})
+                print(json.dumps(snap))
             elif ARGV[0] == "api" and any("/runs/17/jobs?filter=latest" in v for v in ARGV):
                 current = {jobs!r} if os.getenv("TEST_BOTH_JOBS") else {jobs!r}[:1]
+                if os.getenv("TEST_DROPPED"):
+                    current = [dict(id=93, name="lint", head_sha="a" * 40, run_id=17)]
                 print(json.dumps([dict(total_count=len(current), jobs=current)]))
             """)
         self.assertEqual(self.wait_ci("--diagnose", minutes="0").returncode, 0)
@@ -180,6 +190,12 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         observed = json.loads(result.stdout)
         self.assertEqual((observed["decision"], len(observed["checks"])), ("failed", 2))
+        self.env["TEST_DROPPED"] = "1"
+        self.assertEqual(self.wait_ci("--require", "unit", minutes="0").returncode, 2)
+        result = self.run_orquesta("follow", "7", "--require", "unit", "--once", "--json", cwd=repository)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observed = json.loads(result.stdout)
+        self.assertEqual((observed["decision"], [c["name"] for c in observed["checks"]]), ("waiting-checks", ["lint"]))
         # External checks with no Actions job identity remain distinct.
         external = [{**item, "detailsUrl": "https://checks.example/unit"} for item in nodes]
         self.assertEqual(len(cmd_wait_ci.latest_check_attempts(external, snap["url"], snap["headRefOid"])), 2)
