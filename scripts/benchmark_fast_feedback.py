@@ -70,7 +70,7 @@ def typescript_fixture(case, args, wide):
     (installed / ".bin/vitest").symlink_to(executable)
     with (root / ".gitignore").open("a", encoding="utf-8") as ignored:
         ignored.write("\nnode_modules/\n__pycache__/\n")
-    return ["pnpm", "run", "test"], "vitest"
+    return ["npm", "test"], "vitest"
 
 
 def trial(args, language, wide, fast):

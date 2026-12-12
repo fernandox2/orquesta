@@ -8,6 +8,8 @@ from pathlib import Path
 
 import orquesta_policy as policy
 
+JS_EXTENSIONS = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+
 
 def python_command(entry, folder, changes, files):
     runner = entry["fast_feedback"]
@@ -55,14 +57,14 @@ def python_command(entry, folder, changes, files):
     return None
 
 
-def vitest_command(entry, folder, root, changes, report_path):
+def vitest_command(entry, folder, changes, files, report_path, deadline=None):
     command = entry["command"]
     # Only reproduce a plain Vitest check. Shell wrappers can set project, environment or coverage options.
     if command not in (["vitest", "run"], ["pnpm", "exec", "vitest", "run"], ["./node_modules/.bin/vitest", "run"]):
-        manager = command[0]
-        if len(command) == 3 and manager in ("pnpm", "npm", "yarn", "bun") and command[1] == "run":
+        # pnpm and Yarn scripts expose the appended arguments through lifecycle environment variables.
+        if len(command) == 3 and command[:2] == ["npm", "run"]:
             script = command[2]
-        elif len(command) == 2 and manager in ("pnpm", "npm", "yarn") and command[1] == "test":
+        elif command == ["npm", "test"]:
             script = "test"
         else:
             return None
@@ -72,14 +74,23 @@ def vitest_command(entry, folder, root, changes, report_path):
                 return None
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
-    for directory in (folder, *folder.parents):
-        executable = directory / "node_modules" / "vitest" / "vitest.mjs"
-        if executable.is_file():
-            return ["node", str(executable), "related", "--run", "--passWithNoTests", "--reporter=json",
-                    "--outputFile", str(report_path), *["./" + path.relative_to(folder).as_posix() for path in changes]]
-        if directory == root:
-            break
-    return None
+    changed = {path.stem for path in changes}
+    tests = sorted("./" + path.relative_to(folder).as_posix() for path in files
+                   if folder in path.parents and path.suffix in JS_EXTENSIONS and path.stem.endswith((".test", ".spec"))
+                   and (path.stem in changed or path.stem.rsplit(".", 1)[0] in changed) and path.is_file())
+    if not tests or sum(len(os.fsencode(arg)) + 1 for arg in tests) > 16000:
+        return None
+    # File filters narrow Vitest's configured collection. Invoke the original script so its
+    # package manager supplies lifecycle variables, binary resolution and the project context.
+    separator = []
+    if command[0] == "npm":
+        # npm 6 exposes the complete original argument list to tests in npm_config_argv.
+        code, version, _ = policy.run_check(folder, {"command": ["npm", "--version"], "timeout": 5}, deadline)
+        major = re.fullmatch(r"(\d+)\.\d+\.\d+", version.strip())
+        if code != 0 or not major or int(major[1]) < 7:
+            return None
+        separator = ["--"]
+    return command + separator + ["--reporter=json", "--outputFile", str(report_path)] + tests
 
 
 def failed_tests(runner, code, output, report_path):
@@ -127,16 +138,16 @@ def run(root, current, data, risk, deadline):
             if not paths or any(folder not in path.parents or not path.is_file() for path in paths):
                 continue
             report_file = Path(tmp) / (entry["id"] + ".json")
+            if files is None:
+                files = [root / path for path in policy.split_paths(
+                    policy.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))]
             if runner == "vitest":
-                if any(path.suffix not in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs") for path in paths):
+                if any(path.suffix not in JS_EXTENSIONS for path in paths):
                     continue
-                command = vitest_command(entry, folder, root, paths, report_file)
+                command = vitest_command(entry, folder, paths, files, report_file, deadline)
             else:
                 if any(path.suffix != ".py" for path in paths):
                     continue
-                if files is None:
-                    files = [root / path for path in policy.split_paths(
-                        policy.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))]
                 command = python_command(entry, folder, paths, files)
             if not command:
                 continue

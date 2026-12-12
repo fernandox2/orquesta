@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 import support  # Add the shared library directory to sys.path.
 import orquesta_feedback as feedback
@@ -14,7 +15,7 @@ class FeedbackTests(TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
 
     def test_pytest_preserves_default_collection_and_unrelated_tests_are_excluded(self):
         source = self.root / "code.py"
@@ -57,19 +58,69 @@ class FeedbackTests(TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(expected, result.stdout)
 
-    def test_vitest_uses_the_installed_runner_and_skips_custom_shell_wrappers(self):
+    def test_vitest_preserves_the_runner_and_skips_custom_shell_wrappers(self):
         package = self.root / "package.json"
         package.write_text(json.dumps({"scripts": {"test": "vitest run"}}))
-        executable = self.root / "node_modules" / "vitest" / "vitest.mjs"
-        executable.parent.mkdir(parents=True)
-        executable.touch()
-        entry = {"fast_feedback": "vitest", "command": ["pnpm", "run", "test"]}
-        args = entry, self.root, self.root, [self.root / "-example.ts"], self.root / "report.json"
+        test = self.root / "-example.test.ts"
+        test.touch()
+        entry = {"fast_feedback": "vitest", "command": ["pnpm", "exec", "vitest", "run"]}
+        args = entry, self.root, [self.root / "-example.ts"], [test], self.root / "report.json"
         command = feedback.vitest_command(*args)
-        self.assertEqual(command[:3], ["node", str(executable), "related"])
-        self.assertEqual(command[-1], "./-example.ts")
+        self.assertEqual(command[:4], ["pnpm", "exec", "vitest", "run"])
+        self.assertEqual(command[-1], "./-example.test.ts")
+        entry["command"] = ["npm", "test"]
+        with patch.object(feedback.policy, "run_check", return_value=(0, "11.17.0\n", 0)):
+            self.assertEqual(feedback.vitest_command(*args)[:3], ["npm", "test", "--"])
+        with patch.object(feedback.policy, "run_check", return_value=(0, "6.14.18\n", 0)):
+            self.assertIsNone(feedback.vitest_command(*args))
+        self.assertIsNone(feedback.vitest_command(entry, self.root, [self.root / "other.ts"], [test], self.root / "report.json"))
         package.write_text(json.dumps({"scripts": {"test": "setup && vitest run"}}))
         self.assertIsNone(feedback.vitest_command(*args))
+
+    def test_real_vitest_observes_package_lifecycle_for_full_and_focused_runs(self):
+        dependencies = Path(os.environ.get("ORQUESTA_TEST_VITEST_MODULES", "node_modules")).resolve()
+        vitest = dependencies / "vitest"
+        if not shutil.which("npm") or not (vitest / "vitest.mjs").is_file():
+            self.skipTest("Set ORQUESTA_TEST_VITEST_MODULES to a node_modules directory with Vitest")
+        if os.name == "nt":
+            self.skipTest("This fixture links an installed Vitest executable")
+        installed = self.root / "node_modules"
+        (installed / ".bin").mkdir(parents=True)
+        (installed / "vitest").symlink_to(vitest, target_is_directory=True)
+        (installed / ".bin/vitest").symlink_to(vitest / "vitest.mjs")
+        (self.root / "package.json").write_text(json.dumps({"name": "lifecycle-fixture", "scripts": {"test": "vitest run"}}))
+        spec = self.root / "thing.test.ts"
+        spec.write_text("import {expect,it} from 'vitest'; import fs from 'node:fs';\n"
+                        "it('preserves script lifecycle',()=>{expect(process.env.npm_lifecycle_event).toBe('test');"
+                        "const actual=[process.env.npm_lifecycle_script,process.env.npm_execpath,process.env.INIT_CWD];"
+                        "if(fs.existsSync('baseline.json')) expect(JSON.stringify(actual)).toBe(fs.readFileSync('baseline.json','utf8'));"
+                        "else fs.writeFileSync('baseline.json',JSON.stringify(actual));});")
+        other = self.root / "other.test.ts"
+        other.write_text("import {expect,it} from 'vitest'; it('unrelated',()=>expect(2).toBe(2));")
+        report = self.root / "result.json"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("npm_")}
+        npm_major = int(subprocess.check_output(["npm", "--version"], text=True).split(".", 1)[0])
+        for manager in ("npm", "pnpm", "yarn"):
+            if not shutil.which(manager):
+                continue
+            with self.subTest(manager=manager):
+                command = [manager, "test"]
+                full = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
+                self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+                self.assertIn("2 passed", full.stdout)
+                focused = feedback.vitest_command({"command": command}, self.root, [self.root / "thing.ts"], [spec, other], report)
+                if manager != "npm" or npm_major < 7:
+                    self.assertIsNone(focused)
+                    repeat = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
+                    self.assertEqual(repeat.returncode, 0, repeat.stdout + repeat.stderr)
+                    self.assertIn("2 passed", repeat.stdout)
+                    (self.root / "baseline.json").unlink()
+                    continue
+                result = subprocess.run(focused, cwd=self.root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(report.read_text())["numPassedTests"], 1)
+                report.unlink()
+                (self.root / "baseline.json").unlink()
 
     def test_failed_test_evidence_is_required_to_skip_the_full_suite(self):
         report = self.root / "result.json"

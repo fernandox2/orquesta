@@ -8,12 +8,14 @@ The table reports median wall-clock seconds across three repetitions per arm, fr
 
 | Suite on macOS | Full, median (range) | Focused, median (range) | Time change |
 |---|---:|---:|---:|
-| TypeScript, 78 tests across 9 files | 8.945 (8.763–8.980) | 5.750 (5.547–5.963) | −35.7% |
-| Same TypeScript change, related file only, 11 tests | 2.187 (2.080–2.599) | 2.258 (2.225–2.332) | +3.2% |
-| Python, 20 tests discovered including 1 Windows-only skip | 13.017 (12.975–13.066) | 7.029 (6.921–7.042) | −46.0% |
-| Same Python change, related test only | 0.878 (0.873–0.888) | 0.948 (0.938–0.969) | +8.0% |
+| TypeScript, 78 tests across 9 files | 8.423 (8.357–8.424) | 5.859 (5.835–5.947) | −30.4% |
+| Same TypeScript change, related file only, 11 tests | 2.422 (2.004–3.647) | 2.713 (2.662–3.352) | +12.0% |
+| Python, 23 tests discovered including 1 Windows-only skip | 15.262 (14.975–15.606) | 7.959 (7.901–8.486) | −47.9% |
+| Same Python change, related test only | 0.941 (0.940–0.952) | 1.018 (1.014–1.033) | +8.2% |
 
-The TypeScript pilot used an existing application suite with Node 26.5.0, pnpm 10.18.2 and Vitest 2.1.9. A boundary refactor introduced three failing assertions, all in one file. The Python fixture used Python 3.14.2, one test of the edited module and this repository's existing `wait-ci` command tests as independent work. The narrow fixtures removed the unrelated tests. Each focused success still triggered the complete required check. With only the related tests available, the extra runner startup increased time in both languages.
+On December 12, 2026, both TypeScript arms used the application's `vitest run` script through `npm test`, with Node 26.5.0, npm 11.17.0 and Vitest 2.1.9. The boundary mutation broke three assertions in one file. The focused arm invoked that same npm script with file filters. A separate regression confirmed the lifecycle event, script, executable and initial directory inside the focused test. Scripts invoked through `pnpm test` and `yarn test` take the full-check path because their managers expose the appended arguments in the child environment.
+
+The Python fixture used Python 3.14.2 and `python -m unittest discover -s tests`. It included one test of the edited module and the current `wait-ci` tests, which look up the check rollup for the observed commit. The narrow fixtures removed the unrelated tests. Running the extra diagnostic then cost a median 0.291 seconds in TypeScript and 0.077 seconds in Python. The trials ran sequentially on a shared macOS machine. Other local activity can affect elapsed times.
 
 These measurements cover a local verification loop with a known failed first attempt. They do not measure model tokens or developer time. Actual savings depend on how often a focused test catches a defect, how much unrelated work a full run performs and how often the first implementation passes.
 
@@ -25,19 +27,21 @@ Run the public Python fixture from this checkout. The runner prints the seconds 
 python3 scripts/benchmark_fast_feedback.py --language python --runs 3
 ```
 
-For a public TypeScript smoke test, supply an installed Vitest package and pnpm on your PATH. The runner adapts the repository's public counting fixture and tests the two CLI modes on its single suite. Its timings describe that fixture. The 78-test application is private.
+For a public TypeScript smoke test, supply an installed Vitest package and npm 7 or later on your PATH. The runner adapts the repository's public counting fixture and tests the two CLI modes on its single suite. Its timings describe that fixture. The 78-test application is private.
 
 ```sh
 vitest_fixture=$(mktemp -d)
 npm install --prefix "$vitest_fixture" --no-audit --no-fund vitest@2.1.9
 python3 scripts/benchmark_fast_feedback.py --language typescript \
   --vitest-modules "$vitest_fixture/node_modules" --runs 3
+ORQUESTA_TEST_VITEST_MODULES="$vitest_fixture/node_modules" \
+  python3 -m unittest discover -s test -p test_feedback.py
 ```
 
-To measure a representative local suite, use `--project` with a standalone Git checkout, installed dependencies and a `test` script containing `vitest run`. Supply a revision, the source file, its related test and a unique expression whose broken and fixed replacements produce the expected outcomes. The optional TypeScript benchmark requires local symlink support. The runner tests temporary copies of tracked files and uses the checkout's installed packages. For example, a project with a test for an inclusive upper bound could use:
+The representative suite used the following invocation. Supply the local checkout, pinned revision, source and matching test as shell variables. The harness copies tracked files to a temporary repository and links the installed packages. For another project, provide that project's mutation and correction.
 
 ```sh
 python3 scripts/benchmark_fast_feedback.py --language typescript \
-  --project ./example --ref HEAD --source src/limit.ts --test-file src/limit.test.ts \
+  --project "$project" --ref "$revision" --source "$source_file" --test-file "$test_file" \
   --expression 'n <= max' --broken 'n < Math.floor(max)' --fixed 'n <= Math.floor(max)' --runs 3
 ```
