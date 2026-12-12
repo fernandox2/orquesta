@@ -1215,6 +1215,8 @@ class SymbolTests(OrquestaTestCase):
         self.assertTrue(self.payload(*args)["incomplete"])
         self.assertIn("package.json", self.invoke(*args, "--apply").stderr)
         project.write_text(json.dumps({"scripts": {"test": direct}}))
+        self.git("add", "--", project.name, model.name, "pricing.test.mts", cwd=self.repo)
+        self.git("commit", "-qm", "Configure a direct Node test", cwd=self.repo)
         nested = Path("ci/tools/package.json")
         nested.parent.mkdir(parents=True)
         nested.write_text(json.dumps({"scripts": {"check": "node -e \"import('./lib.mts')\""}}))
@@ -1228,7 +1230,8 @@ class SymbolTests(OrquestaTestCase):
         runner.write_text("export default {};\n")
         self.assertIn(runner.name, self.invoke(*args, "--apply").stderr)
         runner.unlink()
-        self.payload(*args, "--apply")
+        result = self.payload(*args, "--apply")
+        self.assertIn(("test", "pass"), [(c["id"], c["status"]) for c in result["verification"]["checks"]])
         subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
 
     def test_new_runtime_manifest_after_publication_rolls_back_typescript_edits(self):
@@ -1322,10 +1325,12 @@ class SymbolTests(OrquestaTestCase):
         lock = Path("package-lock.json")
         self.assertIn("typescript", lock.read_text())
         self.git("add", "package.json", lock.name, source.name, consumer.name, cwd=self.repo)
+        self.git("commit", "-qm", "Lock dependencies and configure the project test", cwd=self.repo)
         subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
         args = ["rename", "pricing.mts:1:17", "--to", "subtotal"]
         self.assertFalse(self.payload(*args)["incomplete"])
-        self.payload(*args, "--apply")
+        result = self.payload(*args, "--apply")
+        self.assertIn(("test", "pass"), [(c["id"], c["status"]) for c in result["verification"]["checks"]])
         subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
         self.assertIn("import { subtotal }", consumer.read_text())
         self.assertEqual(self.git("diff", "--", lock.name, cwd=self.repo), "")

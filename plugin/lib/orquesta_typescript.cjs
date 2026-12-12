@@ -90,6 +90,7 @@ function analyze(input) {
     getDefaultLibFileName: opts => ts.getDefaultLibFilePath(opts),
   };
   const service = ts.createLanguageService(host);
+  let emitService;
   try {
     const program = service.getProgram();
     const source = program.getSourceFile(target);
@@ -745,11 +746,26 @@ function analyze(input) {
           text: (loc.prefixText || "") + input.to + (loc.suffixText || "")});
       }
       const editableFiles = program.getSourceFiles().filter(f => editable.has(key(f.fileName)));
-      const diagnostics = (p, file) => [...p.getSyntacticDiagnostics(file), ...p.getSemanticDiagnostics(file)]
-        .filter(d => d.category === ts.DiagnosticCategory.Error);
+      // TypeScript suppresses generated-module binding collisions when noEmit is
+      // set. Ask the same compiler about JavaScript emission over identical
+      // source snapshots, without writing any output or altering the project.
+      if (options.noEmit || options.emitDeclarationOnly) {
+        const emitOptions = {...options, noEmit: false, emitDeclarationOnly: false};
+        emitService = ts.createLanguageService({...host, getCompilationSettings: () => emitOptions,
+          getScriptSnapshot: p => {
+            const text = proposed.get(key(p)) ?? program.getSourceFile(p)?.text;
+            return text === undefined ? host.getScriptSnapshot(p) : ts.ScriptSnapshot.fromString(text);
+          }});
+      }
+      const diagnostics = (p, file, emission) => {
+        const found = [...p.getSyntacticDiagnostics(file), ...p.getSemanticDiagnostics(file)];
+        if (emission) found.push(...emission.getSemanticDiagnostics(emission.getSourceFile(file.fileName)));
+        return found.filter(d => d.category === ts.DiagnosticCategory.Error);
+      };
       const signature = (d, offset) => JSON.stringify([d.code, offset, ts.flattenDiagnosticMessageText(d.messageText, " ")]);
+      const originalEmission = emitService?.getProgram();
       const before = new Map(editableFiles.map(file => [key(file.fileName),
-        new Set(diagnostics(program, file).map(d => signature(d, d.start)))]));
+        new Set(diagnostics(program, file, originalEmission).map(d => signature(d, d.start)))]));
       for (const file of editableFiles) {
         const id = key(file.fileName);
         if (!edits.has(id)) continue;
@@ -777,10 +793,11 @@ function analyze(input) {
         return position - shift;
       }
       const checked = service.getProgram();
+      const proposedEmission = emitService?.getProgram();
       for (const file of checked.getSourceFiles()) {
         const id = key(file.fileName);
         if (!editable.has(id)) continue;
-        for (const d of diagnostics(checked, file)) {
+        for (const d of diagnostics(checked, file, proposedEmission)) {
           const offset = d.start === undefined ? undefined : originalOffset(d.start, edits.get(id) || []);
           if (!before.get(id)?.has(signature(d, offset))) {
             incomplete = true;
@@ -798,6 +815,7 @@ function analyze(input) {
       warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration),
       parsed_configs: projectConfig ? {[config]: configuration.get(config)} : {}, edit_snapshots: Object.fromEntries(editSnapshots), incomplete };
   } finally {
+    emitService?.dispose();
     service.dispose();
   }
 }

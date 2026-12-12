@@ -1148,7 +1148,7 @@ def rope_report(root, request):
                 trees[path] = None
         defined = definition.resource.path if definition and definition.resource else None
         primitives = primitive_exports(defined, trees) if name else {}
-        callable_names, exports = reflection_component(trees, by_file, project) if name else ({}, {})
+        callable_names, exports, observers = reflection_component(trees, by_file, project) if name else ({}, {}, None)
         callable_attrs = {value for values in exports.values() for value in values}
         affected_modules = PythonRenameScope(by_file, primitives, exports)
         member = rename.is_method()
@@ -1204,7 +1204,7 @@ def rope_report(root, request):
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
                 unsupported = python_apply_boundary(tree, symbol, name, affected_modules, rows,
-                                                    callable_names.get(path), callable_attrs, defining=defined == path)
+                                                    callable_names.get(path), callable_attrs, observers, path, defining=defined == path)
                 if unsupported:
                     warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
@@ -1668,9 +1668,73 @@ def pytest_collection_hook(name):
     })
 
 
-def enumerates_changed_bindings(tree, symbol, rows, defining):
-    if not rows:
-        return False
+class NamespaceObservers:
+    """Track the builtin namespace observers through project imports and reexports."""
+
+    names = frozenset(("dir", "vars", "locals", "globals"))
+
+    def __init__(self, identities):
+        self.identities = identities
+        self.modules = {"builtins"}
+        for identity in identities.values():
+            parts = identity.split(".")
+            self.modules.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
+        self.functions = {"builtins." + name for name in self.names}
+        self.members = {("builtins", name): {"builtins." + name} for name in self.names}
+        for module in self.modules:
+            parent, _, name = module.rpartition(".")
+            if parent:
+                self.members.setdefault((parent, name), set()).add(module)
+        self.imports = {}
+
+    def register(self, path, node, base, alias):
+        destination = (self.identities[path], alias.asname or alias.name.split(".")[0])
+        if isinstance(node, ast.ImportFrom):
+            self.imports.setdefault((base, alias.name), set()).add(destination)
+            module = ".".join(filter(None, (base, alias.name)))
+        else:
+            module = alias.name if alias.asname else alias.name.split(".")[0]
+        if module in self.modules:
+            self.members.setdefault(destination, set()).add(module)
+
+    def finish(self):
+        pending = list(self.members)
+        while pending:
+            source = pending.pop()
+            for destination in self.imports.get(source, ()):
+                values = self.members.setdefault(destination, set())
+                additions = self.members[source] - values
+                if additions:
+                    values.update(additions)
+                    pending.append(destination)
+        # A module holding an observer can also escape as a first-class value.
+        parents = {}
+        for (module, _), values in self.members.items():
+            for value in values:
+                parents.setdefault(value, set()).add(module)
+        self.carriers = set()
+        pending = list(self.functions)
+        while pending:
+            additions = parents.get(pending.pop(), set()) - self.carriers
+            self.carriers.update(additions)
+            pending.extend(additions)
+
+    def resolve(self, path, node):
+        attrs = []
+        while isinstance(node, ast.Attribute):
+            attrs.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return set()
+        values = set(self.members.get((self.identities[path], node.id), ()))
+        if node.id in self.names:
+            values.add("builtins." + node.id)
+        for attribute in reversed(attrs):
+            values = {member for value in values for member in self.members.get((value, attribute), ())}
+        return values
+
+
+def enumerates_changed_bindings(tree, symbol, rows, defining, observers, path):
     owners, changed, edited_values = {}, {tree} if defining else set(), set()
     sorted_rows = sorted(rows)
     pending = [(tree, tree)]
@@ -1689,38 +1753,24 @@ def enumerates_changed_bindings(tree, symbol, rows, defining):
             pending.extend((child, node if child in body else owner) for child in ast.iter_child_nodes(node))
         else:
             pending.extend((child, owner) for child in ast.iter_child_nodes(node))
-    if not changed and not edited_values:
-        return False
-    names = {name: {name} for name in ("dir", "vars", "locals", "globals")}
-    modules = set()
-    for node in owners:
-        if isinstance(node, ast.Import):
-            modules.update(alias.asname or alias.name for alias in node.names if alias.name == "builtins")
-        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
-            for alias in node.names:
-                if alias.name in ("dir", "vars", "locals", "globals"):
-                    names.setdefault(alias.asname or alias.name, set()).add(alias.name)
-
-    def observers(expr):
-        if isinstance(expr, ast.Name):
-            return names.get(expr.id, ())
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id in modules:
-            return {expr.attr} & {"dir", "vars", "locals", "globals"}
-        return ()
-
     # An escaped first-class observer could be called in any affected scope.
     called = {node.func for node in owners if isinstance(node, ast.Call)}
+    qualified = {node.value for node in owners if isinstance(node, ast.Attribute)}
     for node, owner in owners.items():
-        if isinstance(node, (ast.Name, ast.Attribute)) and observers(node) and node not in called:
-            return True
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) and node not in called:
+            targets = observers.resolve(path, node)
+            if targets & observers.functions:
+                return True
+            if node not in qualified and targets & observers.carriers:
+                return True
         if (isinstance(node, ast.Call) and all(isinstance(arg, ast.Starred) for arg in node.args)
                 and all(kw.arg is None for kw in node.keywords)):
-            kinds = observers(node.func)
-            if "globals" in kinds and (tree in changed or tree in edited_values):
+            kinds = observers.resolve(path, node.func)
+            if "builtins.globals" in kinds and (tree in changed or tree in edited_values):
                 return True
-            if owner in changed and any(k != "globals" for k in kinds):
+            if owner in changed and kinds.intersection({"builtins.dir", "builtins.vars", "builtins.locals"}):
                 return True
-            if owner in edited_values and any(k in ("locals", "vars") for k in kinds):
+            if owner in edited_values and kinds.intersection({"builtins.locals", "builtins.vars"}):
                 return True
     return False
 
@@ -1734,6 +1784,7 @@ def reflection_component(trees, edited, project):
     """Callers may inspect a dependency or pass their own frame to a helper."""
     from rope.base.libutils import modname
     identities = {path: modname(project.get_file(path)) for path in trees}
+    observers = NamespaceObservers(identities)
     locations, edges = {}, {path: set() for path in trees}
     imported, exported = {}, {path: set() for path in trees}
     for path, module in identities.items():
@@ -1755,6 +1806,7 @@ def reflection_component(trees, edited, project):
                 parents = parts[:len(parts) - node.level + 1] if node.level and node.level <= len(parts) else []
                 base = ".".join(filter(None, [*parents, node.module]))
             for alias in node.names:
+                observers.register(path, node, base, alias)
                 if isinstance(node, ast.ImportFrom):
                     for origin in locations.get(base, ()):
                         imported.setdefault((origin, alias.name), []).append((path, alias.asname or alias.name))
@@ -1783,7 +1835,8 @@ def reflection_component(trees, edited, project):
     for path in reached:
         if exported[path]:
             names.setdefault(identities[path], set()).update(exported[path])
-    return {path: exported[path] for path in reached}, {key: sorted(values) for key, values in names.items()}
+    observers.finish()
+    return {path: exported[path] for path in reached}, {key: sorted(values) for key, values in names.items()}, observers
 
 
 def python_binding_names(node):
@@ -1930,8 +1983,8 @@ def observes_python_frames(nodes):
     return bool(traceback_modules or formatters) and not independent_exception_formatter(nodes, traceback_modules, formatters)
 
 
-def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, changed_calls, callable_attrs, defining=False):
-    if enumerates_changed_bindings(tree, symbol, rows, defining):
+def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, changed_calls, callable_attrs, observers, path, defining=False):
+    if changed_calls is not None and enumerates_changed_bindings(tree, symbol, rows, defining, observers, path):
         return "Runtime name lookup or code execution"
     nodes = list(ast.walk(tree))
     if changed_calls is not None and observes_python_frames(nodes):
@@ -2329,6 +2382,11 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
             verify_sources(root, suffixes, expected, collection_context)
         if check_inputs:
             check_inputs()
+            # Recheck the published inodes and Git state after walking all check inputs.
+            if expected is not None:
+                verify_sources(root, suffixes, expected, collection_context)
+            if transaction["git"] != git_state(root):
+                raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
         journal.unlink()
     except BaseException:
         if journal.exists():

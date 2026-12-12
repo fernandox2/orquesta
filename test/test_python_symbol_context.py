@@ -495,3 +495,52 @@ class PythonSymbolContextTests(OrquestaTestCase):
         result = self.rename("--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.execute(caller.name).returncode, 0)
+
+    def test_reexported_builtin_observers_use_the_callers_namespace(self):
+        helpers, bridge, client = (self.repo / p for p in ("helpers.py", "bridge.py", "client.py"))
+        for export, forward, use, call in (
+                ("from builtins import globals as listing", "from helpers import listing as names",
+                 "from bridge import names as observe", "observe()"),
+                ("from builtins import locals as listing", "from helpers import listing as names",
+                 "import bridge as support", "support.names()"),
+                ("import builtins as namespace", "from helpers import namespace as names",
+                 "from bridge import names as observe", "observe.vars()"),
+                ("def observer(): return globals", "from helpers import observer",
+                 "from bridge import observer", "observer()()")):
+            with self.subTest(export=export, use=use):
+                helpers.write_text(export + "\n")
+                bridge.write_text(forward + "\n")
+                original = use + "\nfrom pricing import price\nassert price() == 7\n"
+                assertion = f"assert any(n.startswith('pri') for n in {call})\n"
+                client.write_text(original + assertion)
+                self.assertEqual(self.execute(client.name).returncode, 0)
+                client.write_text(original.replace("import price", "import price as subtotal")
+                                  .replace("assert price()", "assert subtotal()") + assertion)
+                self.assertIn("AssertionError", self.execute(client.name).stderr)
+                client.write_text(original + assertion)
+                result = self.rename("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["incomplete"], result.stdout)
+                refused = self.rename("--apply")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("Runtime name lookup", refused.stderr)
+                self.assertEqual(self.execute(client.name).returncode, 0)
+
+        package = self.repo / "helpers_pkg"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "observe.py").write_text("from builtins import globals as listing\n")
+        client.write_text("import helpers_pkg.observe\nfrom pricing import price\nassert price() == 7\n"
+                          "assert any(n.startswith('pri') for n in helpers_pkg.observe.listing())\n")
+        self.assertEqual(self.execute(client.name).returncode, 0)
+        blocked = self.rename("--apply")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Runtime name lookup", blocked.stderr)
+
+        helpers.write_text("from builtins import dir as listing\n")
+        bridge.write_text("from helpers import listing as names\n")
+        client.write_text("from pricing import price\nfrom bridge import names\n"
+                          "assert price() == 7 and 'real' in names(2)\n")
+        applied = self.rename("--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(self.execute(client.name).returncode, 0)

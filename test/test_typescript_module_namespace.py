@@ -561,3 +561,32 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         after = self.run_consumer()
         self.assertEqual(after.returncode, 0, after.stderr)
         self.assertEqual(after.stdout, before.stdout)
+
+    def test_emit_mode_checks_commonjs_bindings_even_when_project_uses_no_emit(self):
+        config = self.repo / "tsconfig.json"
+        config.write_text(json.dumps({"compilerOptions": {"module": "NodeNext", "target": "ES2022",
+                                                           "skipLibCheck": True, "noEmit": True}}))
+        for extension, collides in (("cts", True), ("mts", False)):
+            with self.subTest(extension=extension):
+                source = self.repo / ("pricing." + extension)
+                original = "const price = 7;\nexport function render() { return price; }\n"
+                proposed = original.replace("price", "exports")
+                source.write_text(proposed)
+                tsc = ["node", str(self.compiler), "-p", str(config)]
+                self.assertEqual(subprocess.run(tsc, cwd=self.repo, capture_output=True).returncode, 0)
+                emitted = subprocess.run([*tsc, "--noEmit", "false", "--outDir", str(Path(self.tmp) / "emit")],
+                                         cwd=self.repo, capture_output=True, text=True)
+                self.assertEqual(emitted.returncode == 0, not collides, emitted.stdout + emitted.stderr)
+                source.write_text(original)
+                args = ["rename", source.name + ":1:7", "--to", "exports"]
+                preview = self.run_orquesta(*args, "--json", cwd=self.repo)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                report = json.loads(preview.stdout)
+                self.assertEqual(report["incomplete"], collides, report["warnings"])
+                applied = self.run_orquesta(*args, "--apply", cwd=self.repo)
+                self.assertEqual(applied.returncode == 0, not collides, applied.stderr)
+                if collides:
+                    self.assertIn("TS2441", emitted.stdout)
+                    self.assertIn("TS2441", applied.stderr)
+                self.assertEqual(source.read_text(), original if collides else proposed)
+                source.unlink()
