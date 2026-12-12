@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import uuid
 
-from cmd_wait_ci import GhAusente, GhFalla, complete_rollup
+from cmd_wait_ci import GhAusente, GhFalla, complete_rollup, ejecutar_gh
 from orquesta_platform import pid_alive, which
 from orquesta_policy import git_path, repo_root, WorkflowError
 
@@ -59,7 +59,79 @@ def pr_url(value):
             and not url.query and not url.fragment and re.fullmatch(r"/[^/]+/[^/]+/pull/[1-9][0-9]*/?", url.path))
 
 
-def observe(pr):
+def head_review(url, head, aggregate):
+    parsed = urlsplit(url)
+    owner, repo, _, number = parsed.path.strip("/").split("/")
+    query = """query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
+      repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+        url headRefOid reviewDecision updatedAt author { __typename ... on User { id } }
+        reviews(first:100, after:$endCursor, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]) {
+          totalCount pageInfo { hasNextPage endCursor }
+          nodes { id submittedAt state authorCanPushToRepository author { __typename ... on User { id } } commit { oid } }
+        }
+      } }
+    }"""
+    pages = ejecutar_gh(["api", "graphql", "--hostname", parsed.hostname, "--paginate", "--slurp",
+                         "-f", "query=" + query, "-f", "owner=" + owner, "-f", "repo=" + repo, "-F", "number=" + number])
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("missing review pages")
+    seen, cursors, opinions = set(), set(), {}
+    expected = None
+    for index, page in enumerate(pages):
+        pr = page["data"]["repository"]["pullRequest"]
+        connection = pr["reviews"]
+        if (page.get("errors") or pr["url"].rstrip("/").lower() != url.rstrip("/").lower()
+                or pr["headRefOid"] != head or (pr["reviewDecision"] or "") != aggregate):
+            raise ValueError("PR changed while reading reviews")
+        count = connection["totalCount"]
+        observation = (count, pr["updatedAt"])
+        if index == 0:
+            expected = observation
+        nodes, info = connection["nodes"], connection["pageInfo"]
+        if (expected != observation or type(count) is not int or count < 0 or not isinstance(nodes, list)
+                or info["hasNextPage"] is not (index < len(pages) - 1)):
+            raise ValueError("incomplete review pagination")
+        if info["hasNextPage"]:
+            cursor = info["endCursor"]
+            if not cursor or cursor in cursors:
+                raise ValueError("invalid review page cursor")
+            cursors.add(cursor)
+        for review in nodes:
+            review_id = review["id"]
+            if not isinstance(review_id, str) or not review_id or review_id in seen:
+                raise ValueError("missing or duplicated review")
+            seen.add(review_id)
+            actor, state = review["author"], review["state"]
+            if not actor or actor["__typename"] != "User" or actor == pr["author"]:
+                continue
+            can_push = review["authorCanPushToRepository"]
+            if type(can_push) is not bool:
+                raise ValueError("missing review author permission")
+            if not can_push:
+                continue
+            if state in ("COMMENTED", "PENDING"):
+                continue
+            if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                raise ValueError("unknown review state")
+            user = actor["id"]
+            timestamp = datetime.fromisoformat(review["submittedAt"].replace("Z", "+00:00"))
+            if not isinstance(user, str) or not user or timestamp.tzinfo is None:
+                raise ValueError("incomplete submitted review")
+            opinion = state if (review["commit"] or {}).get("oid") == head else ""
+            last = opinions.get(user)
+            if last is None or timestamp > last[0]:
+                opinions[user] = timestamp, opinion
+            elif timestamp == last[0] and opinion != last[1]:
+                opinions[user] = timestamp, ""  # Conflicting opinions with no observable order.
+    if len(seen) != expected[0]:
+        raise ValueError("missing submitted reviews")
+    states = {opinion for _, opinion in opinions.values()}
+    if "CHANGES_REQUESTED" in states:
+        return "CHANGES_REQUESTED"
+    return "APPROVED" if "APPROVED" in states else ""
+
+
+def observe(pr, confirm_approval=False):
     gh = which("gh")
     if not gh:
         raise WorkflowError("gh is not installed or is not on PATH")
@@ -92,8 +164,12 @@ def observe(pr):
             state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
             checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
                            "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
-        return {"url": url, "number": number, "sha": head, "state": record["state"], "draft": record["isDraft"],
-                "review": record["reviewDecision"] or "", "merge": record["mergeStateStatus"],
+        review = record["reviewDecision"] or ""
+        evidence = {}
+        if confirm_approval and record["state"] == "OPEN" and review in ("", "APPROVED"):
+            evidence["head_review"] = head_review(url, head, review)
+        return {**evidence, "url": url, "number": number, "sha": head, "state": record["state"], "draft": record["isDraft"],
+                "review": review, "merge": record["mergeStateStatus"],
                 "checks": sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))}
     except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise WorkflowError(f"invalid GitHub PR observation: {exc}") from exc
@@ -110,11 +186,11 @@ def decision(snap, goal, required):
     if snap["state"] == "CLOSED":
         return "closed", "PR closed without merging", True
     checks_passed = "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} and not required_pending
-    done = (goal == "checks" and checks_passed or
-            goal == "approval" and snap["review"] == "APPROVED" and not required_pending)
+    approved = snap["review"] in ("", "APPROVED") and snap.get("head_review") == "APPROVED"
+    done = goal == "checks" and checks_passed or goal == "approval" and approved and not required_pending
     if failed:
         return "failed", "Inspect failed checks: " + ", ".join(failed), done
-    if snap["review"] == "CHANGES_REQUESTED":
+    if snap["review"] == "CHANGES_REQUESTED" or snap.get("head_review") == "CHANGES_REQUESTED":
         return "changes-requested", "Address the requested changes", done
     if snap["merge"] == "DIRTY":
         return "conflict", "Resolve the branch conflict", done
@@ -128,7 +204,7 @@ def decision(snap, goal, required):
         return "draft", "Observed checks passed; PR is a draft", done
     if snap["review"] == "REVIEW_REQUIRED":
         return "waiting-approval", "Observed checks passed; human approval is required", done
-    if goal == "approval" and snap["review"] != "APPROVED":
+    if goal == "approval" and not approved:
         return "waiting-approval", "Await recorded human approval", done
     if snap["merge"] in ("BEHIND", "BLOCKED"):
         return "blocked", "Inspect the remaining GitHub merge requirements", done
@@ -146,6 +222,8 @@ def differences(previous, current):
     for key in ("state", "review", "merge", "draft"):
         if previous[key] != current[key]:
             changes.append(f"{key}: {previous[key] or 'unset'} → {current[key] or 'unset'}")
+    if previous.get("head_review") != current.get("head_review"):
+        changes.append("Review evidence for the observed head changed")
     if previous["checks"] != current["checks"]:
         changes.append("Check results changed")
     return changes
@@ -172,17 +250,18 @@ def select(db, ref):
     return row
 
 
-def current_observation(db, ref, allow_cached):
+def current_observation(db, ref, allow_cached, goal=None):
     """Return a GitHub observation and its current row inside a write transaction."""
     # GitHub does not supply an ordering token for reads. When overlapping
     # reads disagree, reread after the competing observation has committed.
     where = "number=?" if ref.isdigit() else "lower(url)=lower(?)"
     while True:
-        before = {r["url"]: (r["observed"], r["snapshot"]) for r in db.execute(
-            "SELECT url, observed, snapshot FROM follows WHERE " + where, (ref.rstrip("/"),))}
+        rows = list(db.execute("SELECT url, observed, snapshot, goal FROM follows WHERE " + where, (ref.rstrip("/"),)))
+        before = {r["url"]: (r["observed"], r["snapshot"]) for r in rows}
+        approval = goal == "approval" if goal else any(r["goal"] == "approval" for r in rows)
         problem = None
         try:
-            snap = observe(ref)
+            snap = observe(ref, confirm_approval=True) if approval else observe(ref)
             url = snap["url"]
         except WorkflowError as exc:
             if not allow_cached:
@@ -257,7 +336,8 @@ def run(command, args):
         db.execute("""CREATE TABLE IF NOT EXISTS transitions(
                    id INTEGER PRIMARY KEY, url TEXT NOT NULL, observation TEXT NOT NULL)""")
         ref = args.pr if command == "follow" else select(db, args.pr)["url"]
-        snap, row, problem = current_observation(db, ref, allow_cached=command == "resume")
+        snap, row, problem = current_observation(db, ref, allow_cached=command == "resume",
+                                                 goal=args.until if command == "follow" else None)
         url = snap["url"]
         seen = row["seen"] if row else None
         current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)

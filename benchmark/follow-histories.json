@@ -208,7 +208,17 @@
         "checks": {
           "unit": "SUCCESS"
         },
-        "review": "APPROVED"
+        "review": "APPROVED",
+        "submittedReviews": [
+          {
+            "id": "synthetic-review-H08",
+            "author": {"__typename": "User", "id": "synthetic-maintainer"},
+            "authorCanPushToRepository": true,
+            "state": "APPROVED",
+            "submittedAt": "2026-01-01T00:00:00Z",
+            "commit": {"oid": "16f87d0650480d554b041a2be99071a82d901bd4"}
+          }
+        ]
       },
       "expected": {
         "decision": "goal-met",

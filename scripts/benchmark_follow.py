@@ -28,17 +28,26 @@ def view(case, value):
         checks.append({"name": name, "workflowName": "CI", "status": state if pending else "COMPLETED",
                        "conclusion": "" if pending else state, "detailsUrl": ""})
     return {"number": case["pr"], "url": f"https://github.com/example/orquesta-pilot/pull/{case['pr']}",
+            "submittedReviews": value.get("submittedReviews", []),
             "headRefOid": value["sha"], "state": value.get("state", "OPEN"),
             "isDraft": value.get("draft", False), "reviewDecision": value.get("review", ""),
             "mergeStateStatus": value.get("merge", "CLEAN"), "statusCheckRollup": checks}
 
 
 def gh_fixture(argv):
-    if len(argv) != 5 or argv[:2] != ["pr", "view"] or argv[3] != "--json":
-        sys.exit("Unsupported command in offline gh fixture")
     value = json.loads(Path(os.environ["ORQUESTA_FOLLOW_FIXTURE"]).read_text(encoding="utf-8"))
     if "error" in value:
         sys.exit(value["error"])
+    if argv[:2] == ["api", "graphql"] and f"number={value['number']}" in argv:
+        rows = value["submittedReviews"]
+        print(json.dumps([{"data": {"repository": {"pullRequest": {"headRefOid": value["headRefOid"],
+            "author": {"__typename": "User", "id": "synthetic-author"},
+            "url": value["url"], "reviewDecision": value["reviewDecision"] or None, "updatedAt": "2026-01-01T00:00:00Z",
+            "reviews": {"totalCount": len(rows), "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": rows}}}}}]))
+        return
+    if len(argv) != 5 or argv[:2] != ["pr", "view"] or argv[3] != "--json":
+        sys.exit("Unsupported command in offline gh fixture")
     if argv[2] not in (str(value["number"]), value["url"]):
         sys.exit("Different PR requested")
     print(json.dumps({k: value[k] for k in argv[4].split(",")}))

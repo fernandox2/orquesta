@@ -18,10 +18,23 @@ ONE = "a" * 40
 TWO = "b" * 40
 
 
-def observation(sha=ONE, status="SUCCESS", **fields):
+def review(review_id, user="alice", state="APPROVED", sha=ONE, second=1, kind="User", writer=True):
+    return {"id": review_id, "author": {"__typename": kind, "id": user}, "authorCanPushToRepository": writer,
+            "state": state, "commit": {"oid": sha}, "submittedAt": f"2026-12-12T09:00:{second:02d}Z"}
+
+
+def review_page(sha, decision, rows, *, total=None, more=False, cursor=None):
+    return {"data": {"repository": {"pullRequest": {"url": URL, "headRefOid": sha, "author": {"__typename":"User", "id":"owner"},
+            "reviewDecision": decision or None, "updatedAt": "2026-12-12T09:02:00Z",
+            "reviews": {"totalCount": len(rows) if total is None else total,
+                        "pageInfo": {"hasNextPage": more, "endCursor": cursor}, "nodes": rows}}}}}
+
+
+def observation(sha=ONE, status="SUCCESS", review_rows=(), **fields):
     check = {"name": "unit", "workflowName": "CI", "detailsUrl": URL + "/checks",
              "status": "COMPLETED" if status != "IN_PROGRESS" else status, "conclusion": status}
     return dict({"url": URL, "number": 7, "headRefOid": sha, "state": "OPEN", "isDraft": False,
+                 "pages": [review_page(sha, fields.get("reviewDecision"), list(review_rows))],
                  "reviewDecision": "", "mergeStateStatus": "CLEAN", "statusCheckRollup": [check]}, **fields)
 
 
@@ -32,14 +45,17 @@ class FollowTests(OrquestaTestCase):
         self.feed = Path(self.tmp) / "api.json"
         self.fake("gh", """
             import os
-            if ARGV[:2] != ["pr", "view"]:
-                sys.exit(4)
             with open(os.environ["TEST_PR_STATE"], encoding="utf-8") as stream:
                 data = stream.read()
             if data == "offline":
                 print("network unavailable", file=sys.stderr)
                 sys.exit(1)
-            print(data)
+            if ARGV[:2] == ["pr", "view"]:
+                print(data)
+            elif ARGV[:2] == ["api", "graphql"] and "number=7" in ARGV:
+                print(json.dumps(json.loads(data)["pages"]))
+            else:
+                sys.exit(4)
         """)
         self.env["ORQUESTA_PYTHON"] = sys.executable
         self.env["TEST_PR_STATE"] = str(self.feed)
@@ -257,7 +273,7 @@ class FollowTests(OrquestaTestCase):
 
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [
-            ("approval", observation(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"), "blocked"),
+            ("approval", observation(reviewDecision="APPROVED", review_rows=[review("r")], mergeStateStatus="BLOCKED"), "blocked"),
             ("checks", observation(reviewDecision="CHANGES_REQUESTED"), "changes-requested"),
         ]
         for goal, snap, action in cases:
@@ -266,6 +282,52 @@ class FollowTests(OrquestaTestCase):
                 result = self.cli("follow", "7", "--until", goal, "--require", "unit")
                 self.assertEqual(result["decision"], action)
                 self.assertFalse(result["monitoring"])
+
+    def test_only_current_human_opinions_from_repository_writers_meet_the_approval_goal(self):
+        positive = review("a")
+        cases = [
+            ("", [positive], "goal-met"),
+            ("APPROVED", [review("stale", sha=TWO)], "waiting-approval"),
+            ("", [review("bot", kind="Bot"), review("outside", writer=False)], "waiting-approval"),
+            ("", [review("ghost", kind="Mannequin"), {**positive, "author": None}], "waiting-approval"),
+            ("", [review("self", user="owner")], "waiting-approval"),
+            ("", [review("comment", state="COMMENTED", second=2), positive], "goal-met"),
+            ("", [review("dismissed", state="DISMISSED", second=2), positive], "waiting-approval"),
+            ("", [review("change", state="CHANGES_REQUESTED", second=2), positive], "changes-requested"),
+            ("", [review("change", state="CHANGES_REQUESTED"), review("fixed", second=2)], "goal-met"),
+            ("", [positive, review("change", user="bob", state="CHANGES_REQUESTED")], "changes-requested"),
+            ("", [positive, review("tie", state="CHANGES_REQUESTED")], "waiting-approval"),
+            ("REVIEW_REQUIRED", [positive], "waiting-approval"),
+            ("CHANGES_REQUESTED", [positive], "changes-requested"),
+        ]
+        for aggregate, reviews, expected in cases:
+            with self.subTest(aggregate=aggregate, reviews=[r["id"] for r in reviews]):
+                self.set_state(observation(reviewDecision=aggregate, review_rows=reviews))
+                result = self.cli("follow", "7", "--until", "approval", "--once")
+                self.assertEqual(result["decision"], expected)
+                self.assertEqual(result["review"], aggregate)
+
+    def test_review_pages_must_be_complete_and_tied_to_one_head(self):
+        first = review_page(ONE, "", [review("a")], total=2, more=True, cursor="after-first")
+        final = review_page(ONE, "", [review("b", state="DISMISSED", second=2)], total=2)
+        self.set_state(observation(pages=[first, final]))
+        self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
+        for pages in ([first], [review_page(ONE, "", [], total=1)], [first, first],
+                      [first, review_page(TWO, "", [review("b")], total=2)],
+                      [first, review_page(ONE, "", [review("a")], total=2)],
+                      [review_page(ONE, "APPROVED", [review("a")])], []):
+            with self.subTest(pages=len(pages)):
+                self.set_state(observation(pages=pages))
+                stale = self.cli("resume", code=3)
+                self.assertFalse(stale["fresh"])
+                self.assertEqual(stale["decision"], "waiting-approval")
+
+    def test_approval_lookup_is_only_needed_while_waiting_for_human_review(self):
+        self.set_state(observation(pages=[]))
+        self.assertEqual(self.cli("follow", "7", "--once")["decision"], "goal-met")
+        self.assertEqual(self.cli("follow", "7", "--until", "merge", "--once")["decision"], "waiting-merge")
+        self.set_state(observation(reviewDecision="REVIEW_REQUIRED", pages=[]))
+        self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
 
     def test_pagination_reads_the_same_head_before_marking_checks_complete(self):
         raw = observation()
@@ -292,7 +354,7 @@ class FollowTests(OrquestaTestCase):
         finally:
             sys.path.pop(0)
         self.cli("follow", URL, "--until", "approval", "--once")
-        self.set_state(observation(TWO, reviewDecision="APPROVED"))
+        self.set_state(observation(TWO, reviewDecision="APPROVED", review_rows=[review("r", sha=TWO)]))
         import subprocess
         run = subprocess.run([sys.executable, str(codex / "lib" / "orquesta_main.py"), "resume", "--json"],
                              cwd=self.repo, capture_output=True, text=True, env=self.env)
