@@ -160,15 +160,33 @@ def rope_report(root, request):
                 continue
             rows = {ref["line"] for ref in by_file.get(path, [])}
             if name:
-                if not text.isascii():
-                    # AST names are already NFKC-normalized; inspect source tokens so
-                    # an equivalent spelling omitted by Rope cannot remain behind.
-                    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
-                    # Older tokenizers return the whole f-string as STRING, including its expressions.
-                    if any(not t.string.isascii() and (t.type in (tokenize.NAME, tokenize.ERRORTOKEN)
-                           or t.type == tokenize.STRING and "{" in t.string and re.match(r"(?i)^[rf]*f", t.string))
-                           for t in tokens):
-                        warnings.append(f"A non-ASCII identifier in {path} needs manual verification of normalized references.")
+                resolved = {(ref["line"], ref["column"] - 1) for ref in by_file.get(path, [])}
+                unicode_name = unverified = destination = False
+                for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                    # Python <3.12 emits an entire f-string as one token, including its expressions.
+                    formatted = (token.type == tokenize.STRING and "{" in token.string
+                                 and bool(re.match(r"(?i)^[rf]*f", token.string)))
+                    if formatted and symbol in token.string:
+                        unverified = True
+                    if not token.string.isascii() and (formatted or token.type in (tokenize.NAME, tokenize.ERRORTOKEN)):
+                        unicode_name = True
+                    if token.type == tokenize.NAME:
+                        spelling = unicodedata.normalize("NFKC", token.string)
+                        if spelling == symbol and token.start not in resolved:
+                            unverified = True
+                        if spelling == name:
+                            destination = True
+                if unicode_name:
+                    warnings.append(f"A non-ASCII identifier in {path} needs manual verification of normalized references.")
+                if unverified:
+                    warnings.append(f"An identifier outside Rope's verified rename locations in {path} needs manual review.")
+                if rows:
+                    direct_imports = {id(node) for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))}
+                    if any(id(node) not in direct_imports for node in ast.walk(tree)
+                           if isinstance(node, (ast.Import, ast.ImportFrom))):
+                        warnings.append(f"Conditional or local imports in {path} may bind a different implementation at runtime.")
+                if destination and not rows:
+                    other_bindings.append(path)
                 if rows and Path(path).name == "__init__.py":
                     warnings.append(f"A package initializer in {path} may export or shadow Python submodules.")
                 if definition and definition.resource and definition.resource.path == path:
@@ -201,11 +219,6 @@ def rope_report(root, request):
             line = dynamic_python_access(tree, symbol, bool(rows))
             if line:
                 warnings.append(f"Runtime name lookup at {path}:{line} needs manual review.")
-            if name and not rows:
-                if name in unicodedata.normalize("NFKC", text):
-                    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
-                    if any(t.type == tokenize.NAME and unicodedata.normalize("NFKC", t.string) == name for t in tokens):
-                        other_bindings.append(path)
         if other_bindings:
             warnings.append("The destination identifier already occurs outside the edited files in " + ", ".join(other_bindings)
                             + "; existing Python consumers need manual review.")

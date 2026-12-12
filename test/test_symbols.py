@@ -861,3 +861,74 @@ class SymbolTests(OrquestaTestCase):
             with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
                 cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
         self.assertIn("def price(", source.read_text())
+
+    def test_python_conditional_imports_require_complete_lexical_coverage(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        apple, other, consumer = Path("apple.py"), Path("other.py"), Path("consumer.py")
+        apple.write_text("def total(): return 7\n")
+        other.write_text("def total(): return 11\n")
+        consumer.write_text("import sys\nif sys.platform == 'darwin':\n    from apple import total\n"
+                            "else:\n    from other import total\nassert total() in (7, 11)\n")
+        args = ["rename", "apple.py:1:5", "--to", "subtotal"]
+        impact = self.payload("impact", "apple.py:1:5")
+        self.assertIn(apple.name, {ref["path"] for ref in impact["references"]})
+        preview = self.payload(*args)
+        self.assertIn("def subtotal", preview["patch"])
+        self.assertTrue(preview["incomplete"])
+        self.assertIn("identifier outside", self.invoke(*args, "--apply").stderr)
+        subprocess.run([sys.executable, "-B", consumer.name], check=True, capture_output=True)
+        # A separate, genuine homonym also needs manual verification.
+        consumer.write_text("from apple import total\nassert total() == 7\n")
+        self.assertTrue(self.payload(*args)["incomplete"])
+        other.unlink()
+        self.payload(*args, "--apply")
+        subprocess.run([sys.executable, "-B", consumer.name], check=True, capture_output=True)
+
+    def test_typescript_conditional_package_resolution_cannot_diverge(self):
+        self.require_typescript()
+        package, src, runtime, consumer = map(Path, ["package.json", "types.mts", "runtime.mts", "consumer.mts"])
+        src.write_text("export function total() { return 7; }\n")
+        runtime.write_text("export function total() { return 11; }\n")
+        package.write_text(json.dumps({"type": "module", "imports": {"#prices": {
+            "types": "./types.mts", "default": "./runtime.mts"}}}))
+        consumer.write_text('import { total } from "#prices";\nif (total() !== 11) throw Error();\n')
+        args = ["rename", "types.mts:1:17", "--to", "subtotal"]
+        preview = self.payload(*args)
+        self.assertTrue(preview["incomplete"])
+        self.assertIn("function subtotal", preview["patch"])
+        self.assertIn("module resolution", self.invoke(*args, "--apply").stderr)
+        subprocess.run(["node", consumer.name], check=True, capture_output=True)
+        package.write_text('{"type":"module"}')
+        consumer.write_text('import { total } from "./types.mts";\nif (total() !== 7) throw Error();\n')
+        self.payload(*args, "--apply")
+        subprocess.run(["node", consumer.name], check=True, capture_output=True)
+
+    def test_typescript_custom_resolution_and_late_manifests_require_preview(self):
+        self.require_typescript()
+        folder = Path("app")
+        folder.mkdir()
+        model, consumer = folder / "prices.mts", folder / "consumer.mts"
+        model.write_text("export function total() { return 7; }\n")
+        consumer.write_text('import { total } from "./prices.mts";\nif (total() !== 7) throw Error();\n')
+        args = ["rename", "app/prices.mts:1:17", "--to", "subtotal"]
+        config = Path("tsconfig.json")
+        for options in ({"moduleSuffixes": [""]}, {"paths": {"#prices": ["./app/prices.mts"]}}):
+            with self.subTest(options=options):
+                config.write_text(json.dumps({"compilerOptions": {**options, "module": "NodeNext", "noEmit": True}}))
+                self.assertIn("Custom TypeScript module resolution", self.invoke(*args, "--apply").stderr)
+        config.unlink()
+        manifest = folder / "package.json"
+        with Path(".gitignore").open("a") as stream:
+            stream.write("app/package.json\n")
+        engine = cmd_symbols.engine_report
+        def introduce_manifest(*call):
+            report = engine(*call)
+            self.assertFalse(report["incomplete"], report["warnings"])
+            self.assertIsNone(report["configuration_inputs"][str(manifest.resolve())])
+            manifest.write_text('{"exports":"./other.mts"}')
+            return report
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=introduce_manifest):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "TypeScript configuration changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(model.as_posix(), 1, 17), to="subtotal", apply=True))
+        self.assertIn("function total", model.read_text())

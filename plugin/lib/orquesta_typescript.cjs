@@ -30,10 +30,13 @@ function analyze(input) {
     module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext };
   let roots = files;
   const configuration = new Map();
+  const manifests = new Map();
   function observe(p) {
     if (!p.toLowerCase().endsWith(".json") || configuration.has(p)) return;
     try {
-      configuration.set(p, crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"));
+      const data = fs.readFileSync(p);
+      configuration.set(p, crypto.createHash("sha256").update(data).digest("hex"));
+      if (path.basename(p) === "package.json") manifests.set(p, data.toString("utf8").replace(/^\uFEFF/, ""));
     } catch (error) {
       if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
       configuration.set(p, null);
@@ -166,7 +169,6 @@ function analyze(input) {
       }
     }
     const applyWarnings = new Set();
-    const edited = new Set(locations.map(loc => key(loc.fileName)));
     const extensions = [[".ts", ".tsx", ".js", ".jsx"], [".mts", ".mjs"], [".cts", ".cjs"]];
     function runtimeFile(p) {
       try {
@@ -179,6 +181,36 @@ function analyze(input) {
       }
     }
     if (input.to) {
+      if (["paths", "baseUrl", "rootDirs", "moduleSuffixes", "customConditions", "plugins"].some(k => options[k] !== undefined)) {
+        applyWarnings.add("Custom TypeScript module resolution needs manual review.");
+      }
+      // Node and TypeScript can select different conditions. Stamp each source's package scope,
+      // including currently absent manifests or nested compiler configurations.
+      const visited = new Set();
+      for (const file of files) {
+        for (let dir = path.dirname(file); !visited.has(dir); dir = path.dirname(dir)) {
+          visited.add(dir);
+          const pkg = path.join(dir, "package.json");
+          observe(pkg);
+          if (manifests.has(pkg)) {
+            try {
+              const manifest = JSON.parse(manifests.get(pkg));
+              if (["imports", "exports", "typesVersions"].some(field => Object.hasOwn(manifest, field))) {
+                applyWarnings.add("Custom package module resolution in " + path.relative(root, pkg) + " needs manual review.");
+              }
+            } catch {
+              applyWarnings.add("Cannot verify package module resolution in " + path.relative(root, pkg));
+            }
+          }
+          for (const name of ["tsconfig.json", "jsconfig.json"]) {
+            const candidate = path.join(dir, name);
+            if (fileExists(candidate) && (!config || key(candidate) !== key(config))) {
+              applyWarnings.add("Multiple project configurations may change module resolution in " + path.relative(root, dir));
+            }
+          }
+          if (dir === root) break;
+        }
+      }
       for (const file of new Set(locations.map(loc => path.resolve(loc.fileName)))) {
         const ext = path.extname(file).toLowerCase();
         const family = extensions.find(group => group.includes(ext)) || [];
@@ -232,12 +264,23 @@ function analyze(input) {
         if (input.to && ts.isStringLiteralLike(node)) {
           if (node.parent.moduleSpecifier === node) {
             if (codeModules.has(node.text)) applyWarnings.add("A runtime code-loading module requires manual review.");
-            if (/^\.{1,2}\//.test(node.text) && /\.[cm]?jsx?$/i.test(node.text)) {
+            if (!/^\.{1,2}\//.test(node.text)) {
+              if (!node.text.startsWith("node:")) {
+                applyWarnings.add("Non-relative module resolution for " + node.text + " needs manual review.");
+              }
+            } else {
               const runtime = path.resolve(path.dirname(file.fileName), node.text);
               const symbol = checker.getSymbolAtLocation(node);
               const resolved = (symbol?.declarations || []).map(decl => key(decl.getSourceFile().fileName));
-              if ((edited.has(key(file.fileName)) || edited.has(key(runtime)) || resolved.some(p => edited.has(p)))
-                  && !resolved.includes(key(runtime)) && runtimeFile(runtime)) {
+              const explicit = path.extname(runtime).toLowerCase();
+              const family = extensions.find(group => group.includes(explicit)) || [];
+              const stem = explicit ? runtime.slice(0, -explicit.length) : runtime;
+              const candidates = explicit ? family.map(ext => key(stem + ext)) : extensions.flat().map(ext => key(stem + ext));
+              // Directory entry points, loader syntax, path aliases and unknown targets do not establish
+              // that the runtime loads the same implementation as this compiler program.
+              if (!resolved.length || resolved.some(target => !editable.has(target) || !candidates.includes(target))) {
+                applyWarnings.add("Cannot verify relative module resolution for " + node.text + " in " + path.relative(root, file.fileName));
+              } else if (!resolved.includes(key(runtime)) && runtimeFile(runtime)) {
                 applyWarnings.add("Compiler and runtime resolution differ for " + node.text + " in " + path.relative(root, file.fileName));
               }
             }
