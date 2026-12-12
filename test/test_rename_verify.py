@@ -115,6 +115,15 @@ class RenameVerificationTests(OrquestaTestCase):
         with self.assertRaisesRegex(policy.WorkflowError, "No project check covers"):
             verification.rehearse(self.repo, edits)
 
+    def test_candidate_whitespace_is_checked_against_the_trusted_base(self):
+        edits = self.candidate_check(["git", "status", "--short"])
+        name, original, new, mode = edits[0]
+        changed = new.rstrip() + b"  \n"
+        with self.assertRaises(verification.CheckFailure) as caught:
+            verification.rehearse(self.repo, [(name, original, changed, mode)])
+        self.assertEqual(caught.exception.checks[0]["id"], "git-diff")
+        self.assertEqual((self.repo / name).read_bytes(), original)
+
     def test_local_format_check_cannot_replace_a_detected_suite(self):
         self.write("model.py", "def total(): return 7\n")
         self.write("test/test_api.py", "import unittest\nfrom model import total\n"

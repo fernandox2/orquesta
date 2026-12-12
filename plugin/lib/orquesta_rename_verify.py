@@ -386,6 +386,11 @@ def rehearse(root, edits, configuration=None):
             file.write_bytes(after)
             file.chmod(mode)
             candidate[name] = (mode, hashlib.sha256(after).hexdigest())
+        whitespace = {"id": "git-diff", "command": ["git", "diff", "--no-ext-diff", "--check", base, "--"]}
+        code, detail, _ = policy.run_check(checkout, whitespace, include_stderr=True, environment=env)
+        if code != 0:
+            raise CheckFailure(f"Rename failed git diff --check against the trusted base.\n{detail.strip()[-1500:]}",
+                               [{"id": "git-diff", "status": "fail", "exit_code": code}])
         results = []
         for entry in commands:
             check = _private_command(checkout, entry, env)
@@ -414,6 +419,6 @@ def rehearse(root, edits, configuration=None):
                 or _visible(root) != visible or _git_state(root) != (head, staged, index)):
             raise policy.WorkflowError("Project inputs changed after the isolated rename checks. Run the command again.")
 
-    return {"status": "pass", "scope": "candidate", "policy_source": source, "head": head,
+    return {"status": "pass", "scope": "candidate", "policy_source": source, "head": head, "base": base, "git_diff": "pass",
             "candidate_sha256": hashlib.sha256(json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest(),
             "checks": results}, still_current
