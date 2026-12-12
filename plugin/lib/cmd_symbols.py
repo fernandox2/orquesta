@@ -599,7 +599,9 @@ def runtime_settings(root, settings, files, names, python, configuration):
             raw = path.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
             if str(path) in configuration and configuration[str(path)] != digest:
-                raise ValueError("configuration changed since language analysis")
+                language = "Python" if python else "TypeScript"
+                warnings.append(f"{language} configuration changed during language analysis: {relative}. Run the command again.")
+                continue
             configuration[str(path)] = digest
             data = raw.decode("utf-8-sig")
             if path.suffix == ".json":
