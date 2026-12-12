@@ -9,6 +9,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
+import zipfile
 
 import orquesta_policy as policy
 
@@ -64,11 +66,31 @@ def _commands(root, paths):
         data, source = policy.parse_policy(local.read_bytes(), str(local)), "local"
     else:
         data, source = {"checks": policy.detect_checks(root)}, "detected"
-    commands = policy.selected(data.get("checks", []), paths, policy.risk_for(paths, data, "logic"))
+    risk = policy.risk_for(paths, data, "logic")
+    commands = policy.selected(data.get("checks", []), paths, risk)
+    benchmarks = policy.selected(data.get("benchmarks", []), paths, risk)
+    if source == "local":
+        # Local checks can extend the public suite. A narrow or unrelated
+        # local rule must not suppress a detected test on the renamed files.
+        detected = policy.selected(policy.detect_checks(root), paths, risk)
+        for check in detected:
+            coverage = {p for p in paths if policy.in_scope(p, check["paths"])}
+            if any(entry["command"] == check["command"] and entry.get("cwd", ".") == check.get("cwd", ".")
+                   and all(policy.in_scope(p, entry["paths"]) for p in coverage) for entry in commands):
+                continue
+            check = dict(check)
+            if any(entry["id"] == check["id"] for entry in commands + benchmarks):
+                check["id"] = "detected:" + check["id"]
+            commands.append(check)
+            source = "local+detected"
     uncovered = sorted(path for path in paths if not any(policy.in_scope(path, entry["paths"]) for entry in commands))
     if uncovered:
         raise policy.WorkflowError("No project check covers " + ", ".join(uncovered) + ". Configure the checks with orquesta prepare.")
-    for entry in commands:
+    unmeasured = sorted(p for p in paths if policy.in_scope(p, data.get("performance_paths", []))
+                        and not any(policy.in_scope(p, entry["paths"]) for entry in benchmarks))
+    if unmeasured:
+        raise policy.WorkflowError("No project benchmark covers the performance-sensitive rename in " + ", ".join(unmeasured))
+    for entry in commands + benchmarks:
         if Path(entry["command"][0]).stem not in ("npm", "yarn", "pnpm", "bun"):
             continue
         directory = (root / entry.get("cwd", ".")).resolve()
@@ -81,7 +103,7 @@ def _commands(root, paths):
         approved = policy.git(root, "show", f"{base}:{manifest.relative_to(root).as_posix()}", required=False)
         if approved is None or not manifest.is_file() or manifest.read_bytes() != approved:
             raise policy.WorkflowError("The package scripts for isolated checks must match the trusted Git base.")
-    return commands, source
+    return commands, benchmarks, source, base
 
 
 def _environment(root, home):
@@ -223,8 +245,80 @@ def _python_env(root, commands, checkout=None, env=None):
         target.mkdir(parents=True, exist_ok=True)
         env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
         env["VIRTUAL_ENV"] = str(temporary)
-    return (str(venv.resolve()), str(interpreter.resolve()), _digest(config),
+    launcher_hash = None
+    if any(entry["command"][0] == "pytest" for entry in commands):
+        launcher = venv / bin_dir / ("pytest.exe" if os.name == "nt" else "pytest")
+        if not launcher.is_file() or (os.name == "nt" and not zipfile.is_zipfile(launcher)):
+            raise policy.WorkflowError("Cannot reproduce the configured pytest console script in the private environment.")
+        launcher_hash = _digest(launcher)
+        if checkout is not None:
+            copied = bindir / launcher.name
+            shutil.copy2(launcher, copied)
+            if _digest(copied) != launcher_hash:
+                raise policy.WorkflowError("The pytest console script changed during verification.")
+    return (str(venv.resolve()), str(interpreter.resolve()), _digest(config), launcher_hash,
             _copy_tree(packages, target, packages, python_packages=True))
+
+
+def _private_command(checkout, entry, env):
+    program, *args = entry["command"]
+    if program == "pytest" and "VIRTUAL_ENV" in env:
+        # Starting the original script keeps its sys.path[0] at the console
+        # launcher, including the embedded zip on Windows. -m adds cwd.
+        bindir = Path(env["VIRTUAL_ENV"]) / ("Scripts" if os.name == "nt" else "bin")
+        python = bindir / ("python.exe" if os.name == "nt" else "python")
+        script = bindir / ("pytest.exe" if os.name == "nt" else "pytest")
+        return {**entry, "command": [str(python), str(script), *args]}
+    if program == "tsc":
+        directory = (checkout / entry.get("cwd", ".")).resolve()
+        while directory == checkout or checkout in directory.parents:
+            compiler = directory / "node_modules/typescript/bin/tsc"
+            if compiler.is_file():
+                return {**entry, "command": ["node", str(compiler), *args]}
+            directory = directory.parent
+    return entry
+
+
+def _benchmarks(root, checkout, home, base, entries, directories, candidate, env, results):
+    if not entries:
+        return
+    before, baseline_home = checkout.parent / "baseline", home.parent / "baseline-home"
+    before.mkdir()
+    baseline_home.mkdir()
+    baseline_env = _environment(root, baseline_home)
+    algorithm = ["--object-format=sha256"] if len(base) == 64 else []
+    _git(before, baseline_env, "init", "-q", "--template=", *algorithm)
+    _git(before, baseline_env, "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags",
+         "--no-write-fetch-head", "--", str(checkout), base)
+    _git(before, baseline_env, "checkout", "-q", "--detach", base)
+    # Use separate installed dependency copies for each arm only when their
+    # declarations agree. The baseline must not silently use a different lock.
+    declarations = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml",
+                    "yarn.lock", "bun.lock", "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock"}
+    baseline_files = policy.split_paths(_git(before, baseline_env, "ls-files", "--cached", "-z"))
+    baseline = {name: _version(before, name) for name in baseline_files}
+    for name in set(baseline) | set(candidate):
+        if Path(name).name in declarations or Path(name).match("requirements*.txt"):
+            if baseline.get(name) != candidate.get(name):
+                raise policy.WorkflowError(f"Cannot reproduce the benchmark dependencies at the trusted base: {name}")
+    _dependencies(root, directories, before)
+    _python_env(root, entries, before, baseline_env)
+    for entry in entries:
+        start = time.monotonic()
+        result = {"id": entry["id"], "status": "fail", "max_ratio": entry["max_ratio"]}
+        results.append(result)
+        try:
+            original = policy.metric(before, _private_command(before, entry, baseline_env), None, environment=baseline_env)
+            updated = policy.metric(checkout, _private_command(checkout, entry, env), None, environment=env)
+        except policy.WorkflowError as error:
+            raise CheckFailure(f"Cannot verify rename benchmark {entry['id']}: {error}", results) from error
+        result.update(before=original, after=updated, ratio=updated / original, seconds=round(time.monotonic() - start, 3))
+        if result["ratio"] > entry["max_ratio"]:
+            raise CheckFailure(f"Rename benchmark {entry['id']} exceeded its allowed ratio.", results)
+        if (any(_version(checkout, name) != value for name, value in candidate.items())
+                or any(_version(before, name) != value for name, value in baseline.items())):
+            raise CheckFailure(f"Rename benchmark {entry['id']} modified a measured input.", results)
+        result["status"] = "pass"
 
 
 def _git_state(root):
@@ -239,7 +333,8 @@ def rehearse(root, edits, configuration=None):
     root = root.resolve()
     paths = {path for path, _, _, _ in edits}
     head, staged, index = _git_state(root)
-    commands, source = _commands(root, paths)
+    commands, benchmarks, source, base = _commands(root, paths)
+    required = commands + benchmarks
     visible = _visible(root)
     # Include ignored configuration that the language engine actually read,
     # such as nested pytest.ini. Private package copies handle node_modules.
@@ -255,7 +350,7 @@ def rehearse(root, edits, configuration=None):
         raise policy.WorkflowError("The proposed patch no longer matches the project inputs.")
     versions = {name: _version(root, name) for name in names}
     unchanged = {name: value for name, value in versions.items() if name not in paths}
-    directories = _dependency_dirs(root, names, commands)
+    directories = _dependency_dirs(root, names, required)
     with tempfile.TemporaryDirectory(prefix="orquesta-rename-checks-") as temporary:
         private = Path(temporary).resolve()
         if private == root or root in private.parents:
@@ -281,7 +376,7 @@ def rehearse(root, edits, configuration=None):
                 if _version(checkout, name) != version:
                     raise policy.WorkflowError(f"Project input changed while copying: {name}")
         deps = _dependencies(root, directories, checkout)
-        python_env = _python_env(root, commands, checkout, env)
+        python_env = _python_env(root, required, checkout, env)
         candidate = dict(versions)
         for name, before, after, mode in edits:
             file = checkout / name
@@ -293,17 +388,7 @@ def rehearse(root, edits, configuration=None):
             candidate[name] = (mode, hashlib.sha256(after).hexdigest())
         results = []
         for entry in commands:
-            check = entry
-            if python_env and entry["command"][0] == "pytest":
-                check = {**entry, "command": ["python", "-m", *entry["command"]]}
-            if entry["command"][0] == "tsc":
-                directory = (checkout / entry.get("cwd", ".")).resolve()
-                while directory == checkout or checkout in directory.parents:
-                    compiler = directory / "node_modules/typescript/bin/tsc"
-                    if compiler.is_file():
-                        check = {**entry, "command": ["node", str(compiler), *entry["command"][1:]]}
-                        break
-                    directory = directory.parent
+            check = _private_command(checkout, entry, env)
             code, output, seconds = policy.run_check(checkout, check, include_stderr=True, environment=env)
             zero_tests = re.search(r"(?:^Ran 0 tests? in |^(?:#|ℹ) tests 0\s*$|^No test files found)", output, re.M | re.I)
             result = {"id": entry["id"], "status": "pass", "seconds": seconds, "exit_code": code}
@@ -316,13 +401,17 @@ def rehearse(root, edits, configuration=None):
                 result["status"] = "fail"
                 raise CheckFailure(f"Rename check {entry['id']} modified a candidate input.", results)
 
+        _benchmarks(root, checkout, home, base, benchmarks, directories, candidate, env, results)
+
     def still_current():
-        if (_git_state(root) != (head, staged, index) or _visible(root) != visible
-                or _commands(root, paths) != (commands, source)
-                or any(_version(root, name) != value for name, value in unchanged.items())
-                or _dependency_dirs(root, names, commands) != directories
+        # Hash large installations first. Check paths, HEAD and index last so
+        # a commit or new caller during the dependency scan invalidates it.
+        if (_dependency_dirs(root, names, required) != directories
                 or _dependencies(root, directories) != deps
-                or _python_env(root, commands) != python_env):
+                or _python_env(root, required) != python_env
+                or any(_version(root, name) != value for name, value in unchanged.items())
+                or _commands(root, paths) != (commands, benchmarks, source, base)
+                or _visible(root) != visible or _git_state(root) != (head, staged, index)):
             raise policy.WorkflowError("Project inputs changed after the isolated rename checks. Run the command again.")
 
     return {"status": "pass", "scope": "candidate", "policy_source": source, "head": head,

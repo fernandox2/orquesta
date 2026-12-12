@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import unittest
+from unittest import mock
 
 from support import OrquestaTestCase
 
@@ -111,6 +113,92 @@ class RenameVerificationTests(OrquestaTestCase):
     def test_no_matching_check_cannot_verify_a_candidate(self):
         edits = self.candidate_check(["git", "diff", "--check"], paths=["*.sql"])
         with self.assertRaisesRegex(policy.WorkflowError, "No project check covers"):
+            verification.rehearse(self.repo, edits)
+
+    def test_local_format_check_cannot_replace_a_detected_suite(self):
+        self.write("model.py", "def total(): return 7\n")
+        self.write("test/test_api.py", "import unittest\nfrom model import total\n"
+                   "class Contract(unittest.TestCase):\n    def test_api(self): self.assertEqual(total(), 7)\n")
+        self.git("add", "--all", cwd=self.repo)
+        self.git("commit", "-qm", "Existing test suite", cwd=self.repo)
+        self.rename_fixture_checks(self.repo)
+        path = self.repo / "model.py"
+        before = path.read_bytes()
+        edits = [(path.name, before, before.replace(b"total", b"quantity"), path.stat().st_mode & 0o7777)]
+        with self.assertRaises(verification.CheckFailure) as caught:
+            verification.rehearse(self.repo, edits)
+        self.assertEqual([(r["id"], r["status"]) for r in caught.exception.checks], [("patch", "pass"), ("python", "fail")])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_performance_coverage_and_comparison_use_the_committed_base(self):
+        edits = self.candidate_check(["git", "diff", "--check"])
+        file = self.repo / ".orquesta.json"
+        rules = json.loads(file.read_text())
+        rules["performance_paths"] = ["model.py"]
+        self.write(file.name, json.dumps(rules))
+        self.git("commit", "-qam", "Require performance evidence", cwd=self.repo)
+        with self.assertRaisesRegex(policy.WorkflowError, "No project benchmark covers"):
+            verification.rehearse(self.repo, edits)
+        original = edits[0][1]
+        for limit, succeeds in ((1.0, False), (2.0, True)):
+            with self.subTest(limit=limit):
+                rules["benchmarks"] = [{"paths": ["**"], "id": "source-size", "max_ratio": limit,
+                                        "command": [sys.executable, "-c", "from pathlib import Path; print(Path('model.py').stat().st_size)"]}]
+                self.write(file.name, json.dumps(rules))
+                self.git("commit", "-qm", "Configure source budget", "--", file.name, cwd=self.repo)
+                # The checked-in original, not this working copy, is the baseline.
+                changed = original + b"# worktree edit\n"
+                (self.repo / "model.py").write_bytes(changed)
+                proposal = [(edits[0][0], changed, changed.replace(b"total", b"quantity"), edits[0][3])]
+                if succeeds:
+                    report, current = verification.rehearse(self.repo, proposal)
+                    current()
+                    results = report["checks"]
+                else:
+                    with self.assertRaisesRegex(verification.CheckFailure, "allowed ratio") as caught:
+                        verification.rehearse(self.repo, proposal)
+                    results = caught.exception.checks
+                measured = results[-1]
+                self.assertEqual((measured["before"], measured["after"]), (len(original), len(proposal[0][2])))
+                self.assertEqual(measured["status"], "pass" if succeeds else "fail")
+                (self.repo / "model.py").write_bytes(original)
+
+    def test_new_caller_during_dependency_freshness_scan_revokes_the_result(self):
+        edits = self.candidate_check(["git", "diff", "--check"])
+        _, current = verification.rehearse(self.repo, edits)
+        dependencies = verification._dependencies
+        def concurrent(root, directories):
+            inventory = dependencies(root, directories)
+            self.write("new_caller.py", "from model import total\n")
+            return inventory
+        with mock.patch.object(verification, "_dependencies", side_effect=concurrent):
+            with self.assertRaisesRegex(policy.WorkflowError, "Project inputs changed"):
+                current()
+
+    @unittest.skipIf(os.name == "nt", "POSIX console script layout")
+    def test_private_console_script_preserves_python_import_resolution(self):
+        import venv
+        self.write(".gitignore", ".venv/\n__pycache__/\n")
+        edits = self.candidate_check(["pytest"])
+        environment = self.repo / ".venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(environment)
+        python = environment / "bin/python"
+        packages = next(environment.glob("lib/python*/site-packages"))
+        (packages / "pytest").mkdir()
+        body = "from model import quantity\n"
+        (packages / "pytest/__main__.py").write_text(body)
+        script = environment / "bin/pytest"
+        script.write_text("#!" + str(python) + "\n" + body)
+        script.chmod(0o755)
+        # This fixture console entry has the same import-path distinction as
+        # pytest: launching a module instead would add the project directory.
+        (self.repo / "model.py").write_bytes(edits[0][2])
+        native = subprocess.run([python, script], cwd=self.repo, env=self.env, capture_output=True)
+        module = subprocess.run([python, "-m", "pytest"], cwd=self.repo, env=self.env, capture_output=True)
+        self.assertNotEqual(native.returncode, 0)
+        self.assertEqual(module.returncode, 0, module.stderr)
+        (self.repo / "model.py").write_bytes(edits[0][1])
+        with self.assertRaisesRegex(verification.CheckFailure, "No module named 'model'"):
             verification.rehearse(self.repo, edits)
 
     def test_every_edited_path_needs_check_coverage(self):
