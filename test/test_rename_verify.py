@@ -161,6 +161,8 @@ class RenameVerificationTests(OrquestaTestCase):
         self.assertEqual(path.read_bytes(), before)
 
     def test_performance_coverage_and_comparison_use_the_committed_base(self):
+        # The metric counts bytes, including the checkout's line endings.
+        self.write(".gitattributes", "model.py text eol=lf\n")
         edits = self.candidate_check(["git", "diff", "--check"])
         file = self.repo / ".orquesta.json"
         rules = json.loads(file.read_text())
