@@ -1,0 +1,76 @@
+{
+  "claude": {
+    "revision": "55f92dbc7519c0359dd513bdb07cbb3904dee9c3",
+    "provider": "claude",
+    "case": "ts-shipping-barrel",
+    "rounds": [
+      {
+        "head": "68578511b3c43a69119b23906b4df1f5ff6536a5",
+        "recorded_head": "68578511b3c43a69119b23906b4df1f5ff6536a5",
+        "base": "e229bd1facb11e2c45a3573a5c07aa1336d0f988",
+        "session": "39f4c39b-6161-4050-a33e-51340e2e55b6",
+        "model": true,
+        "code": 0,
+        "tokens": 34518,
+        "mode": "full",
+        "scope": null,
+        "reason": null,
+        "test_files": null,
+        "diagnostic": null
+      },
+      {
+        "head": "90e550120aa4708c48fc028c13bf396f4baf3538",
+        "recorded_head": "90e550120aa4708c48fc028c13bf396f4baf3538",
+        "base": "e229bd1facb11e2c45a3573a5c07aa1336d0f988",
+        "session": "173f7927-3f8a-47bf-aa6d-2c1400151969",
+        "model": true,
+        "code": 0,
+        "tokens": 37736,
+        "mode": "full",
+        "scope": "full",
+        "reason": "unknown-dependencies",
+        "test_files": {
+          "smoke": "helper.test.mts"
+        },
+        "diagnostic": null
+      }
+    ]
+  },
+  "codex": {
+    "revision": "55f92dbc7519c0359dd513bdb07cbb3904dee9c3",
+    "provider": "codex",
+    "case": "py-scope-alias",
+    "rounds": [
+      {
+        "head": "6290be6a8f32c7f674ebc1e8feb3a4acf560917a",
+        "recorded_head": "6290be6a8f32c7f674ebc1e8feb3a4acf560917a",
+        "base": "7b44b3a5e42250da1038794dcca372d6be7b651e",
+        "session": "01a26b42-e1e6-70e2-959b-e515710385b5",
+        "model": true,
+        "code": 0,
+        "tokens": 54100,
+        "mode": "full",
+        "scope": null,
+        "reason": null,
+        "test_files": null,
+        "diagnostic": null
+      },
+      {
+        "head": "a939edd9d20f7059d74e7fbd82e9b1767858d5dd",
+        "recorded_head": "a939edd9d20f7059d74e7fbd82e9b1767858d5dd",
+        "base": "7b44b3a5e42250da1038794dcca372d6be7b651e",
+        "session": "01a26b43-30be-7162-840a-6162d0d1ff0d",
+        "model": true,
+        "code": 0,
+        "tokens": 56819,
+        "mode": "delta",
+        "scope": "delta",
+        "reason": "validated-delta",
+        "test_files": {
+          "smoke": "test_helper.py"
+        },
+        "diagnostic": null
+      }
+    ]
+  }
+}

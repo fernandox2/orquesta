@@ -1,4 +1,5 @@
 import io
+import json
 import subprocess
 import sys
 from contextlib import redirect_stderr
@@ -146,6 +147,37 @@ class WaitCiTests(OrquestaTestCase):
         result = self.wait_ci("--sha", "abc", minutes="0")
         self.assertEqual(result.returncode, 1)
         self.assertIn("1 of 101 checks failed", result.stdout)
+
+    def test_retried_check_uses_latest_attempt_on_the_same_head_in_both_commands(self):
+        early, late = "2026-11-02T09:00:00Z", "2026-11-02T09:16:00Z"
+        original = {"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": early}
+        retry = {**original, "conclusion": "SUCCESS", "startedAt": late}
+        workflow = {"id": "workflow-17", "name": "CI"}
+        suite = {"workflowRun": {"workflow": workflow, "event": "pull_request"}}
+        nodes = [{**r, "checkSuite": suite} for r in (retry, original)]
+        snap = {"headRefOid": "a" * 40, "url": "https://github.com/test/repo/pull/7", "number": 7,
+                "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "reviewDecision": "",
+                "statusCheckRollup": [original, retry]}
+        pages = [{"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": nodes}}}}}}]
+        self.fake("gh", f"""
+            if ARGV[:2] == ["pr","view"]:
+                print(json.dumps({snap!r}))
+            elif ARGV[:2] == ["api","graphql"] and "oid=" + "a" * 40 in ARGV:
+                print(json.dumps({pages!r}))
+            """)
+        self.assertEqual(self.wait_ci("--diagnose", minutes="0").returncode, 0)
+        repository = Path(self.tmp) / "retry-worktree"
+        self.git_repo(str(repository), remote=False)
+        result = self.run_orquesta("follow", "7", "--once", "--json", cwd=repository)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observation = json.loads(result.stdout)
+        self.assertEqual((observation["decision"], len(observation["checks"])), ("goal-met", 1))
+        self.assertEqual(observation["checks"][0]["workflow"], "CI")
+        # Simultaneous checks in another workflow or on another event survive.
+        for other in ({"workflow": {"id": "another", "name": "CI"}, "event": "pull_request"},
+                      {"workflow": workflow, "event": "push"}):
+            independent = {**original, "checkSuite": {"workflowRun": other}}
+            self.assertEqual(len(cmd_wait_ci.latest_check_attempts(nodes + [independent])), 2)
 
     def test_timeout_reports_unmatched_head(self):
         self.scenario(checks=[GREEN], heads=["aaaaaaaaaaaa1111"])
