@@ -1104,6 +1104,7 @@ class WorkflowTests(OrquestaTestCase):
     def test_saved_verification_must_cover_the_rerouted_risk_and_all_required_gates(self):
         # Existing installations can still have the original proof table without a risk column.
         dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        dbfile.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(str(dbfile)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS task_verifications(task TEXT PRIMARY KEY, head TEXT, generations TEXT)")
         self.policy["mechanical_paths"] = ["code.py"]
