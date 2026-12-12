@@ -112,6 +112,9 @@ def rope_report(root, request):
             start, end = item.region
             text = source_text(item.resource)
             if text[start:end] != symbol:
+                if name and unicodedata.normalize("NFKC", text[start:end]) == symbol:
+                    uncertain = True
+                    continue
                 raise policy.WorkflowError("Rope returned a reference that could not be validated.")
             if item.resource.path == request["file"] and start <= offset < end:
                 selected = True
@@ -147,13 +150,23 @@ def rope_report(root, request):
         other_bindings = []
         direct_function = False
         for path in request["files"]:
+            text = source_text(project.get_file(path))
             try:
-                tree = ast.parse(source_text(project.get_file(path)), filename=path)
+                tree = ast.parse(text, filename=path)
             except SyntaxError:
                 warnings.append(f"Cannot inspect symbol bindings in {path}.")
                 continue
             rows = {ref["line"] for ref in by_file.get(path, [])}
             if name:
+                if not text.isascii():
+                    # AST names are already NFKC-normalized; inspect source tokens so
+                    # an equivalent spelling omitted by Rope cannot remain behind.
+                    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+                    # Older tokenizers return the whole f-string as STRING, including its expressions.
+                    if any(not t.string.isascii() and (t.type in (tokenize.NAME, tokenize.ERRORTOKEN)
+                           or t.type == tokenize.STRING and "{" in t.string and re.match(r"(?i)^[rf]*f", t.string))
+                           for t in tokens):
+                        warnings.append(f"A non-ASCII identifier in {path} needs manual verification of normalized references.")
                 if rows and Path(path).name == "__init__.py":
                     warnings.append(f"A package initializer in {path} may export or shadow Python submodules.")
                 if definition and definition.resource and definition.resource.path == path:
@@ -187,7 +200,6 @@ def rope_report(root, request):
             if line:
                 warnings.append(f"Runtime name lookup at {path}:{line} needs manual review.")
             if name and not rows:
-                text = source_text(project.get_file(path))
                 if name in unicodedata.normalize("NFKC", text):
                     tokens = tokenize.generate_tokens(io.StringIO(text).readline)
                     if any(t.type == tokenize.NAME and unicodedata.normalize("NFKC", t.string) == name for t in tokens):
@@ -271,7 +283,7 @@ def ordinary_python_name(name):
     runner_hooks = {"load_tests", "setup", "teardown", "setUp", "tearDown", "setUpClass", "tearDownClass",
                     "setUpModule", "tearDownModule", "asyncSetUp", "asyncTearDown"}
     return (bool(re.fullmatch(r"[a-z][A-Za-z0-9_]*", name)) and name not in vars(builtins) and name not in runner_hooks
-            and not name.startswith(("test_", "pytest_", "setup_", "teardown_")))
+            and not name.startswith(("test", "pytest", "setup_", "teardown_")))
 
 
 def python_apply_boundary(tree, symbol):
@@ -574,12 +586,16 @@ def recover(root, journal):
 
 def verify_configuration(inputs):
     for path, expected in inputs.items():
-        try:
-            actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        except (FileNotFoundError, NotADirectoryError):
-            actual = None
-        if actual != expected:
-            raise policy.WorkflowError(f"TypeScript configuration changed during analysis: {path}. Run the command again.")
+        file = Path(path)
+        if expected is None:
+            changed = file.is_file()
+        else:
+            try:
+                changed = hashlib.sha256(file.read_bytes()).hexdigest() != expected
+            except (FileNotFoundError, NotADirectoryError):
+                changed = True
+        if changed:
+            raise policy.WorkflowError(f"TypeScript configuration changed or a runtime source changed: {path}. Run the command again.")
 
 
 def verify_sources(root, suffixes, expected):

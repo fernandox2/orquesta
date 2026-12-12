@@ -729,3 +729,83 @@ class SymbolTests(OrquestaTestCase):
         self.assertIn("already resolves to a binding", refusal.stderr)
         self.assertIn("function total()", target.read_text())
         subprocess.run(["node", consumer.name], check=True, capture_output=True)
+
+    def test_typescript_compiler_and_runtime_siblings_cannot_diverge(self):
+        self.require_typescript()
+        Path("package.json").write_text('{"type":"module"}')
+        for typed, runtime, ignore in ((".ts", ".js", False), (".mts", ".mjs", True), (".cts", ".cjs", False),
+                                       (".tsx", ".js", False)):
+            with self.subTest(typed=typed, runtime=runtime, ignored=ignore):
+                source = Path("math" + typed)
+                emitted = Path("math" + runtime)
+                source.write_text("export function total() { return 7; }\n")
+                emitted.write_text("exports.total = () => 7;\n" if runtime == ".cjs" else "export function total() { return 7; }\n")
+                if ignore:
+                    with Path(".gitignore").open("a") as stream:
+                        stream.write(emitted.name + "\n")
+                consumer = Path("consumer.mts")
+                consumer.write_text(f'import {{total}} from "./{emitted}";\nif (total() !== 7) throw Error();\n')
+                args = ["rename", f"{source}:1:17", "--to", "subtotal"]
+                preview = self.payload(*args)
+                self.assertTrue(preview["patch"])
+                self.assertTrue(preview["incomplete"])
+                self.assertIn("runtime resolution", self.invoke(*args, "--apply").stderr)
+                subprocess.run(["node", consumer.name], check=True, capture_output=True)
+                source.unlink()
+                emitted.unlink()
+                consumer.unlink()
+
+    def test_ignored_runtime_peer_appearing_after_analysis_prevents_apply(self):
+        self.require_typescript()
+        source, runtime = Path("math.ts"), Path("math.js")
+        source.write_text("export function total() { return 7; }\n")
+        with Path(".gitignore").open("a") as stream:
+            stream.write("math.js\n")
+        engine = cmd_symbols.engine_report
+        def create_runtime(*args):
+            report = engine(*args)
+            self.assertIsNone(report["configuration_inputs"][str(runtime.resolve())])
+            runtime.write_text("export function total() { return 11; }\n")
+            return report
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=create_runtime):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "runtime source changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 17), to="subtotal", apply=True))
+        self.assertIn("function total()", source.read_text())
+        self.assertIn("return 11", runtime.read_text())
+
+    def test_python_normalized_attribute_must_not_be_left_on_a_consumer(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, consumer = Path("support.py"), Path("consumer.py")
+        source.write_text("def total(): return 7\n")
+        consumer.write_text("import support\nassert support.ｔｏｔａｌ() == 7\n", encoding="utf-8")
+        args = ["rename", "support.py:1:5", "--to", "subtotal"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        refusal = self.invoke(*args, "--apply")
+        self.assertIn("non-ASCII identifier", refusal.stderr)
+        subprocess.run([sys.executable, "-B", consumer.name], check=True, capture_output=True)
+        consumer.write_text("import support\nassert f'{support.ｔｏｔａｌ()}' == '7'\n", encoding="utf-8")
+        self.assertTrue(self.payload(*args)["incomplete"])
+        consumer.write_text("import support\n# ｔｏｔａｌ is only in a comment here.\n"
+                            "assert support.total() == 7 and '🚢'\n", encoding="utf-8")
+        self.payload(*args, "--apply")
+        subprocess.run([sys.executable, "-B", consumer.name], check=True, capture_output=True)
+
+    def test_imported_pytest_prefix_cannot_turn_a_helper_into_a_collected_test(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, consumer = Path("pricing.py"), Path("test_pricing.py")
+        source.write_text("def price(cents): return cents + 1\n")
+        consumer.write_text("from pricing import price\n\ndef test_value():\n    assert price(5) == 6\n")
+        args = ["rename", "pricing.py:1:5", "--to", "testPrice"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("convention-based names", self.invoke(*args, "--apply").stderr)
+        self.assertIn("from pricing import price", consumer.read_text())
+        self.payload("rename", "pricing.py:1:5", "--to", "unitPrice", "--apply")
+        self.assertIn("from pricing import unitPrice", consumer.read_text())
+        pytest = shutil.which("pytest")
+        if pytest:
+            result = subprocess.run([pytest, "-q", "--collect-only", consumer.name], capture_output=True, text=True,
+                                    env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("1 test collected", result.stdout)

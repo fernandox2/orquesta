@@ -166,6 +166,31 @@ function analyze(input) {
       }
     }
     const applyWarnings = new Set();
+    const edited = new Set(locations.map(loc => key(loc.fileName)));
+    const extensions = [[".ts", ".tsx", ".js", ".jsx"], [".mts", ".mjs"], [".cts", ".cjs"]];
+    function runtimeFile(p) {
+      try {
+        return fs.statSync(p).isFile();
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+        // Also watch ignored build outputs: one can appear while the edit is being published.
+        configuration.set(p, null);
+        return false;
+      }
+    }
+    if (input.to) {
+      for (const file of new Set(locations.map(loc => path.resolve(loc.fileName)))) {
+        const ext = path.extname(file).toLowerCase();
+        const family = extensions.find(group => group.includes(ext)) || [];
+        for (const peer of family) {
+          if (peer === ext) continue;
+          const candidate = file.slice(0, -ext.length) + peer;
+          if (runtimeFile(candidate)) {
+            applyWarnings.add("TypeScript and runtime resolution may select different sibling files: " + path.relative(root, candidate));
+          }
+        }
+      }
+    }
     const dynamicNames = new Set(["eval", "Function", "Reflect", "Proxy", "require", "globalThis", "global", "window", "constructor"]);
     const codeModules = new Set(["vm", "node:vm", "module", "node:module", "worker_threads", "node:worker_threads"]);
     const uses = new Set(editStarts.keys());
@@ -207,6 +232,15 @@ function analyze(input) {
         if (input.to && ts.isStringLiteralLike(node)) {
           if (node.parent.moduleSpecifier === node) {
             if (codeModules.has(node.text)) applyWarnings.add("A runtime code-loading module requires manual review.");
+            if (/^\.{1,2}\//.test(node.text) && /\.[cm]?jsx?$/i.test(node.text)) {
+              const runtime = path.resolve(path.dirname(file.fileName), node.text);
+              const symbol = checker.getSymbolAtLocation(node);
+              const resolved = (symbol?.declarations || []).map(decl => key(decl.getSourceFile().fileName));
+              if ((edited.has(key(file.fileName)) || edited.has(key(runtime)) || resolved.some(p => edited.has(p)))
+                  && !resolved.includes(key(runtime)) && runtimeFile(runtime)) {
+                applyWarnings.add("Compiler and runtime resolution differ for " + node.text + " in " + path.relative(root, file.fileName));
+              }
+            }
           } else if (node.text.split(/[^a-zA-Z0-9_$]+/u).includes(name)) {
             applyWarnings.add("The symbol is also present in runtime string data.");
           }
@@ -258,17 +292,17 @@ function analyze(input) {
             warnings.push(`Unresolved code reference at ${ref.path}:${ref.line}:${ref.column} needs manual review.`);
           }
         }
-        let receiver, key;
+        let receiver, propertyKey;
         if (ts.isElementAccessExpression(node)) {
           receiver = node.expression;
-          key = node.argumentExpression;
+          propertyKey = node.argumentExpression;
         } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
                    && node.expression.expression.getText(file) === "Reflect"
                    && ["get", "set", "has", "deleteProperty"].includes(node.expression.name.text)) {
-          [receiver, key] = node.arguments;
+          [receiver, propertyKey] = node.arguments;
         }
-        if (receiver && key && !ts.isStringLiteralLike(key)) {
-          const keyType = checker.getTypeAtLocation(key);
+        if (receiver && propertyKey && !ts.isStringLiteralLike(propertyKey)) {
+          const keyType = checker.getTypeAtLocation(propertyKey);
           const type = checker.getTypeAtLocation(receiver);
           const property = checker.getPropertyOfType(type, name);
           const unknownReceiver = (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
