@@ -1140,6 +1140,13 @@ class SymbolTests(OrquestaTestCase):
         self.payload(*args, "--apply")
         self.assertIn("def subtotal()", source.read_text())
 
+    def assert_loads_empty_suite(self, selector):
+        result = subprocess.run([sys.executable, "-B", "-m", "unittest", selector], capture_output=True, text=True)
+        # The selector must resolve to the deliberately empty TestSuite.
+        # unittest returns 5 for this fixture on newer Python releases.
+        self.assertIn(result.returncode, (0, 5), result.stderr)
+        self.assertIn("Ran 0 tests", result.stderr)
+
     def test_runner_selectors_cannot_leave_python_entrypoints_unresolvable(self):
         if not importlib.util.find_spec("rope"):
             self.skipTest("Rope unavailable")
@@ -1151,7 +1158,7 @@ class SymbolTests(OrquestaTestCase):
                 {"id": "python", "command": args, "paths": paths or ["**"]}]}))
         args = ["rename", "pricing.py:3:5", "--to", "suiteFactory"]
         command(["python", "-m", "unittest", "pricing.cases"])
-        subprocess.run([sys.executable, "-B", "-m", "unittest", "pricing.cases"], check=True, capture_output=True)
+        self.assert_loads_empty_suite("pricing.cases")
         preview = self.payload(*args)
         self.assertIn("def suiteFactory", preview["patch"])
         self.assertTrue(preview["incomplete"])
@@ -1195,7 +1202,7 @@ class SymbolTests(OrquestaTestCase):
         entry = ["python", "-m", "unittest", "pricing.cases.py"]
         Path(".orquesta.json").write_text(json.dumps({"version": 1, "checks": [
             {"id": "suite", "paths": ["**"], "command": entry}]}))
-        subprocess.run([sys.executable, "-B", *entry[1:]], check=True, capture_output=True)
+        self.assert_loads_empty_suite(entry[-1])
         args = ["rename", "pricing.py:3:5", "--to", "suiteFactory"]
         self.assertTrue(self.payload(*args)["incomplete"])
         self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
