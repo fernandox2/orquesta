@@ -31,24 +31,38 @@ function analyze(input) {
   let roots = files;
   const configuration = new Map();
   const manifests = new Map();
+  const configTexts = new Map();
+  let projectConfig;
   function observe(p) {
     if (!p.toLowerCase().endsWith(".json") || configuration.has(p)) return;
     try {
       const data = fs.readFileSync(p);
       configuration.set(p, crypto.createHash("sha256").update(data).digest("hex"));
       if (path.basename(p) === "package.json") manifests.set(p, data.toString("utf8").replace(/^\uFEFF/, ""));
+      if (path.basename(p).toLowerCase() === "tsconfig.json") {
+        const bom = data.subarray(0, 2).toString("hex");
+        const charset = bom === "fffe" ? "utf-16le" : bom === "feff" ? "utf-16be" : "utf-8";
+        configTexts.set(p, new TextDecoder(charset, {fatal: true}).decode(data));
+      }
     } catch (error) {
       if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
       configuration.set(p, null);
     }
   }
   const fileExists = p => { observe(p); return ts.sys.fileExists(p); };
-  const readFile = p => { observe(p); return ts.sys.readFile(p); };
+  const readFile = p => { observe(p); return configTexts.get(p) ?? ts.sys.readFile(p); };
   const config = ts.findConfigFile(path.dirname(target), p =>
     (key(p) === key(root) || key(p).startsWith(key(root) + "/")) && fileExists(p));
   if (config) {
     const loaded = ts.readConfigFile(config, readFile);
     if (loaded.error) throw Error("Cannot read " + path.relative(root, config));
+    // Capture the JSONC parser's result before the compiler expands defaults.
+    // Its input is the exact byte sequence already hashed in configuration.
+    const rootKeys = new Set(["compilerOptions", "files", "include", "exclude", "$schema"]);
+    projectConfig = {
+      supported: Object.keys(loaded.config).every(k => rootKeys.has(k)),
+      words: new Set(JSON.stringify(loaded.config).split(/[^A-Za-z0-9_$]+/)),
+    };
     const parsed = ts.parseJsonConfigFileContent(loaded.config, { ...ts.sys, readFile, fileExists }, path.dirname(config), {}, config);
     if (parsed.errors.length) throw Error(ts.flattenDiagnosticMessageText(parsed.errors[0].messageText, " "));
     roots = parsed.fileNames;
@@ -182,6 +196,12 @@ function analyze(input) {
       }
     }
     if (input.to) {
+      if (projectConfig && !projectConfig.supported) {
+        applyWarnings.add("Unverified runtime configuration in " + path.relative(root, config));
+      }
+      if (projectConfig && [name, input.to].some(spelling => projectConfig.words.has(spelling))) {
+        applyWarnings.add("A symbol name is present in TypeScript runtime configuration " + path.relative(root, config));
+      }
       if (["paths", "baseUrl", "rootDirs", "moduleSuffixes", "customConditions", "plugins"].some(k => options[k] !== undefined)) {
         applyWarnings.add("Custom TypeScript module resolution needs manual review.");
       }
@@ -425,7 +445,8 @@ function analyze(input) {
       warnings.push(...applyWarnings);
     }
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
-      warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration), incomplete };
+      warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration),
+      parsed_configs: projectConfig ? {[config]: configuration.get(config)} : {}, incomplete };
   } finally {
     service.dispose();
   }

@@ -5,6 +5,7 @@ import ast
 import builtins
 import codecs
 import configparser
+import doctest
 import ctypes
 import errno
 import hashlib
@@ -44,7 +45,8 @@ def unverified_python_source(root, relative, executable):
             or path.suffix.lower() in {".py", ".pyi"} and path.suffix != path.suffix.lower()
             or re.search(r"\.pyw?\.(?:in|j2|jinja2?|tmpl)$", path.name, re.I)):
         return True
-    if path.suffix and not executable:
+    check_first_line = bool(path.suffix and not executable)
+    if check_first_line and path.suffix.lower() not in TEXT_EXAMPLES:
         return False
     # Python scripts can be extensionless or executable with a custom suffix.
     # A symlink or unreadable script cannot establish an independent runtime.
@@ -54,6 +56,13 @@ def unverified_python_source(root, relative, executable):
         if not path.is_file():
             return executable
         with path.open("rb") as stream:
+            if check_first_line:
+                first = stream.readline(4096)
+                truncated = len(first) == 4096
+                if first.startswith(codecs.BOM_UTF8):
+                    first = first[len(codecs.BOM_UTF8):]
+                return first.startswith(b"#!") and (truncated or
+                       re.search(rb"\b(?:pythonw?|pypy)[0-9.]*\b", first, re.I) is not None)
             script = stream.read(65537)
     except OSError:
         return True
@@ -85,8 +94,50 @@ def untracked_executable(path):
     return path.suffix.casefold() in extensions
 
 
-def doctest_examples(text):
-    return ">>>" in text and re.search(r"(?m)^[^\S\r\n]*>>>(?:\s|$)", text) is not None
+def decoded_examples(raw):
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw.decode("utf-32")
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def doctest_uses_names(text, names):
+    if ">>>" not in text:
+        return False
+    # doctest reads text with universal newlines and executes only Example.source.
+    # Prose, comments, expected output and explicitly skipped examples are not callers.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    dynamic = {"eval", "exec", "compile", "getattr", "setattr", "delattr", "hasattr", "vars", "globals",
+               "locals", "__import__", "import_module", "attrgetter", "methodcaller", "itemgetter", "run_module", "run_path",
+               "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
+    try:
+        for example in doctest.DocTestParser().get_examples(text):
+            if example.options.get(doctest.SKIP):
+                continue
+            for node in ast.walk(ast.parse(example.source)):
+                if isinstance(node, ast.alias):
+                    if (node.name == "*" or dynamic.intersection(node.name.split(".")) or names.search(node.name)
+                            or node.asname and names.fullmatch(node.asname)):
+                        return True
+                if isinstance(node, ast.ImportFrom) and (names.search(node.module or "")
+                        or dynamic.intersection((node.module or "").split("."))):
+                    return True
+                if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in {"print", "len", "repr"}):
+                    if any(isinstance(arg, ast.Constant) and isinstance(arg.value, str) and names.search(arg.value)
+                           for arg in ast.walk(node)):
+                        return True
+                if isinstance(node, (ast.Name, ast.Attribute)):
+                    spelling = node.id if isinstance(node, ast.Name) else node.attr
+                    if names.fullmatch(spelling) or spelling in dynamic or spelling.startswith("__"):
+                        return True
+                if isinstance(node, ast.Subscript) and not isinstance(node.value, (ast.List, ast.Tuple, ast.Dict, ast.Constant)):
+                    key = node.slice.value if isinstance(node.slice, ast.Index) else node.slice
+                    if not isinstance(key, ast.Constant) or isinstance(key.value, str) and names.search(key.value):
+                        return True
+    except (ValueError, SyntaxError, RecursionError):
+        return True
+    return False
 
 
 def source_inventory(root, suffixes):
@@ -134,7 +185,8 @@ def source_inventory(root, suffixes):
             note("tracked submodule outside the verified source graph", relative)
         if Path(relative).suffix not in suffixes:
             if mode not in ("160000", "040000"):
-                outside_engine(relative, mode == "100755", True)
+                executable = mode == "100755" or (sys.platform != "win32" and os.access(root / relative, os.X_OK))
+                outside_engine(relative, executable, True)
             continue
         if stage != "0":
             note("unmerged tracked source", relative)
@@ -312,7 +364,7 @@ def rope_report(root, request):
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
-                unsupported = python_apply_boundary(tree, symbol)
+                unsupported = python_apply_boundary(tree, symbol, name)
                 if unsupported:
                     warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
@@ -576,7 +628,7 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
             data = path.read_bytes()
             inputs[str(path)] = hashlib.sha256(data).hexdigest()
             if relative.suffix.lower() == ".txt":
-                if doctest_examples(data.decode("utf-8-sig")):
+                if doctest_uses_names(decoded_examples(data), names):
                     warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             if name == "conftest.py":
@@ -632,7 +684,7 @@ def dependency_lock(name, data):
             or re.search(r"(?m)^__metadata:\s*\n[ \t]+version:[ \t]+\d+", data[:2048]) is not None))
 
 
-def runtime_settings(root, settings, files, names, python, configuration):
+def runtime_settings(root, settings, files, names, python, configuration, parsed_configs):
     warnings, scripts = [], {}
     for relative in settings:
         path = root / relative
@@ -647,14 +699,18 @@ def runtime_settings(root, settings, files, names, python, configuration):
                 warnings.append(f"{language} configuration changed during language analysis: {relative}. Run the command again.")
                 continue
             configuration[str(path)] = digest
+            if path.name == "tsconfig.json":
+                if parsed_configs.get(str(path)) != digest:
+                    raise ValueError("configuration outside the verified TypeScript project")
+                continue
+            if python and path.suffix.lower() in TEXT_EXAMPLES:
+                if doctest_uses_names(decoded_examples(raw), names):
+                    warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
+                continue
             data = raw.decode("utf-8-sig")
             if path.name in NODE_LOCKFILES:
                 if not dependency_lock(path.name, data):
                     raise ValueError("unknown dependency lock format")
-                continue
-            if python and path.suffix.lower() in TEXT_EXAMPLES:
-                if doctest_examples(data):
-                    warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             if path.suffix == ".json":
                 value = json.loads(data)
@@ -674,8 +730,6 @@ def runtime_settings(root, settings, files, names, python, configuration):
                     if not isinstance(command, str) or not direct_node_check(command.split(" "), path.parent, root, files):
                         raise ValueError
                 scripts[path.parent] = commands
-            elif path.name == "tsconfig.json" and value.keys() - {"compilerOptions", "files", "include", "exclude", "$schema"}:
-                raise ValueError
         except (OSError, UnicodeError, ValueError):
             warnings.append(f"Unverified runtime configuration or executable commands in {relative}; inspect the preview.")
     if python:
@@ -700,7 +754,7 @@ def pytest_collection_hook(name):
     })
 
 
-def python_apply_boundary(tree, symbol):
+def python_apply_boundary(tree, symbol, new_name):
     nodes = list(ast.walk(tree))
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
@@ -708,6 +762,7 @@ def python_apply_boundary(tree, symbol):
     dynamic = {"eval", "exec", "compile", "globals", "locals", "vars", "getattr", "setattr", "delattr",
                "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
     name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
+    example_names = re.compile(r"(?<!\w)(?:" + re.escape(symbol) + "|" + re.escape(new_name) + r")(?!\w)")
     for node in nodes:
         if (pytest_collection_hook(getattr(node, "name", None)) or pytest_collection_hook(getattr(node, "asname", None))
                 or isinstance(node, ast.Name) and pytest_collection_hook(node.id)
@@ -716,7 +771,7 @@ def python_apply_boundary(tree, symbol):
             return "Custom pytest collection hook or plugin"
         if ((isinstance(node, ast.ImportFrom) and node.module == "doctest")
                 or isinstance(node, ast.Import) and any(alias.name == "doctest" for alias in node.names)
-                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_examples(node.value)):
+                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_uses_names(node.value, example_names)):
             return "Python doctest loading or executable examples"
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
             return "The symbol is also present in runtime string data"
@@ -1141,6 +1196,7 @@ def analyze(command, args):
         report["incomplete"] = True
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
+    parsed_configs = {str(Path(path)): digest for path, digest in report.pop("parsed_configs", {}).items()}
     collection_context = report.pop("pytest_collection_context", None)
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
@@ -1167,7 +1223,7 @@ def analyze(command, args):
                 and "node_modules" not in path.relative_to(root).parts):
             settings.add(path.relative_to(root).as_posix())
     try:
-        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration)
+        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs)
     except (OSError, ValueError, policy.WorkflowError) as error:
         runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
     if runtime_warnings:

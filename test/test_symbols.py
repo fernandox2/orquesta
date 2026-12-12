@@ -1349,3 +1349,73 @@ class SymbolTests(OrquestaTestCase):
                 cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="subtotal", apply=True))
         self.assertTrue(late.is_file())
         self.assertIn("def price()", source.read_text())
+
+    def test_unstaged_launcher_mode_and_nonexecutable_python_shebang(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("pricing.py").write_text("def price(): return 7\n")
+        script = Path("fixture.txt")
+        script.write_text("#!/usr/bin/env python3\nfrom pricing import price\nassert price() == 7\n")
+        script.chmod(0o644)
+        self.git("add", script.name, cwd=self.repo)
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for mode in (0o755, 0o644):
+            with self.subTest(mode=mode):
+                script.chmod(mode)
+                self.assertTrue(self.payload(*args)["incomplete"])
+                self.assertIn(script.name, self.invoke(*args, "--apply").stderr)
+                subprocess.run([sys.executable, "-B", script.name], check=True, capture_output=True)
+        if os.name != "nt":
+            script.write_text("plain text\n")
+            script.chmod(0o755)
+            self.assertIn(script.name, self.invoke(*args, "--apply").stderr)
+            script.chmod(0o644)
+            self.payload(*args, "--apply")
+
+    def test_doctest_newlines_expected_output_and_independent_examples(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("pricing.py").write_text("def price(): return 7\n")
+        text = Path("test_pricing.txt")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for encoding, sep in (("utf-8", "\r"), ("utf-8-sig", "\r\n"), ("utf-16", "\r")):
+            with self.subTest(encoding=encoding):
+                text.write_bytes(sep.join(["Heading", "", ">>> from pricing import price", ">>> price()", "7", ""]).encode(encoding))
+                pytest = shutil.which("pytest")
+                if pytest:
+                    result = subprocess.run([pytest, "-q", "-o", "doctest_encoding=" + encoding],
+                                            env={**os.environ, "PYTHONPATH": str(self.repo), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                                            capture_output=True, text=True, check=True)
+                    self.assertIn("1 passed", result.stdout)
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"])
+                self.assertIn("doctest", " ".join(preview["warnings"]))
+                self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+        text.unlink()
+        guide = Path("README.md")
+        guide.write_text("Price example\n\n>>> 2 + 2  # price\n4\n>>> 'price'\n'price'\n")
+        Path(".orquesta.json").write_text(json.dumps({"version": 1, "checks": [
+            {"id": "unit", "paths": ["**"], "command": ["python", "-m", "unittest", "discover"]}]}))
+        self.assertFalse(self.payload(*args)["incomplete"])
+        guide.write_text("Example\n\n>>> import pricing\n>>> getattr(pricing, 'pr' + 'ice')()\n7\n")
+        self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+        guide.write_text("Example\n\n>>> 2 + 2\n4\n")
+        self.payload(*args, "--apply")
+
+    def test_compiler_parsed_jsonc_configuration_allows_a_direct_typescript_rename(self):
+        self.require_typescript()
+        source = Path("pricing.mts")
+        source.write_text("export function price() { return 7; }\n")
+        Path("pricing.test.mts").write_text('import { price } from "./pricing.mts";\nif (price() !== 7) throw Error();\n')
+        conf = Path("tsconfig.json")
+        config_text = '{\n  // price is only in this comment\n  "compilerOptions": { "module": "NodeNext", "noEmit": true, },\n}\n'
+        args = ["rename", "pricing.mts:1:17", "--to", "subtotal"]
+        conf.write_text(config_text.replace('"noEmit": true', '"noEmit": true, "outDir": "./price"'))
+        self.assertIn("symbol name", self.invoke(*args, "--apply").stderr)
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                conf.write_bytes(config_text.encode(encoding))
+                preview = self.payload(*args)
+                self.assertFalse(preview["incomplete"], preview["warnings"])
+        self.payload(*args, "--apply")
+        subprocess.run(["node", "--test", "pricing.test.mts"], check=True, capture_output=True)
