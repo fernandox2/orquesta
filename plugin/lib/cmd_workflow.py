@@ -420,26 +420,8 @@ def close_native(row, event, transcript):
         else:
             state = "unverified"
             if row["fingerprint"] and row["route"] and row.get("checked_head"):
-                base = json.loads(row["route"])["base"]
-                root = Path(row["root"])
-                try:
-                    data = policy.read_policy(root, base)
-                    current = policy.snapshot(root, base, data)
-                    risk = policy.risk_for(current["paths"], data, row["kind"])
-                    checks = policy.selected(data.get("checks", []), current["paths"], risk)
-                    benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
-                    extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
-                    required = {check["id"] for check in checks} | set(extra.values())
-                    saved = json.loads(row["checked_generations"])
-                    if (row.get("checked_risk") in policy.RISKS
-                            and policy.RISKS.index(row["checked_risk"]) >= policy.RISKS.index(risk)
-                            and isinstance(saved, dict) and required.issubset(saved)
-                            and current["fingerprint"] == row["fingerprint"]
-                            and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"]
-                            and not policy.invalidated_checks(root, saved)):
-                        state = "accepted"
-                except (OSError, ValueError, policy.WorkflowError):
-                    pass
+                # finish_session confirms this proof against Git after acquiring its writer lock.
+                state = "accepted"
     ledger.finish_session(row, state, event, result)
 
 

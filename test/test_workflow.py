@@ -1169,6 +1169,52 @@ class WorkflowTests(OrquestaTestCase):
         rows = self.payload("metrics", "report", "--json")["tasks"]
         self.assertEqual(next(row["status"] for row in rows if row["id"] == task), "unverified")
 
+    def test_native_stop_checks_head_and_content_after_waiting_for_sqlite_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        import cmd_workflow as cli
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / ledger.DB_NAME
+        for mutation in ("empty-commit", "worktree-edit", "unchanged"):
+            with self.subTest(mutation=mutation), patch.dict(os.environ, self.env):
+                write_file(self.root / "code.py", "ANSWER = 42\n")
+                event = json.dumps({"cwd": str(self.root), "session_id": mutation})
+                context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = context.split()[6].strip(".")
+                self.payload("route", "--task", task, "--base", base, "--kind", "mechanical", "--json")
+                verified = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(verified["status"], "pass")
+                row = ledger.active_task("claude", mutation)
+                waiting = Event()
+                connect = ledger.connect
+
+                @contextmanager
+                def observe_lock():
+                    with connect() as db:
+                        db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+                        yield db
+
+                with ThreadPoolExecutor(max_workers=1) as workers, patch.object(ledger, "connect", observe_lock):
+                    with closing(sqlite3.connect(str(dbfile))) as writer, writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        stop = workers.submit(cli.close_native, row, "stop", None)
+                        self.assertTrue(waiting.wait(10), "stop hook did not reach the occupied write lock")
+                        if mutation == "empty-commit":
+                            self.git("commit", "--allow-empty", "-qm", "Advance only HEAD", cwd=self.root)
+                        elif mutation == "worktree-edit":
+                            write_file(self.root / "code.py", "ANSWER = 43\n")
+                    stop.result(timeout=10)
+
+                expected = "accepted" if mutation == "unchanged" else "unverified"
+                self.assertEqual(ledger.get_task(task, "claude")["status"], expected)
+                with closing(sqlite3.connect(str(dbfile))) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM attempts WHERE task=? AND role='session'",
+                                                (task,)).fetchone()[0], 1)
+
     def test_new_blocking_review_revokes_only_its_own_task_and_content(self):
         write_file(self.root / "code.py", "ANSWER = 42\n")
         tasks = {}

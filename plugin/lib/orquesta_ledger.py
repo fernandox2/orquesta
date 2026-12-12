@@ -8,6 +8,7 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import orquesta_policy as policy
 from orquesta_policy import RISKS, WorkflowError
 from orquesta_registro import directorio_de_datos, resolve_data_dir
 
@@ -253,19 +254,40 @@ def finish_task(task, provider, status):
                    (status, time.time(), task, provider))
 
 
+def native_proof_matches(row, base):
+    root = Path(row["root"])
+    try:
+        data = policy.read_policy(root, base)
+        current = policy.snapshot(root, base, data)
+        risk = policy.risk_for(current["paths"], data, row["kind"])
+        checks = policy.selected(data.get("checks", []), current["paths"], risk)
+        benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
+        extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
+        required = {check["id"] for check in checks} | set(extra.values())
+        saved = json.loads(row["checked_generations"])
+        return (row.get("checked_risk") in RISKS and RISKS.index(row["checked_risk"]) >= RISKS.index(risk)
+                and isinstance(saved, dict) and required.issubset(saved)
+                and current["fingerprint"] == row["fingerprint"] and not policy.invalidated_checks(root, saved)
+                and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"])
+    except (OSError, TypeError, ValueError, WorkflowError):
+        return False
+
+
 def finish_session(row, status, event, result):
     now = time.time()
     with connect() as db, db:
         if status == "accepted":
-            # A reroute can finish after the stop hook reads the proof. Compare its constraints under the write lock.
+            # While the hook waits for the writer, both the worktree and the saved verification can change.
             db.execute("BEGIN IMMEDIATE")
-            latest = db.execute("SELECT kind, root, route FROM tasks WHERE id=?", (row["id"],)).fetchone()
-            if latest and (latest["kind"] != row["kind"] or latest["root"] != row["root"]
-                           or json.loads(latest["route"] or "{}").get("base") != json.loads(row["route"]).get("base")):
+            latest = db.execute("SELECT kind, root, route, checks FROM tasks WHERE id=? AND status='open'",
+                                (row["id"],)).fetchone()
+            base = json.loads(row["route"] or "{}").get("base")
+            if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
+                    or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
+                    or not native_proof_matches(row, base)):
                 status = "unverified"
-        updated = db.execute("""UPDATE tasks SET status=CASE WHEN ?='accepted' AND checks!=? THEN 'unverified'
-                                ELSE ? END, ended=? WHERE id=? AND status='open'""",
-                             (status, row["checks"], status, now, row["id"]))
+        updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
+                             (status, now, row["id"]))
         if updated.rowcount == 1:
             db.execute(
                 """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage,
