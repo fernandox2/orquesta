@@ -327,7 +327,7 @@ class SuccessiveReviewTests(unittest.TestCase):
         node = shutil.which("node")
         marker = Path(fixture.tmp) / "node-assertion-calls"
         write_file(fixture.root / source, 'import {appendFileSync} from "node:fs";\n'
-                   f'export function quantity() {{ appendFileSync({json.dumps(str(marker))},"x"); return 2; }}\n')
+                   f'export function quantity() {{ appendFileSync({json.dumps(marker.as_posix())},"x"); return 2; }}\n')
         src = fixture.root / test
         expected = evidence.policy.node_test_name(fixture.root, test)
         self.assertEqual(expected, "quantity")
@@ -354,7 +354,7 @@ class SuccessiveReviewTests(unittest.TestCase):
         fixture, source, _, test, _ = self.checkout("codex")
         marker = Path(fixture.tmp) / "node-assertion-calls"
         write_file(fixture.root / source, 'import {appendFileSync} from "node:fs";\n'
-                   f'export function quantity() {{ appendFileSync({json.dumps(str(marker))},"x"); return 2; }}\n')
+                   f'export function quantity() {{ appendFileSync({json.dumps(marker.as_posix())},"x"); return 2; }}\n')
         fixture.git("add", "-A", cwd=fixture.root)
         fixture.git("commit", "-qm", "Reviewed working test", cwd=fixture.root)
         self.review(fixture)
@@ -684,7 +684,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                                "module.Alternate = Alternate\nsys.modules['test_invoice'] = module\n")
                     filtered = {"PYTHONPATH":str(shadow)}
                 else:
-                    write_file(fixture.root / source, f'export function quantity() {{ writeFileSync({json.dumps(str(marker))}, "x"); return 2; }}\n'
+                    write_file(fixture.root / source, f'export function quantity() {{ writeFileSync({json.dumps(marker.as_posix())}, "x"); return 2; }}\n'
                                'import { writeFileSync } from "node:fs";\n')
                     filtered = {"NODE_OPTIONS":"--test-name-pattern=unmatched"}
                 fixture.git("add", "-A", cwd=fixture.root)
