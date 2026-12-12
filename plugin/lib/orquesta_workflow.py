@@ -237,7 +237,7 @@ def compact_brief(root, data, current, report):
 
 
 def review_change(root, task, data, current, risk, chosen, brief, time_left, output=None, report=None,
-                  variant="compact", incremental=False):
+                  variant="compact", incremental=False, check_deadline=None):
     if not current["paths"]:
         raise policy.WorkflowError("No changes to review against the base")
     if report is None or "gate:git-diff" not in report.get("check_generations", {}):
@@ -259,7 +259,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         history_file = review_path(root).with_name("review-evidence.json")
         if variant != "full":
             previous = read_review(history_file)
-            comparison = review_evidence.compare(root, current, data, brief, previous, report, time_left)
+            comparison = review_evidence.compare(root, current, data, brief, previous, report, check_deadline)
         instructions = review_evidence.CLAIM_INSTRUCTIONS
         check_ids = {row["id"] for row in (report or {}).get("checks", [])}
         witness_ids = [entry["id"] for entry in data.get("checks", []) if entry["id"] in check_ids]
@@ -519,7 +519,8 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                         model = decision["pinned_model"] or provider.model_for(root, risk, "review")
                         reviewer = assignment(model, risk, "review")
                     review = review_change(root, task, data, current, risk, reviewer, brief, time_left,
-                                           report=report, variant=review_variant, incremental=incremental_review)
+                                           report=report, variant=review_variant, incremental=incremental_review,
+                                           check_deadline=deadline)
                     report = policy.apply_review(report, review)
                     report["review"] = review
                 ledger.record_check(task, provider.NAME, report)

@@ -129,6 +129,57 @@ class SuccessiveReviewTests(unittest.TestCase):
         failed = fixture.payload("verify", "--json", "--risk", "logic", status=1, env_extra={"FAIL_WITNESS": "yes"})
         self.assertEqual(next(row["status"] for row in failed["checks"] if row["id"] == "unit"), "fail")
 
+    def test_a_cached_witness_uses_the_project_timeout_independently_of_the_reviewer(self):
+        fixture, source, _, _, _ = self.checkout("claude")
+        file = fixture.root / source
+        code = file.read_text().replace("    return 2", "    time.sleep(float(os.environ.get('SLOW_REPLAY', 0)))\n    return 2")
+        write_file(file, code.replace("return 2", "return 1") + "import time\n")
+        fixture.policy["checks"][0]["timeout"] = 6
+        fixture.commit_policy()
+        fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+        write_file(file, code + "import time\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed function", cwd=fixture.root)
+        self.review(fixture)
+        replay = fixture.payload("review", "--incremental", "--timeout", "2", "--base", fixture.review_base, "--json",
+                                 input="Make quantity return two", env_extra={"SLOW_REPLAY": "2.3"})
+        self.assertEqual(replay["comparison"]["witness_checks"], {"unit": "replayed"})
+        self.assertEqual(replay["mode"], "delta")
+        cached = fixture.payload("verify", "--base", fixture.review_base, "--json")
+        self.assertTrue(next(row["cached"] for row in cached["checks"] if row["id"] == "unit"))
+
+        # The total run budget is separate. Both fake agent calls fit, but a
+        # complete project replay does not; the cached gate remains valid.
+        limited = fixture.payload("run", "--kind", "logic", "--incremental-review", "--budget", "8",
+                                  "--base", fixture.review_base, "--brief", "-", "--json",
+                                  input="Make quantity return two", env_extra={
+                                      "ORQUESTA_TEST_EDIT": "code.py", "ORQUESTA_TEST_FIXED": "code.py"})
+        self.assertEqual(limited["status"], "accepted")
+        report = limited["verification"]
+        self.assertTrue(next(row["cached"] for row in report["checks"] if row["id"] == "unit"))
+        self.assertEqual(report["review"]["mode"], "full")
+        comparison = report["review"]["comparison"]
+        self.assertEqual((comparison["reason"], comparison["witness_checks"]),
+                         ("witness-insufficient-budget", {"unit": "insufficient-budget"}))
+
+    def test_optional_replay_without_a_project_exit_status_keeps_the_real_cached_pass(self):
+        fixture, source, _, _, _ = self.checkout("claude")
+        file = fixture.root / source
+        code = file.read_text().replace("    return 2", "    time.sleep(float(os.environ.get('SLOW_REPLAY', 0)))\n    return 2")
+        write_file(file, code.replace("return 2", "return 1") + "import time\n")
+        fixture.policy["checks"][0]["timeout"] = 1
+        fixture.commit_policy()
+        fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+        write_file(file, code + "import time\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed function", cwd=fixture.root)
+        self.review(fixture)
+        replay = self.review(fixture, env_extra={"SLOW_REPLAY":"3"})
+        self.assertEqual((replay["mode"], replay["comparison"]["reason"]), ("full", "witness-replay-unavailable"))
+        self.assertEqual(replay["comparison"]["witness_checks"], {"unit": "replay-unavailable"})
+        cached = fixture.payload("verify", "--base", fixture.review_base, "--json", env_extra={"SLOW_REPLAY":"3"})
+        self.assertTrue(next(row["cached"] for row in cached["checks"] if row["id"] == "unit"))
+
     def test_successful_replay_that_edits_the_tree_stops_before_the_provider(self):
         fixture, _, caller, _, _ = self.checkout("claude")
         previous = self.review(fixture)
@@ -402,6 +453,42 @@ class SuccessiveReviewTests(unittest.TestCase):
         review = self.review(fixture)
         self.assertEqual(log.read_text().splitlines(), ["other", "declared"] * 2)
         self.assertEqual((review["mode"], review["comparison"]["reason"]), ("full", "unverified-source-witness"))
+
+    def test_python_consumer_resolves_from_the_repository_or_its_explicit_package(self):
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                fixture, source, caller, test, _ = self.checkout("claude")
+                package = fixture.root / "pkg"
+                write_file(package / "__init__.py", "")
+                for path in (source, caller, test):
+                    (fixture.root / path).rename(package / path)
+                write_file(fixture.root / source, "def quantity(): return 77\n")
+                if relative:
+                    write_file(package / caller, "from .quantity import quantity\nvalue = quantity()\n")
+                file = package / source
+                current = file.read_text()
+                write_file(file, current.replace("return 2", "return 1"))
+                fixture.policy["checks"][0]["cwd"] = "pkg"
+                fixture.commit_policy()
+                fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+                write_file(file, current)
+                fixture.git("add", "-A", cwd=fixture.root)
+                fixture.git("commit", "-qm", "Nested quantity now returns two", cwd=fixture.root)
+                script = Path(fixture.bin) / "claude.py"
+                body = script.read_text()
+                for path in (source, caller, test):
+                    body = body.replace("'path': " + repr(path), "'path': " + repr("pkg/" + path))
+                write_file(script, body)
+                from_repo = subprocess.check_output([sys.executable, "-B", "-c", "import pkg.invoice; print(pkg.invoice.value)"],
+                                                    cwd=fixture.root, text=True)
+                self.assertEqual(int(from_repo), 2 if relative else 77)
+                seed = self.review(fixture)
+                self.assertEqual(seed["test_executions"]["unit"]["called_sources"],
+                                 [{"symbol": "quantity", "path": "pkg/quantity.py", "line": 1}])
+                self.edit_test_example(fixture, "pkg/" + test)
+                replay = self.review(fixture)
+                self.assertEqual((replay["mode"], replay["comparison"]["reason"]),
+                                 ("delta", "validated-delta") if relative else ("full", "unverified-consumer"))
 
     def test_unrelated_homonym_cannot_supply_an_executed_source_or_consumer(self):
         for provider in ("claude", "codex"):

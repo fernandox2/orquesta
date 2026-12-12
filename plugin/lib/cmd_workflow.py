@@ -243,7 +243,7 @@ def review_command(args, root, repo, base, data, attached):
             state = "failed" if report["status"] == "fail" else "pending"
             raise policy.WorkflowError(f"Checks {state} before review: {', '.join(blocked)}")
         cached = {entry["id"] for entry in report["checks"] if entry.get("cached")}
-        witness_seconds = sum(min(entry.get("timeout", 300), args.timeout) for entry in data.get("checks", [])
+        witness_seconds = sum(policy.test_replay_timeout(entry) for entry in data.get("checks", [])
                               if args.incremental and not args.full and entry["id"] in cached)
         with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + witness_seconds + 60):
             receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,

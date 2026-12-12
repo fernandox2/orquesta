@@ -595,6 +595,12 @@ _orquesta_test()
 """
 
 
+def test_replay_timeout(entry):
+    path = explicit_test_file(entry)
+    runs = 2 if path and path.endswith(".py") else 1
+    return runs * entry.get("timeout", 300)
+
+
 def run_test_check(root, entry, deadline=None):
     target = explicit_test_file(entry)
     # The project gate always runs verbatim, including on cache replay. An optional

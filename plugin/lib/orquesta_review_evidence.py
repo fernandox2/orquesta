@@ -158,7 +158,7 @@ def capture(root, current, data, brief, response, report, comparison=None):
                                  > len(entries))}
 
 
-def compare(root, current, data, brief, previous, report, time_left):
+def compare(root, current, data, brief, previous, report, deadline=None):
     if (previous.get("version") != 1 or previous.get("risk") not in ("logic", "critical")
             or previous.get("provider") not in ("claude", "codex")
             or previous.get("base") != current["base"] or not previous.get("session")
@@ -220,14 +220,21 @@ def compare(root, current, data, brief, previous, report, time_left):
             reported_name = observed.get("executed_test_name")
             calls = observed.get("observed_calls", [])
         else:
-            code, detail, _, executed, reported_name, calls = policy.run_test_check(
-                root, configured[name], deadline=time.monotonic() + time_left())
+            # The per-agent timeout is separate from project checks. With an
+            # explicit total budget, leave an optional replay out if it cannot
+            # run under its own complete policy timeout.
+            if deadline is not None and deadline - time.monotonic() < policy.test_replay_timeout(configured[name]):
+                witnesses[name] = "insufficient-budget"
+                continue
+            code, detail, _, executed, reported_name, calls = policy.run_test_check(root, configured[name], deadline)
+            if not policy.verification_state_matches(root, data, current, report["head"]):
+                raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
+            if code is None or code < 0:
+                witnesses[name] = "replay-unavailable"
+                continue
             if code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
-            if not policy.verification_state_matches(root, data, current, report["head"]):
-                policy.invalidate_cached_check(root, name, current["fingerprint"])
-                raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"
         if not isinstance(executed, str) or not executed:
             continue
@@ -633,7 +640,52 @@ def verified_test_targets(root, check, path, source, calls):
     return [{"path": target, "symbol": helper[1], "line": line}] if line else []
 
 
-def verified_consumer(root, link, source):
+def unambiguous_python_module(root, path):
+    file = root / path
+    directory = file.with_suffix("")
+    if directory.exists() or directory.is_symlink():
+        return False
+    # Native and bytecode siblings can shadow a .py file under other launchers.
+    try:
+        return not any(candidate.suffix.lower() in (".pyc", ".pyd", ".so", ".dylib")
+                       for candidate in directory.parent.glob(directory.name + ".*"))
+    except OSError:
+        return False
+
+
+def python_consumer_binding(root, consumer, source, cwd, imp):
+    caller = Path(consumer).parent
+    module = Path(source)
+    if not imp.module or not imp.module.isidentifier() or imp.module != module.stem:
+        return False
+    if not unambiguous_python_module(root, module):
+        return False
+    if imp.level == 0:
+        # A bare import is absolute, even inside a package. Under a nested
+        # check cwd, importing the consumer from the repo can select a homonym.
+        return caller == module.parent == Path(cwd) == Path(".")
+    if imp.level != 1 or caller == Path(".") or caller != module.parent:
+        return False
+    # Only a regular package with a stable local search path can establish
+    # a sibling binding statically. Namespace packages and path hooks reopen the PR.
+    for package in (caller, *caller.parents):
+        if package == Path("."):
+            break
+        directory = root / package
+        init = read_source(root, (package / "__init__.py").as_posix(), MAX_TEST_BYTES)
+        if (not package.name.isidentifier() or directory.with_suffix(".py").exists() or init is None):
+            return False
+        try:
+            nodes = ast.parse(init).body
+        except (ValueError, SyntaxError, RecursionError):
+            return False
+        if nodes and not (len(nodes) == 1 and isinstance(nodes[0], ast.Expr)
+                          and isinstance(nodes[0].value, ast.Constant) and isinstance(nodes[0].value.value, str)):
+            return False
+    return True
+
+
+def verified_consumer(root, link, source, cwd):
     # Establish only a static direct call. A consumer need not be executed by the
     # test. Unknown binding scopes and dynamic, package or aliased imports get full review.
     path, symbol = link["path"], source["symbol"]
@@ -641,8 +693,6 @@ def verified_consumer(root, link, source):
     if not text or link.get("symbol") != symbol or path == source["path"]:
         return False
     if path.endswith(".py") and source["path"].endswith(".py"):
-        if Path(path).parent != Path(source["path"]).parent:
-            return False
         try:
             tree = ast.parse(text)
         except (ValueError, SyntaxError, RecursionError):
@@ -650,7 +700,7 @@ def verified_consumer(root, link, source):
         if len(tree.body) != 2:
             return False
         imp, statement = tree.body
-        if (not isinstance(imp, ast.ImportFrom) or imp.level or imp.module != Path(source["path"]).stem
+        if (not isinstance(imp, ast.ImportFrom) or not python_consumer_binding(root, path, source["path"], cwd, imp)
                 or len(imp.names) != 1 or imp.names[0].name != symbol or imp.names[0].asname):
             return False
         if (not isinstance(statement, ast.Assign) or len(statement.targets) != 1
@@ -719,7 +769,10 @@ def delta_context(root, current, data, previous, comparison, report):
     # consumer changes, imports, fixtures and previously unseen paths need the full PR.
     links = {}
     for item in comparison["claims"]:
-        if comparison["witness_checks"].get(item.get("check")) not in ("passed", "replayed"):
+        state = comparison["witness_checks"].get(item.get("check"))
+        if state in ("insufficient-budget", "replay-unavailable"):
+            return None, "witness-" + state
+        if state not in ("passed", "replayed"):
             return None, "missing-witness"
         if {link["role"] for link in item["dependencies"]} != set(ROLES):
             return None, "unknown-dependencies"
@@ -777,7 +830,8 @@ def delta_context(root, current, data, previous, comparison, report):
         target = {key: sources[0].get(key) for key in ("path", "symbol", "line")}
         if target not in original[item["check"]]["called_sources"]:
             return None, "unverified-source-witness"
-        if any(not verified_consumer(root, link, target) for link in item["dependencies"] if link["role"] == "consumer"):
+        cwd = original[item["check"]]["cwd"]
+        if any(not verified_consumer(root, link, target, cwd) for link in item["dependencies"] if link["role"] == "consumer"):
             return None, "unverified-consumer"
     status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
     if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):
