@@ -146,7 +146,8 @@ def action_job(pr_url, link_url):
 def jobs_for_run(host, repo, run, head, scope):
     try:
         pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
-                             f"repos/{repo}/actions/runs/{run}/jobs?filter={scope}&per_page=100"])
+                             "--method", "GET", f"repos/{repo}/actions/runs/{run}/jobs",
+                             "-f", f"filter={scope}", "-F", "per_page=100"])
     except (GhAusente, GhFalla) as error:
         raise JobsUnavailable(str(error)) from error
     try:
@@ -316,7 +317,8 @@ def complete_rollup(raw, head, url):
           } } }
         }"""
         pages = ejecutar_gh(["api", "graphql", "--hostname", parsed.hostname, "--paginate", "--slurp", "-f",
-                             "query=" + query, "-f", "owner=" + project[1], "-f", "repo=" + project[2], "-f", "oid=" + head])
+                             "query=" + " ".join(query.split()), "-f", "owner=" + project[1],
+                             "-f", "repo=" + project[2], "-f", "oid=" + head])
         try:
             raw = [check for page in pages for check in
                    page["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"]]

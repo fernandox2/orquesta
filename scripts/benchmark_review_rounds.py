@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -646,9 +647,12 @@ def main():
                 provider, _ = attempts_for(args.launcher, Path(folder), {**env, "ORQUESTA_DATA": folder}, None)
                 if provider != args.provider:
                     raise ValueError(f"Launcher metrics identify {provider!r}, expected {args.provider}")
+            executable = shutil.which(args.provider, path=env["PATH"])
+            if not executable:
+                raise ValueError(f"Could not find the {args.provider} CLI")
             provenance.update(revision=git(env, ROOT, "rev-parse", "HEAD"), model=args.model,
                               launcher_sha256=hashlib.sha256(args.launcher.read_bytes()).hexdigest(),
-                              cli_version=subprocess.run([args.provider, "--version"], env=env, check=True,
+                              cli_version=subprocess.run([executable, "--version"], env=env, check=True,
                                                          capture_output=True, encoding="utf-8", timeout=15).stdout.strip(),
                               timeout_seconds=args.timeout)
             review_runtime.bind_package(provenance, package_dir, args.provider, ROOT, at_collection=True)

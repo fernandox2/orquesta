@@ -956,6 +956,9 @@ class FollowTests(OrquestaTestCase):
         self.assertEqual(self.cli("follow", "7", "--until", "merge", "--once")["decision"], "waiting-merge")
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED", pages=[]))
         self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "waiting-approval")
+        queries = [arg for call in self.fake_calls("gh") for arg in call["argv"] if arg.startswith("query=")]
+        self.assertTrue(queries)
+        self.assertTrue(all(len(query.splitlines()) == 1 for query in queries))
 
     def test_pagination_reads_the_same_head_before_marking_checks_complete(self):
         raw = observation()
@@ -975,6 +978,7 @@ class FollowTests(OrquestaTestCase):
         self.assertEqual(result["decision"], "failed")
         query = next(arg for call in self.fake_calls("gh") for arg in call["argv"] if arg.startswith("query="))
         self.assertIn("completedAt", query)
+        self.assertEqual(len(query.splitlines()), 1)
 
     def test_terminal_pr_supersedes_cached_open_when_actions_history_is_forbidden(self):
         self.fake("gh", """
@@ -1015,7 +1019,7 @@ class FollowTests(OrquestaTestCase):
             data = json.load(open(os.environ["TEST_PR_STATE"]))
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps(data))
-            elif ARGV[0] == "api" and any("/runs/42/jobs?filter=" in arg for arg in ARGV):
+            elif ARGV[0] == "api" and any(arg.endswith("/runs/42/jobs") for arg in ARGV):
                 if data["latest"] == "forbidden":
                     print("HTTP 403: Actions jobs are unavailable", file=sys.stderr)
                     sys.exit(1)
@@ -1082,7 +1086,7 @@ class FollowTests(OrquestaTestCase):
             elif ARGV[:2] == ["api", "graphql"] and data.get("check_pages") == "forbidden":
                 print("HTTP 403: cannot read later check pages", file=sys.stderr)
                 sys.exit(1)
-            elif ARGV[0] == "api" and any("/jobs?filter=" in arg for arg in ARGV):
+            elif ARGV[0] == "api" and any(arg.endswith("/jobs") for arg in ARGV):
                 key = "all_jobs" if any("filter=all" in arg for arg in ARGV) else "latest_jobs"
                 jobs = data[key]
                 if jobs == "forbidden":

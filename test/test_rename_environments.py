@@ -33,7 +33,7 @@ class RenameEnvironmentTests(OrquestaTestCase):
         policy_file = {"version": 1, "checks": [{"id": "unit", "paths": ["**"], "command": command}]}
         (self.repo / ".orquesta.json").write_text(json.dumps(policy_file))
         source = self.repo / "model.mts"
-        source.write_text("export const total = 7;\n")
+        source.write_bytes(b"export const total = 7;\n")
         self.git("add", "-A", cwd=self.repo)
         self.git("commit", "-qm", "Commit the required Node check", cwd=self.repo)
         package = self.repo / "node_modules/contract"

@@ -23,8 +23,10 @@ from pathlib import Path
 import uuid
 
 brief = sys.stdin.read()
-prompt_option = "--system-prompt" if "--system-prompt" in ARGV else "--append-system-prompt"
+prompt_option = next(arg for arg in ARGV if arg.startswith(("--system-prompt", "--append-system-prompt")))
 role = ARGV[ARGV.index(prompt_option) + 1]
+if prompt_option.endswith("-file"):
+    role = Path(role).read_text(encoding="utf-8")
 usage = {"input_tokens": 70, "cache_read_input_tokens": 20,
          "cache_creation_input_tokens": 5, "output_tokens": 15}
 model = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "current"
@@ -34,7 +36,7 @@ if os.environ.get("ORQUESTA_TEST_RETIRED") == model:
     sys.exit(1)
 if os.environ.get("ORQUESTA_TEST_BRIEFS"):
     if "Independently review" in role:
-        label = "review-compact" if "--system-prompt" in ARGV else "review"
+        label = "review-compact" if prompt_option.startswith("--system-prompt") else "review"
     elif "Implement" in role:
         label = "retry" if "Fix the current diff" in brief else "implement"
     else:
@@ -441,7 +443,7 @@ class WorkflowTests(OrquestaTestCase):
                 receipt = self.payload("review", "--json", "--brief", "-", input="Raise the answer")
                 self.assertEqual((receipt["mode"], receipt["reason"]), ("full", reason))
                 new, = self.fake_calls("claude")[before:]
-                self.assertNotIn("--system-prompt", new["argv"])
+                self.assertFalse(any(arg.startswith("--system-prompt") for arg in new["argv"]))
                 outcomes.append([f"full:{reason}"])
         self.assertEqual(self.review_outcomes(), outcomes)
 
@@ -1088,7 +1090,7 @@ class WorkflowTests(OrquestaTestCase):
         self.assertTrue(next(i for i in verified["checks"] if i["id"] == "unit")["cached"])
         self.assertEqual(calls.read_text(), "xx")
         # On upgrade, an open native turn can retain a proof written before benchmarks had generations.
-        with sqlite3.connect(str(Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3")) as db:
+        with closing(sqlite3.connect(str(Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"))) as db, db:
             db.execute("UPDATE task_verifications SET generations=? WHERE task=?",
                        (json.dumps({"unit": verified["check_generations"]["unit"]}), task))
         write_file(value, "15")
@@ -1105,7 +1107,7 @@ class WorkflowTests(OrquestaTestCase):
         # Existing installations can still have the original proof table without a risk column.
         dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
         dbfile.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(dbfile)) as db:
+        with closing(sqlite3.connect(str(dbfile))) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS task_verifications(task TEXT PRIMARY KEY, head TEXT, generations TEXT)")
         self.policy["mechanical_paths"] = ["code.py"]
         self.policy["checks"].append({"id": "critical-unit", "minimum_risk": "critical", "paths": ["code.py"],
@@ -1138,13 +1140,13 @@ class WorkflowTests(OrquestaTestCase):
                 verified = self.payload("verify", "--task", task, "--json")
                 self.assertEqual(verified["risk"], initial)
                 if missing == "risk":
-                    with sqlite3.connect(str(dbfile)) as db:
+                    with closing(sqlite3.connect(str(dbfile))) as db, db:
                         db.execute("UPDATE task_verifications SET risk=NULL WHERE task=?", (task,))
                 elif missing:
                     generations = verified["check_generations"]
                     key = f"review:{task}:{verified['fingerprint']}" if missing == "review" else missing
                     del generations[key]
-                    with sqlite3.connect(str(dbfile)) as db:
+                    with closing(sqlite3.connect(str(dbfile))) as db, db:
                         db.execute("UPDATE task_verifications SET generations=? WHERE task=?", (json.dumps(generations), task))
                 self.payload(*route, destination, "--json")
                 self.call("track", "stop", input=event)

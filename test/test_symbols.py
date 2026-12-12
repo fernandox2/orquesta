@@ -90,7 +90,7 @@ class SymbolTests(OrquestaTestCase):
             args.apply = True
             self.assertEqual(cmd_symbols.analyze("rename", args)["status"], "applied")
         self.assertEqual(source.read_bytes(), b"// comment\r\nconst brandNew = 1;")
-        self.assertEqual(call.read_text(), "const text = '🚢'; brandNew();\n")
+        self.assertEqual(call.read_bytes(), "const text = '🚢'; brandNew();\n".encode("utf-8"))
 
     def interrupted(self):
         first, second = self.repo / "a.ts", self.repo / "b.ts"

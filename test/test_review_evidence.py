@@ -42,7 +42,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.skipTest("TypeScript test witnesses require Node.js 22.18+")
             original = (
                 'export function quantity() { return 1 }\nimport { appendFileSync } from "node:fs";\n'
-                f'appendFileSync({json.dumps(str(counter))}, "x");\n'
+                f'appendFileSync({json.dumps(counter.as_posix())}, "x");\n'
             )
         usage = "from quantity import quantity\nvalue = quantity()\n" if python else (
             'import { quantity } from "./quantity.ts";\nexport const value = quantity();\n'
@@ -418,7 +418,7 @@ class SuccessiveReviewTests(unittest.TestCase):
             # class and method name. The original method must never receive credit.
             shadow = root / "shadows"
             other = Path(fixture.tmp) / "shadow"
-            write_file(shadow / "test_unit.py", expected.read_text().replace(str(marker), str(other)))
+            write_file(shadow / "test_unit.py", expected.read_text().replace(repr(str(marker)), repr(str(other))))
             write_file(expected.parent / "__init__.py", f"__path__ = [{str(shadow)!r}]\n")
             marker.unlink()
             code, _, _, target, name, _ = evidence.policy.run_test_check(root, check)
@@ -641,7 +641,7 @@ class SuccessiveReviewTests(unittest.TestCase):
             with self.subTest(provider=provider):
                 fixture, source, _, test, _ = self.checkout(provider)
                 marker = "# retained implementation" if provider == "claude" else "// retained implementation"
-                with (fixture.root / source).open("a") as stream:
+                with (fixture.root / source).open("a", encoding="utf-8", newline="\n") as stream:
                     stream.write("\n" + "\n".join(f"{marker} {i}" for i in range(250)) + "\n")
                 fixture.git("add", "-A", cwd=fixture.root)
                 fixture.git("commit", "-qm", "Reviewed change", cwd=fixture.root)

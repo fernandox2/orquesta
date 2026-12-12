@@ -1269,7 +1269,10 @@ def engine_report(root, request, python):
         interpreter = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         command = [str(interpreter) if interpreter.is_file() else sys.executable, "-B", __file__, "--rope"]
     else:
-        command = ["node", str(Path(__file__).with_name("orquesta_typescript.cjs"))]
+        node = shutil.which("node")
+        if not node:
+            raise policy.WorkflowError("Could not run the symbol engine: Node.js is missing from PATH.")
+        command = [node, str(Path(__file__).with_name("orquesta_typescript.cjs"))]
     try:
         run = subprocess.run(command, cwd=root, input=json.dumps(request), capture_output=True,
                              encoding="utf-8", errors="replace", timeout=90)

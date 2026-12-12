@@ -84,7 +84,8 @@ def head_review(url, head, aggregate):
       } }
     }"""
     pages = ejecutar_gh(["api", "graphql", "--hostname", parsed.hostname, "--paginate", "--slurp",
-                         "-f", "query=" + query, "-f", "owner=" + owner, "-f", "repo=" + repo, "-F", "number=" + number])
+                         "-f", "query=" + " ".join(query.split()), "-f", "owner=" + owner,
+                         "-f", "repo=" + repo, "-F", "number=" + number])
     if not isinstance(pages, list) or not pages:
         raise ValueError("missing review pages")
     seen, cursors, opinions = set(), set(), {}

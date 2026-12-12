@@ -28,7 +28,7 @@ class RenameVerificationTests(OrquestaTestCase):
     def write(self, name, contents):
         path = self.repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(textwrap.dedent(contents).lstrip("\n"), encoding="utf-8")
+        path.write_bytes(textwrap.dedent(contents).lstrip("\n").encode("utf-8"))
 
     def rename(self, location, *flags, expected=0):
         result = self.run_orquesta("rename", location, "--to", "quantity", "--json", *flags, cwd=self.repo)
@@ -123,6 +123,27 @@ class RenameVerificationTests(OrquestaTestCase):
             verification.rehearse(self.repo, [(name, original, changed, mode)])
         self.assertEqual(caught.exception.checks[0]["id"], "git-diff")
         self.assertEqual((self.repo / name).read_bytes(), original)
+
+    def test_private_checkout_preserves_git_line_endings_and_whitespace_checks(self):
+        self.git("config", "core.autocrlf", "true", cwd=self.repo)
+        edits = self.candidate_check(["git", "diff", "--check"])
+        rules = self.repo / ".orquesta.json"
+        rules.write_bytes(rules.read_bytes() + b"\r\n")
+        self.git("add", "--", rules.name, cwd=self.repo)
+        self.git("commit", "-qm", "Commit the normalized policy", cwd=self.repo)
+        source = self.repo / "model.py"
+        name, before, after, mode = edits[0]
+        before = before.replace(b"\n", b"\r\n")
+        after = after.replace(b"\n", b"\r\n")
+        source.write_bytes(before)
+        report, current = verification.rehearse(self.repo, [(name, before, after, mode)])
+        self.assertEqual(report["checks"][0]["status"], "pass")
+        current()
+        with self.assertRaisesRegex(verification.CheckFailure, "trailing whitespace"):
+            verification.rehearse(self.repo, [(name, before, after.replace(b"\r\n", b" \r\n"), mode)])
+        self.git("config", "core.autocrlf", "false", cwd=self.repo)
+        with self.assertRaisesRegex(policy.WorkflowError, "inputs changed"):
+            current()
 
     def test_local_format_check_cannot_replace_a_detected_suite(self):
         self.write("model.py", "def total(): return 7\n")

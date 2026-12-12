@@ -118,7 +118,7 @@ class WaitCiTests(OrquestaTestCase):
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps({{"headRefOid":"abcdef", "url":"https://github.com/test/repo/pull/7",
                     "statusCheckRollup":[{{"name":"unit","conclusion":"FAILURE","detailsUrl":{link!r}}}]}}))
-            elif ARGV[0] == "api" and any("/runs/12/jobs?filter=" in a for a in ARGV):
+            elif ARGV[0] == "api" and any(a.endswith("/runs/12/jobs") for a in ARGV):
                 print(json.dumps([dict(total_count=1,jobs=[dict(head_sha="abcdef",run_id=12,id=23,name="unit")])]))
             elif ARGV[0] == "api":
                 print(json.dumps({{"head_sha":os.getenv("TEST_JOB_SHA","abcdef"),"run_id":12,
@@ -202,7 +202,7 @@ class WaitCiTests(OrquestaTestCase):
                     snap["statusCheckRollup"] = [dict(r, conclusion="SUCCESS") for r in snap["statusCheckRollup"]]
                     snap["statusCheckRollup"].append({lint!r})
                 print(json.dumps(snap))
-            elif ARGV[0] == "api" and any("/runs/17/jobs?filter=" in v for v in ARGV):
+            elif ARGV[0] == "api" and any(v.endswith("/runs/17/jobs") for v in ARGV):
                 history = any("filter=all" in v for v in ARGV)
                 all_jobs = {jobs!r}
                 current = all_jobs[:1]
@@ -218,6 +218,11 @@ class WaitCiTests(OrquestaTestCase):
                 print(json.dumps([dict(total_count=len(current), jobs=current)]))
             """)
         self.assertEqual(self.wait_ci("--diagnose", minutes="0").returncode, 0)
+        job_queries = [call["argv"] for call in self.fake_calls("gh") if "filter=latest" in call["argv"]]
+        self.assertTrue(job_queries)
+        for args in job_queries:
+            self.assertEqual(args[args.index("--method") + 1], "GET")
+            self.assertIn("per_page=100", args)
         repository = Path(self.tmp) / "retry-worktree"
         self.git_repo(str(repository), remote=False)
         result = self.run_orquesta("follow", "7", "--once", "--json", cwd=repository)

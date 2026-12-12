@@ -53,6 +53,13 @@ def _version(root, name):
     return stat.S_IMODE(mode), _digest(path)
 
 
+def _matches_json_blob(path, blob):
+    if blob is None or not path.is_file() or path.is_symlink():
+        return False
+    # A Git text checkout can use CRLF even when the committed JSON uses LF.
+    return path.read_bytes().replace(b"\r\n", b"\n") == blob.replace(b"\r\n", b"\n")
+
+
 def _commands(root, paths):
     name = policy.POLICY_FILE
     base = policy.base_commit(root)
@@ -60,7 +67,7 @@ def _commands(root, paths):
     working = root / name
     local = policy.local_policy_path(root)
     if committed is not None or working.exists():
-        if working.is_symlink() or not working.is_file() or working.read_bytes() != committed:
+        if not _matches_json_blob(working, committed):
             raise policy.WorkflowError(f"The working check policy {name} must match the trusted Git base to verify a rename.")
         data, source = policy.parse_policy(committed, name), "base"
     elif local.exists():
@@ -102,7 +109,7 @@ def _commands(root, paths):
             directory = directory.parent
             manifest = directory / "package.json"
         approved = policy.git(root, "show", f"{base}:{manifest.relative_to(root).as_posix()}", required=False)
-        if approved is None or not manifest.is_file() or manifest.read_bytes() != approved:
+        if not _matches_json_blob(manifest, approved):
             raise policy.WorkflowError("The package scripts for isolated checks must match the trusted Git base.")
     return commands, benchmarks, source, base
 
@@ -134,6 +141,18 @@ def _git(root, env, *args, raw=None):
         detail = proc.stderr.decode("utf-8", "replace").strip()[-500:]
         raise policy.WorkflowError(f"Cannot prepare the private Git checkout: {detail}")
     return proc.stdout
+
+
+def _line_endings(root):
+    return {key: value for key in ("core.autocrlf", "core.eol")
+            if (value := policy.git_text(root, "config", "--get", key, required=False)) is not None}
+
+
+def _init_checkout(checkout, env, revision, line_endings):
+    algorithm = ["--object-format=sha256"] if len(revision) == 64 else []
+    _git(checkout, env, "init", "-q", "--template=", *algorithm)
+    for key, value in line_endings.items():
+        _git(checkout, env, "config", "--local", "--", key, value)
 
 
 def _dependency_dirs(root, visible, commands):
@@ -379,15 +398,14 @@ def _missing_test_evidence(command, output):
     return bool(re.search(r"(?im)^(?:Ran 0 tests? in |No test files found)", output))
 
 
-def _benchmarks(root, checkout, home, base, entries, directories, candidate, env, results):
+def _benchmarks(root, checkout, home, base, entries, directories, candidate, env, results, line_endings):
     if not entries:
         return
     before, baseline_home = checkout.parent / "baseline", home.parent / "baseline-home"
     before.mkdir()
     baseline_home.mkdir()
     baseline_env = _environment(root, baseline_home)
-    algorithm = ["--object-format=sha256"] if len(base) == 64 else []
-    _git(before, baseline_env, "init", "-q", "--template=", *algorithm)
+    _init_checkout(before, baseline_env, base, line_endings)
     _git(before, baseline_env, "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags",
          "--no-write-fetch-head", "--", str(checkout), base)
     _git(before, baseline_env, "checkout", "-q", "--detach", base)
@@ -433,6 +451,7 @@ def rehearse(root, edits, configuration=None):
     root = root.resolve()
     paths = {path for path, _, _, _ in edits}
     head, staged, index = _git_state(root)
+    line_endings = _line_endings(root)
     commands, benchmarks, source, base = _commands(root, paths)
     required = commands + benchmarks
     visible = _visible(root)
@@ -459,8 +478,7 @@ def rehearse(root, edits, configuration=None):
         checkout.mkdir()
         home.mkdir()
         env = _environment(root, home)
-        algorithm = ["--object-format=sha256"] if len(head) == 64 else []
-        _git(checkout, env, "init", "-q", "--template=", *algorithm)
+        _init_checkout(checkout, env, head, line_endings)
         _git(checkout, env, "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", str(root), head)
         _git(checkout, env, "update-ref", "--no-deref", "HEAD", head)
         _git(checkout, env, "read-tree", head)
@@ -512,7 +530,7 @@ def rehearse(root, edits, configuration=None):
                 result["status"] = "fail"
                 raise CheckFailure(f"Rename check {entry['id']} modified a candidate input.", results)
 
-        _benchmarks(root, checkout, home, base, benchmarks, directories, candidate, env, results)
+        _benchmarks(root, checkout, home, base, benchmarks, directories, candidate, env, results, line_endings)
 
     def still_current():
         # Hash large installations first. Check paths, HEAD and index last so
@@ -522,7 +540,8 @@ def rehearse(root, edits, configuration=None):
                 or any(_version(root, name) != value for name, value in unchanged.items())
                 or _commands(root, paths) != (commands, benchmarks, source, base)
                 or _dependency_dirs(root, names, required) != directories
-                or _visible(root) != visible or _git_state(root) != (head, staged, index)):
+                or _visible(root) != visible or _line_endings(root) != line_endings
+                or _git_state(root) != (head, staged, index)):
             raise policy.WorkflowError("Project inputs changed after the isolated rename checks. Run the command again.")
 
     return {"status": "pass", "scope": "candidate", "policy_source": source, "head": head, "base": base, "git_diff": "pass",
