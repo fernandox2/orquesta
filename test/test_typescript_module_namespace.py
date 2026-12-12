@@ -17,11 +17,12 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         (self.repo / ".gitignore").write_text("node_modules/\n")
         self.compiler = Path(shutil.copytree(library, self.repo / "node_modules/typescript")) / "bin/tsc"
 
-    def run_consumer(self, native_module=None):
+    def run_consumer(self, native_module=None, target="ES2022"):
         output = Path(self.tmp, "built")
         js_options = ["--allowJs"] if not native_module else ["--noImplicitAny", "false"]
-        compiled = subprocess.run(["node", str(self.compiler), "--module", "NodeNext", "--target", "ES2022",
-                                   "--skipLibCheck", *js_options, "--outDir", str(output), "consumer.mts"],
+        entry = ["--project", "tsconfig.json"] if (self.repo / "tsconfig.json").exists() else ["consumer.mts"]
+        compiled = subprocess.run(["node", str(self.compiler), "--module", "NodeNext", "--target", target,
+                                   "--skipLibCheck", *js_options, "--outDir", str(output), *entry],
                                   cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         if native_module:
@@ -323,3 +324,128 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("stack frame", result.stderr)
                 self.assertIn("function price", source.read_text())
+
+    def test_edited_caller_source_observed_directly_or_through_aliases(self):
+        declaration = "export function price(n: number) { return n + 1; }\n"
+        cases = [
+            ("direct", "export function render() { return price(5); }", 'render.toString()'),
+            ("intrinsic", "export const render = () => { return price(5); };", 'Function.prototype.toString.call(render)'),
+            ("escape", "export function render() { return price(5); }", 'inspectSource(render)'),
+            ("outer", "export function render() { function inner() { return price(5); } return inner(); }", 'String(render)'),
+            ("class", "export class render { amount() { return price(5); } }", 'String(render)'),
+        ]
+        source = self.repo / "pricing.mts"
+        for case, caller, observation in cases:
+            with self.subTest(case=case):
+                original = declaration + caller + "\n"
+                source.write_text(original)
+                (self.repo / "barrel.mts").write_text('export {render as published} from "./pricing.mjs";\n')
+                (self.repo / "consumer.mts").write_text(
+                    'import {published as render} from "./barrel.mjs";\n'
+                    'function inspectSource(value: unknown) { return String(value); }\n'
+                    'if (!(' + observation + ').includes("return pr")) throw Error("changed");\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                source.write_text(original.replace("price", "subtotal"))
+                self.assertIn("changed", self.run_consumer().stderr)
+                source.write_text(original)
+                args = ["rename", "pricing.mts:1:17", "--to", "subtotal"]
+                preview = self.run_orquesta(*args, "--json", cwd=self.repo)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertIn("enclosing callable", " ".join(json.loads(preview.stdout)["warnings"]))
+                result = self.run_orquesta(*args, "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(source.read_text(), original)
+
+    def test_direct_numeric_callers_and_unrelated_source_observation(self):
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price(n: number) { return n ** 2; }\n"
+                          "export function render() { return price(5); }\n")
+        (self.repo / "consumer.mts").write_text(
+            'import {render} from "./pricing.mjs";\nfunction spare() {return 1;}\n'
+            'if (render() !== 25 || !spare.toString().includes("return")) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("return subtotal(5)", source.read_text())
+        self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_verified_number_and_bigint_arithmetic(self):
+        cases = [
+            ("()", "return 7n", "", "7n"),
+            ("()", "return 0n", "", "0n"),
+            ("(n: number)", "return n ** 2", "3 + 2", "25"),
+            ("(n: bigint)", "const squared = n ** 2n; return squared / 5n", "3n + 2n", "5n"),
+            ("(n: bigint)", "return n >> 1n", "0x10n", "8n"),
+        ]
+        for args, body, actual, expected in cases:
+            with self.subTest(body=body):
+                source = self.repo / "pricing.mts"
+                source.write_text("export function price" + args + " { " + body + "; }\n")
+                (self.repo / "consumer.mts").write_text(
+                    'import {price} from "./pricing.mjs";\nif (price(' + actual + ') !== ' + expected + ') throw Error();\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_throwing_bigint_operations_and_unbounded_inputs_require_preview(self):
+        cases = [
+            ("n + 1n", "4", True), ("1n / n", "0n", True), ("1n % n", "0n", True),
+            ("2n ** n", "-1n", True), ("+n", "3n", True), ("n >>> 1n", "2n", True),
+            ("2n ** n", "65536n", False),
+        ]
+        for expression, value, throws in cases:
+            with self.subTest(expression=expression, value=value):
+                (self.repo / "pricing.mts").write_text(
+                    '// @ts-ignore Exercise the actual runtime operation\nexport function price(n: any) { return ' +
+                    expression + '; }\n')
+                (self.repo / "consumer.mts").write_text(
+                    'import {price} from "./pricing.mjs";\nlet threw = false;\ntry { price(' + value +
+                    '); } catch (e) { threw = /\\bat price\\b/.test((e as Error).stack || ""); }\n'
+                    'if (threw !== ' + str(throws).lower() + ') throw Error("changed");\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                result = self.run_orquesta("rename", "pricing.mts:2:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stack frame", result.stderr)
+
+    def test_source_of_an_edited_commonjs_named_export_is_observable(self):
+        source = self.repo / "pricing.cjs"
+        original = "// @ts-check\nconst price = 7;\nfunction read() { return price + 1; }\nexports.read = read;\n"
+        source.write_text(original)
+        (self.repo / "consumer.mts").write_text(
+            'import {read as f} from "./pricing.cjs";\nif (!String(f).includes("return pr")) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        source.write_text(original.replace("price", "subtotal"))
+        self.assertIn("changed", self.run_consumer().stderr)
+        source.write_text(original)
+        result = self.run_orquesta("rename", "pricing.cjs:2:7", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enclosing callable", result.stderr)
+        self.assertEqual(source.read_text(), original)
+
+    def test_downlevel_exponent_can_call_user_math_pow(self):
+        (self.repo / "tsconfig.json").write_text('{"compilerOptions":{"target":"ES2015","module":"NodeNext"}}')
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price(n: number) { return n ** 2; }\n")
+        consumer = self.repo / "consumer.mts"
+        original = ('import {price as f} from "./pricing.mjs";\n'
+                    "let trace = ''; const pow = Math.pow; Math.pow = (n, e) => { "
+                    "trace = new Error().stack || ''; return pow(n, e); };\n"
+                    "if (f(5) !== 25 || !/\\bat price\\b/.test(trace)) throw Error('changed');\n")
+        consumer.write_text(original)
+        self.assertEqual(self.run_consumer(target="ES2015").returncode, 0)
+        result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stack frame", result.stderr)
+
+    def test_declared_number_and_bigint_inputs_match_the_observed_literal(self):
+        for kind, other in (("number", "5n"), ("bigint", "5")):
+            with self.subTest(kind=kind):
+                (self.repo / "pricing.mts").write_text("export function price(n: " + kind + ") { return n; }\n")
+                (self.repo / "consumer.mts").write_text(
+                    'import {price} from "./pricing.mjs";\n// @ts-ignore Existing call violates its declared contract\n'
+                    'if (price(' + other + ') !== ' + other + ') throw Error();\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stack frame", result.stderr)

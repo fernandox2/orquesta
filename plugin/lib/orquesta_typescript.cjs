@@ -173,7 +173,7 @@ function analyze(input) {
     // Prove the declaration form, not just the Language Service's display kind.
     // Only module-level ordinary functions and primitive constants have a
     // supported automatic edit. Named imports/reexports stay compiler-bound.
-    let lexicalKind, selectedFunction;
+    let lexicalKind, selectedFunction, selectedConstant;
     if (input.to && definitions.length === 1) {
       const definition = definitions[0];
       const file = program.getSourceFile(definition.fileName);
@@ -189,7 +189,10 @@ function analyze(input) {
             if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) selectedFunction = decl.initializer;
             if (ts.isStringLiteralLike(decl.initializer) || ts.isNumericLiteral(decl.initializer) ||
                 [ts.SyntaxKind.BigIntLiteral, ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword,
-                 ts.SyntaxKind.NullKeyword].includes(decl.initializer.kind)) lexicalKind = "constant";
+                 ts.SyntaxKind.NullKeyword].includes(decl.initializer.kind)) {
+              lexicalKind = "constant";
+              selectedConstant = decl.initializer;
+            }
           }
         }
       }
@@ -262,33 +265,75 @@ function analyze(input) {
     // name through a native stack, even in code with no literal "stack" or "Error".
     // Keep automatic function renames to primitive returns and number arithmetic.
     const syntax = ts.SyntaxKind;
-    const binaryArithmetic = new Set([syntax.PlusToken, syntax.MinusToken, syntax.AsteriskToken, syntax.SlashToken,
-      syntax.PercentToken, syntax.AmpersandToken, syntax.BarToken, syntax.CaretToken,
-      syntax.LessThanLessThanToken, syntax.GreaterThanGreaterThanToken, syntax.GreaterThanGreaterThanGreaterThanToken]);
-    function numberCalculation(node, isNumberBinding) {
-      if (ts.isNumericLiteral(node)) return true;
-      if (ts.isIdentifier(node)) return isNumberBinding(node);
-      if (ts.isParenthesizedExpression(node)) return numberCalculation(node.expression, isNumberBinding);
-      if (ts.isPrefixUnaryExpression(node)) return [syntax.PlusToken, syntax.MinusToken, syntax.TildeToken].includes(node.operator) &&
-        numberCalculation(node.operand, isNumberBinding);
-      return ts.isBinaryExpression(node) && binaryArithmetic.has(node.operatorToken.kind) &&
-        numberCalculation(node.left, isNumberBinding) && numberCalculation(node.right, isNumberBinding);
+    const emitTarget = ts.getEmitScriptTarget(options);
+    const dependent = Symbol("argument needed");
+    const arithmetic = new Map([
+      [syntax.PlusToken, (a, b) => a + b], [syntax.MinusToken, (a, b) => a - b],
+      [syntax.AsteriskToken, (a, b) => a * b], [syntax.SlashToken, (a, b) => a / b],
+      [syntax.PercentToken, (a, b) => a % b], [syntax.AsteriskAsteriskToken, (a, b) => a ** b],
+      [syntax.AmpersandToken, (a, b) => a & b], [syntax.BarToken, (a, b) => a | b], [syntax.CaretToken, (a, b) => a ^ b],
+      [syntax.LessThanLessThanToken, (a, b) => a << b], [syntax.GreaterThanGreaterThanToken, (a, b) => a >> b],
+      [syntax.GreaterThanGreaterThanGreaterThanToken, (a, b) => a >>> b],
+    ]);
+    // All operands are primitives produced here. Bound the work before shifts or
+    // exponentiation allocate results; overflow of this analysis stays in preview.
+    const maxBits = 4096;
+    let remainingNumericNodes = 100_000;
+    function numericValue(node, lookup) {
+      if (--remainingNumericNodes < 0) return undefined;
+      if (ts.isNumericLiteral(node)) return Number(node.text);
+      if (ts.isBigIntLiteral(node)) {
+        if (emitTarget < ts.ScriptTarget.ES2020 || node.text.length > maxBits) return undefined;
+        const spelling = node.text.slice(0, -1).replace(/_/g, "");
+        if (!/^(?:[0-9]+|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+)$/.test(spelling)) return undefined;
+        const value = BigInt(spelling);
+        return value.toString(2).length <= maxBits ? value : undefined;
+      }
+      if (ts.isIdentifier(node)) return lookup(node);
+      if (ts.isParenthesizedExpression(node)) return numericValue(node.expression, lookup);
+      if (ts.isPrefixUnaryExpression(node)) {
+        if (![syntax.PlusToken, syntax.MinusToken, syntax.TildeToken].includes(node.operator)) return undefined;
+        const value = numericValue(node.operand, lookup);
+        if (value === undefined || value === dependent) return value;
+        if (node.operator === syntax.PlusToken) return typeof value === "number" ? value : undefined;
+        return node.operator === syntax.MinusToken ? -value : ~value;
+      }
+      if (!ts.isBinaryExpression(node)) return undefined;
+      const op = node.operatorToken.kind, compute = arithmetic.get(op);
+      // Older targets lower ** to a call to the replaceable Math.pow.
+      if (!compute || op === syntax.AsteriskAsteriskToken && emitTarget < ts.ScriptTarget.ES2016) return undefined;
+      const a = numericValue(node.left, lookup), b = numericValue(node.right, lookup);
+      if (a === undefined || b === undefined) return undefined;
+      if (a === dependent || b === dependent) return dependent;
+      if (typeof a !== typeof b) return undefined;
+      if (typeof a === "bigint") {
+        if (op === syntax.GreaterThanGreaterThanGreaterThanToken ||
+            (op === syntax.SlashToken || op === syntax.PercentToken) && b === 0n) return undefined;
+        if (op === syntax.AsteriskAsteriskToken && (b < 0n || b > BigInt(maxBits) ||
+            BigInt(a.toString(2).length) * b > BigInt(maxBits))) return undefined;
+        if ((op === syntax.LessThanLessThanToken || op === syntax.GreaterThanGreaterThanToken) &&
+            (b > BigInt(maxBits) || b < -BigInt(maxBits))) return undefined;
+      }
+      const result = compute(a, b);
+      return typeof result === "bigint" && result.toString(2).length > maxBits ? undefined : result;
     }
-    function requiredNumberArguments(fn) {
+    function requiredNumericArguments(fn, values) {
       if (fn.asteriskToken || fn.modifiers?.some(m => m.kind === syntax.AsyncKeyword) ||
           fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === "this" ||
             p.initializer || p.dotDotDotToken || p.modifiers?.length)) return null;
-      const required = new Set(), locals = new Set(), parameters = new Map();
+      const required = new Set(), locals = new Map(), parameters = new Map();
       for (const [index, param] of fn.parameters.entries()) {
         const binding = checker.getSymbolAtLocation(param.name);
         if (!binding) return null;
         parameters.set(binding, index);
       }
       function numeric(expr) {
-        return numberCalculation(expr, id => {
+        return numericValue(expr, id => {
           const symbol = checker.getSymbolAtLocation(id);
-          if (parameters.has(symbol)) required.add(parameters.get(symbol));
-          return parameters.has(symbol) || locals.has(symbol);
+          if (!parameters.has(symbol)) return locals.get(symbol);
+          const index = parameters.get(symbol);
+          required.add(index);
+          return values ? values.get(index) : dependent;
         });
       }
       let returned = fn.body;
@@ -300,19 +345,19 @@ function analyze(input) {
         for (const statement of statements.slice(0, -1)) {
           if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return null;
           for (const decl of statement.declarationList.declarations) {
-            if (!ts.isIdentifier(decl.name) || !decl.initializer || !numeric(decl.initializer)) return null;
-            const binding = checker.getSymbolAtLocation(decl.name);
-            if (!binding) return null;
-            locals.add(binding);
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) return null;
+            const binding = checker.getSymbolAtLocation(decl.name), value = numeric(decl.initializer);
+            if (!binding || value === undefined) return null;
+            locals.set(binding, value);
           }
         }
         returned = last.expression;
       }
       if (!returned || ts.isStringLiteralLike(returned) ||
           [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(returned.kind)) return required;
-      return numeric(returned) ? required : null;
+      return numeric(returned) === undefined ? null : required;
     }
-    const numericInputs = selectedFunction && requiredNumberArguments(selectedFunction);
+    const numericInputs = selectedFunction && requiredNumericArguments(selectedFunction);
     const frameWarning = "The function or its inputs may execute code that observes its stack frame; inspect the preview.";
     if (selectedFunction && !numericInputs) applyWarnings.add(frameWarning);
     let checkedNumericCall = false;
@@ -345,6 +390,56 @@ function analyze(input) {
       return (property.declarations || []).some(d => d.name && definitions.some(def =>
         def.fileName === d.getSourceFile().fileName && def.textSpan.start === d.name.getStart()));
     };
+    // Native functions can expose their original source. Changing a call site
+    // changes the source of every callable that contains that edit, including
+    // outer functions, even when their own names did not change.
+    const enclosing = new Set(), sourceBindings = new Set();
+    let sourceUncertain = false;
+    if (input.to) {
+      for (const loc of locations) {
+        const file = program.getSourceFile(loc.fileName);
+        if (!file || !editable.has(key(file.fileName))) continue;
+        for (let node = ts.getTokenAtPosition(file, loc.textSpan.start); node && !ts.isSourceFile(node); node = node.parent) {
+          if (ts.isClassLike(node)) sourceUncertain = true;
+          if (ts.isFunctionLike(node) && node.body && node !== selectedFunction) enclosing.add(node);
+        }
+      }
+    }
+    function bindingAt(id) {
+      const symbol = ts.isShorthandPropertyAssignment(id.parent)
+        ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
+      return symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    }
+    function directSourceCaller(fn) {
+      // An inline callback or property can escape through its container. Only
+      // track individually named functions and immutable local function values.
+      let owner;
+      if (ts.isFunctionDeclaration(fn)) owner = fn.name;
+      else if ((ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && ts.isVariableDeclaration(fn.parent) &&
+               ts.isIdentifier(fn.parent.name) && (fn.parent.parent.flags & ts.NodeFlags.Const)) owner = fn.parent.name;
+      if (!owner) return false;
+      const binding = checker.getSymbolAtLocation(owner);
+      if (!binding) return false;
+      sourceBindings.add(binding);
+      const innerName = fn.name && checker.getSymbolAtLocation(fn.name);
+      if (innerName) sourceBindings.add(innerName);
+      if (fn.asteriskToken || fn.modifiers?.some(m => m.kind === syntax.AsyncKeyword) ||
+          fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.modifiers?.length)) return false;
+      const statements = ts.isBlock(fn.body) && fn.body.statements;
+      if (statements && (statements.length !== 1 || !ts.isReturnStatement(statements[0]))) return false;
+      let expr = statements ? statements[0].expression : fn.body;
+      if (!expr) return false;
+      while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      const literalNumber = arg => numericValue(arg, id =>
+        selectedConstant && isSelectedProperty(bindingAt(id)) ? numericValue(selectedConstant, () => undefined) : undefined);
+      if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && isSelectedProperty(bindingAt(expr.expression))) {
+        return expr.arguments.every(arg => literalNumber(arg) !== undefined || ts.isStringLiteralLike(arg) ||
+          [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(arg.kind));
+      }
+      return ts.isIdentifier(expr) && isSelectedProperty(bindingAt(expr)) || literalNumber(expr) !== undefined;
+    }
+    for (const fn of enclosing) if (!directSourceCaller(fn)) sourceUncertain = true;
+    const staticSourceExports = new Set();
     const renamedFiles = new Set(locations.map(loc => key(loc.fileName)));
     const renamedExports = new Set();
     if (input.to) {
@@ -352,8 +447,24 @@ function analyze(input) {
         const id = key(file.fileName);
         if (!renamedFiles.has(id)) continue;
         const module = checker.getSymbolAtLocation(file);
-        if (module && checker.getExportsOfModule(module).some(symbol => symbol.getName() === name)) {
-          renamedExports.add(id);
+        if (!module) continue;
+        const exports = checker.getExportsOfModule(module);
+        const exposesSource = symbol => sourceBindings.has(symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+        if (exports.some(symbol => symbol.getName() === name || exposesSource(symbol))) renamedExports.add(id);
+        // A literal CommonJS named export remains traceable through TS's alias
+        // symbol. Every other use of this namespace or function is still checked.
+        if (!sourceBindings.size || file.impliedNodeFormat === ts.ModuleKind.ESNext) continue;
+        for (const statement of file.statements) {
+          if (!ts.isExpressionStatement(statement) || !ts.isBinaryExpression(statement.expression)) continue;
+          const {left, right, operatorToken} = statement.expression;
+          if (operatorToken.kind !== syntax.EqualsToken || !ts.isPropertyAccessExpression(left) ||
+              !ts.isIdentifier(left.expression) || left.expression.text !== "exports" || !ts.isIdentifier(right)) continue;
+          const exported = exports.find(symbol => symbol.getName() === left.name.text);
+          if (exported && exposesSource(exported) && bindingAt(left.name) === bindingAt(right)) {
+            staticSourceExports.add(left.expression);
+            staticSourceExports.add(left.name);
+            staticSourceExports.add(right);
+          }
         }
       }
     }
@@ -492,6 +603,12 @@ function analyze(input) {
           }
         }
         if (input.to && ts.isIdentifier(node)) {
+          if (!sourceUncertain && sourceBindings.size && !staticSourceExports.has(node) && sourceBindings.has(bindingAt(node))) {
+            const parent = node.parent;
+            const declaration = parent.name === node && (ts.isFunctionLike(parent) || ts.isVariableDeclaration(parent));
+            if (!declaration && !(ts.isCallExpression(parent) && parent.expression === node) &&
+                !ts.isImportClause(parent) && !ts.isImportSpecifier(parent) && !ts.isExportSpecifier(parent)) sourceUncertain = true;
+          }
           if (mayHaveEscapes && node.getText(file).includes("\\u")) {
             applyWarnings.add("An escaped identifier requires manual verification of its TypeScript binding.");
           }
@@ -517,8 +634,18 @@ function analyze(input) {
                 const args = expression.parent.arguments;
                 // An annotation or cast cannot prevent an object from running its
                 // valueOf/Symbol.toPrimitive while this frame is active.
-                if (args.some(ts.isSpreadElement) || [...numericInputs].some(i =>
-                    !args[i] || !numberCalculation(args[i], () => false))) applyWarnings.add(frameWarning);
+                const values = new Map();
+                for (const i of numericInputs) {
+                  if (!args[i]) continue;
+                  const value = numericValue(args[i], () => undefined);
+                  const type = checker.getTypeAtLocation(selectedFunction.parameters[i]).flags;
+                  if (type & ts.TypeFlags.NumberLike && typeof value !== "number" ||
+                      type & ts.TypeFlags.BigIntLike && typeof value !== "bigint") continue;
+                  values.set(i, value);
+                }
+                if (args.some(ts.isSpreadElement) || !requiredNumericArguments(selectedFunction, values)) {
+                  applyWarnings.add(frameWarning);
+                }
               }
               const binding = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === node;
               if (!binding && !directCall && !ts.isImportSpecifier(parent) && !ts.isExportSpecifier(parent)) {
@@ -527,7 +654,7 @@ function analyze(input) {
             }
           }
         }
-        if (input.to && (exposesModuleNamespace(node) || hasPublicEdits && readsRuntimeNamespace(node, commonJs, ownsRenamedExport, processAliases))) {
+        if (input.to && (exposesModuleNamespace(node) || hasPublicEdits && !staticSourceExports.has(node) && readsRuntimeNamespace(node, commonJs, ownsRenamedExport, processAliases))) {
           applyWarnings.add("A module namespace can expose renamed keys at runtime; inspect its consumers before applying.");
         }
         if (input.to && (ts.isWithStatement(node) || node.kind === ts.SyntaxKind.ImportKeyword)) {
@@ -573,6 +700,7 @@ function analyze(input) {
       }
       visit(file);
     }
+    if (sourceUncertain) applyWarnings.add("An enclosing callable's source changes and may be observed at runtime; inspect the preview.");
     if (numericInputs?.size && !checkedNumericCall) applyWarnings.add(frameWarning);
     const globalScope = definitions.some(d => {
       const file = program.getSourceFile(d.fileName);
