@@ -5,7 +5,7 @@ base, a reviewed helper change, and a second commit affecting a consumer, a
 previously executed helper test or unrelated copy. The public helper test fails
 with an assertion on the base and passes at both reviewed heads. The
 independent oracle calls the view with separate inputs. It approves all ten
-first heads and four final heads. Six final heads contain a defect.
+first heads and four final heads. Six final heads contain a defect. The [live comparison](review-rounds-results.md) reports the cost, findings and scope of 120 review invocations across both plugins.
 
 | Holdout PR | Final oracle | Second-round change |
 | --- | --- | --- |
