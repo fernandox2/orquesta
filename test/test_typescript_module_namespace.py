@@ -252,3 +252,74 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("function subtotal()", source.read_text())
         self.assertEqual(self.run_consumer("reader.cjs").returncode, 0)
+
+    def test_call_stack_observations_in_body_helpers_callbacks_and_numeric_coercion(self):
+        stack = 'new Error().stack ?? ""'
+        captured = "const out = {stack: ''}; const collect = (Error as ErrorConstructor & " \
+                   "{captureStackTrace(obj: object): void}).captureStackTrace; collect(out); return out.stack;"
+        cases = [
+            ("direct", f"() {{ return {stack}; }}", "", "call()"),
+            ("default", f'(saved = {stack}) {{ return saved; }}', "", "call()"),
+            ("aliased constructor", '() { const Make = Error; return new Make().stack ?? ""; }', "", "call()"),
+            ("helper through import", "() { return intermediate(); }",
+             "export function read() { " + captured + " }\nexport const intermediate = () => read();", "call()"),
+            ("callback", "(reader: () => string) { return reader(); }", "", "call(() => " + stack + ")"),
+            ("getter", "(value: { trace: string }) { return value.trace; }", "",
+             "call({get trace() { return " + stack + "; }})"),
+            ("numeric coercion", "(amount: number) { return amount + 1; }", "",
+             "(() => { let trace = ''; const item = { valueOf() { trace = " + stack +
+             "; return 7; } }; call(item as unknown as number); return trace; })()"),
+        ]
+        source = self.repo / "pricing.mts"
+        consumer = self.repo / "consumer.mts"
+        for case, body, helper, observed in cases:
+            with self.subTest(case=case):
+                (self.repo / "helper.mts").write_text(helper or "export {};")
+                helper_import = '\nimport { intermediate } from "./helper.mjs";\n' if helper else ""
+                original = "export function price" + body + helper_import + "\n"
+                check = 'import { price as call } from "./pricing.mjs";\n' + \
+                        "if (!/\\bat price\\b/.test(" + observed + ")) throw Error('changed');\n"
+                source.write_text(original)
+                consumer.write_text(check)
+                self.assertEqual(self.run_consumer().returncode, 0)
+                source.write_text(original.replace("function price", "function subtotal"))
+                consumer.write_text(check.replace("price as call", "subtotal as call"))
+                self.assertIn("changed", self.run_consumer().stderr)
+                source.write_text(original)
+                consumer.write_text(check)
+                report = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(report.returncode, 0)
+                self.assertIn("stack frame", report.stderr)
+                self.assertEqual(source.read_text(), original)
+
+    def test_direct_number_arithmetic_and_unrelated_stack_use_still_apply(self):
+        cases = [
+            ("export function price(n: number) { const twice = n * 2; return twice + 1; }", 17),
+            ("export const price = (n: number) => n * 2 + 1;", 14),
+        ]
+        for definition, column in cases:
+            with self.subTest(definition=definition):
+                source = self.repo / "pricing.mts"
+                source.write_text(definition + "\n")
+                (self.repo / "consumer.mts").write_text(
+                    'import { price as calc } from "./pricing.mjs";\n'
+                    'if (calc(3 + 2) !== 11) throw Error("changed");\n'
+                    'const trace = new Error().stack; if (!trace) throw Error("missing");\n')
+                self.assertEqual(self.run_consumer().returncode, 0)
+                report = self.run_orquesta("rename", "pricing.mts:1:" + str(column), "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertIn("subtotal", source.read_text())
+                self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_each_numeric_call_needs_observable_primitive_arguments(self):
+        source = self.repo / "pricing.mts"
+        source.write_text("export function price(n: number) { return n + 1; }\n")
+        consumer = self.repo / "consumer.mts"
+        for calls in ("", "const n = Number('2'); if (call(1) + call(n) !== 5) throw Error();"):
+            with self.subTest(calls=calls):
+                consumer.write_text('import {price as call} from "./pricing.mjs";\n' + calls + "\n")
+                self.assertEqual(self.run_consumer().returncode, 0)
+                result = self.run_orquesta("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stack frame", result.stderr)
+                self.assertIn("function price", source.read_text())

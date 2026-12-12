@@ -173,7 +173,7 @@ function analyze(input) {
     // Prove the declaration form, not just the Language Service's display kind.
     // Only module-level ordinary functions and primitive constants have a
     // supported automatic edit. Named imports/reexports stay compiler-bound.
-    let lexicalKind;
+    let lexicalKind, selectedFunction;
     if (input.to && definitions.length === 1) {
       const definition = definitions[0];
       const file = program.getSourceFile(definition.fileName);
@@ -182,11 +182,11 @@ function analyze(input) {
         for (const statement of file.statements) {
           if (statement.decorators?.length || statement.modifiers?.some(m =>
               m.kind === ts.SyntaxKind.DefaultKeyword || m.kind === ts.SyntaxKind.Decorator)) continue;
-          if (ts.isFunctionDeclaration(statement) && statement.body && selectedName(statement)) lexicalKind = "function";
+          if (ts.isFunctionDeclaration(statement) && statement.body && selectedName(statement)) selectedFunction = statement;
           if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
           for (const decl of statement.declarationList.declarations) {
             if (!selectedName(decl) || !decl.initializer) continue;
-            if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) lexicalKind = "function";
+            if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) selectedFunction = decl.initializer;
             if (ts.isStringLiteralLike(decl.initializer) || ts.isNumericLiteral(decl.initializer) ||
                 [ts.SyntaxKind.BigIntLiteral, ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword,
                  ts.SyntaxKind.NullKeyword].includes(decl.initializer.kind)) lexicalKind = "constant";
@@ -194,6 +194,7 @@ function analyze(input) {
         }
       }
     }
+    if (selectedFunction) lexicalKind = "function";
     const applyWarnings = new Set();
     const extensions = [[".ts", ".tsx", ".js", ".jsx"], [".mts", ".mjs"], [".cts", ".cjs"]];
     function runtimeFile(p) {
@@ -257,6 +258,64 @@ function analyze(input) {
     }
     const dynamicNames = new Set(["eval", "Function", "Reflect", "Proxy", "require", "globalThis", "global", "window", "constructor"]);
     const codeModules = new Set(["vm", "node:vm", "module", "node:module", "worker_threads", "node:worker_threads"]);
+    // Calls, getters, coercions and default parameters can observe their caller's
+    // name through a native stack, even in code with no literal "stack" or "Error".
+    // Keep automatic function renames to primitive returns and number arithmetic.
+    const syntax = ts.SyntaxKind;
+    const binaryArithmetic = new Set([syntax.PlusToken, syntax.MinusToken, syntax.AsteriskToken, syntax.SlashToken,
+      syntax.PercentToken, syntax.AmpersandToken, syntax.BarToken, syntax.CaretToken,
+      syntax.LessThanLessThanToken, syntax.GreaterThanGreaterThanToken, syntax.GreaterThanGreaterThanGreaterThanToken]);
+    function numberCalculation(node, isNumberBinding) {
+      if (ts.isNumericLiteral(node)) return true;
+      if (ts.isIdentifier(node)) return isNumberBinding(node);
+      if (ts.isParenthesizedExpression(node)) return numberCalculation(node.expression, isNumberBinding);
+      if (ts.isPrefixUnaryExpression(node)) return [syntax.PlusToken, syntax.MinusToken, syntax.TildeToken].includes(node.operator) &&
+        numberCalculation(node.operand, isNumberBinding);
+      return ts.isBinaryExpression(node) && binaryArithmetic.has(node.operatorToken.kind) &&
+        numberCalculation(node.left, isNumberBinding) && numberCalculation(node.right, isNumberBinding);
+    }
+    function requiredNumberArguments(fn) {
+      if (fn.asteriskToken || fn.modifiers?.some(m => m.kind === syntax.AsyncKeyword) ||
+          fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === "this" ||
+            p.initializer || p.dotDotDotToken || p.modifiers?.length)) return null;
+      const required = new Set(), locals = new Set(), parameters = new Map();
+      for (const [index, param] of fn.parameters.entries()) {
+        const binding = checker.getSymbolAtLocation(param.name);
+        if (!binding) return null;
+        parameters.set(binding, index);
+      }
+      function numeric(expr) {
+        return numberCalculation(expr, id => {
+          const symbol = checker.getSymbolAtLocation(id);
+          if (parameters.has(symbol)) required.add(parameters.get(symbol));
+          return parameters.has(symbol) || locals.has(symbol);
+        });
+      }
+      let returned = fn.body;
+      if (ts.isBlock(returned)) {
+        const statements = returned.statements;
+        if (!statements.length) return required;
+        const last = statements[statements.length - 1];
+        if (!ts.isReturnStatement(last)) return null;
+        for (const statement of statements.slice(0, -1)) {
+          if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return null;
+          for (const decl of statement.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer || !numeric(decl.initializer)) return null;
+            const binding = checker.getSymbolAtLocation(decl.name);
+            if (!binding) return null;
+            locals.add(binding);
+          }
+        }
+        returned = last.expression;
+      }
+      if (!returned || ts.isStringLiteralLike(returned) ||
+          [syntax.NullKeyword, syntax.TrueKeyword, syntax.FalseKeyword].includes(returned.kind)) return required;
+      return numeric(returned) ? required : null;
+    }
+    const numericInputs = selectedFunction && requiredNumberArguments(selectedFunction);
+    const frameWarning = "The function or its inputs may execute code that observes its stack frame; inspect the preview.";
+    if (selectedFunction && !numericInputs) applyWarnings.add(frameWarning);
+    let checkedNumericCall = false;
     const uses = new Set(editStarts.keys());
     const meaning = ts.SymbolFlags.Value | ts.SymbolFlags.Type | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
     if (lexicalKind === "function") {
@@ -453,6 +512,14 @@ function analyze(input) {
             if (lexicalKind === "function") {
               const expression = ts.isPropertyAccessExpression(parent) && parent.name === node ? parent : node;
               const directCall = ts.isCallExpression(expression.parent) && expression.parent.expression === expression;
+              if (directCall && numericInputs?.size) {
+                checkedNumericCall = true;
+                const args = expression.parent.arguments;
+                // An annotation or cast cannot prevent an object from running its
+                // valueOf/Symbol.toPrimitive while this frame is active.
+                if (args.some(ts.isSpreadElement) || [...numericInputs].some(i =>
+                    !args[i] || !numberCalculation(args[i], () => false))) applyWarnings.add(frameWarning);
+              }
               const binding = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === node;
               if (!binding && !directCall && !ts.isImportSpecifier(parent) && !ts.isExportSpecifier(parent)) {
                 applyWarnings.add("The function is used outside a direct call, named import or named reexport.");
@@ -506,6 +573,7 @@ function analyze(input) {
       }
       visit(file);
     }
+    if (numericInputs?.size && !checkedNumericCall) applyWarnings.add(frameWarning);
     const globalScope = definitions.some(d => {
       const file = program.getSourceFile(d.fileName);
       return file && !ts.isExternalModule(file);
