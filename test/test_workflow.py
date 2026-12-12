@@ -1169,6 +1169,106 @@ class WorkflowTests(OrquestaTestCase):
         rows = self.payload("metrics", "report", "--json")["tasks"]
         self.assertEqual(next(row["status"] for row in rows if row["id"] == task), "unverified")
 
+    def test_managed_run_cannot_publish_acceptance_after_waiting_for_sqlite_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        import cmd_workflow as cli
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer to 42.")
+        args = cli.parser_for("run").parse_args(["--kind", "logic", "--base", base, "--brief", str(brief), "--json"])
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / ledger.DB_NAME
+        ready, locked, waiting = Event(), Event(), Event()
+        original, connect = ledger.record_check, ledger.connect
+        outputs = []
+
+        def stop_at_record(*args, **kwargs):
+            ready.set()
+            self.assertTrue(locked.wait(10))
+
+            @contextmanager
+            def trace_lock():
+                with connect() as db:
+                    db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" or
+                                          sql.startswith("UPDATE tasks SET checks=") else None)
+                    yield db
+
+            with patch.object(ledger, "connect", trace_lock):
+                return original(*args, **kwargs)
+
+        with self.patched_environ(), ThreadPoolExecutor(max_workers=1) as workers, \
+                patch.object(ledger, "record_check", stop_at_record), patch.object(cli, "print_json", outputs.append):
+            run = workers.submit(cli.run_command, args, self.root, cli.workflow.identity(self.root), base, self.policy, None)
+            self.assertTrue(ready.wait(10), "managed verifier did not produce a report")
+            with closing(sqlite3.connect(str(dbfile))) as writer, writer:
+                writer.execute("BEGIN IMMEDIATE")
+                locked.set()
+                self.assertTrue(waiting.wait(10), "managed verifier did not reach the SQLite writer")
+                self.git("commit", "--allow-empty", "-qm", "Advance only HEAD", cwd=self.root)
+            code = run.result(timeout=10)
+            result, = outputs
+            self.assertEqual((code, result["status"], result["verification"]["status"]), (1, "unverified", "pending"))
+            self.assertNotIn("review", result["verification"])
+            self.assertFalse(cli.workflow.review_path(self.root).exists())
+            task = ledger.get_task(result["task"], "claude")
+            self.assertEqual((task["status"], task["checks"], task["first_pass"], task["fingerprint"]),
+                             ("unverified", 1, 0, None))
+
+    def test_attached_verification_and_clean_review_publish_only_current_proofs(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        event = json.dumps({"cwd": str(self.root), "session_id": "publishing"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        root = self.root.resolve()
+        brief = Path(self.tmp) / "requirements"
+        write_file(brief, "Verify the change.")
+        write_file(root / "code.py", "ANSWER = 42\n")
+        original = ledger.publish_verification
+
+        with self.patched_environ():
+            args = cli.parser_for("verify").parse_args(["--task", task, "--base", base, "--json"])
+            attached = ledger.get_task(task, "claude")
+            output = []
+            def change_worktree(*params, **kwargs):
+                write_file(root / "code.py", "ANSWER = 43\n")
+                return original(*params, **kwargs)
+            with patch.object(ledger, "publish_verification", change_worktree), patch.object(cli, "print_json", output.append):
+                code = cli.verify_command(args, root, base, self.policy, attached, "base")
+            self.assertEqual((code, output[0]["status"]), (1, "pending"))
+            self.assertIsNone(ledger.active_task("claude", "publishing")["checked_head"])
+
+            write_file(root / "code.py", "ANSWER = 42\n")
+            for managed in (True, False):
+                with self.subTest(attached=managed):
+                    flags = ["--task", task] if managed else []
+                    export = Path(self.tmp) / f"review-{managed}.json"
+                    args = cli.parser_for("review").parse_args([*flags, "--base", base, "--brief", str(brief),
+                                                                "--output", str(export), "--json"])
+                    attempted = []
+                    def revoke(check_task, provider, result, **options):
+                        attempted.append(check_task)
+                        policy.invalidate_cached_check(root, "unit", result["fingerprint"])
+                        return original(check_task, provider, result, **options)
+                    with patch.object(ledger, "publish_verification", revoke), patch.object(cli, "print_json") as emit:
+                        with self.assertRaisesRegex(WorkflowError, "changed before publication"):
+                            cli.review_command(args, root, cli.workflow.identity(root), base, self.policy,
+                                               attached if managed else None)
+                        emit.assert_not_called()
+                    self.assertFalse(export.exists())
+                    self.assertFalse(cli.workflow.review_path(root).exists())
+                    row = ledger.get_task(attempted[0], "claude")
+                    self.assertEqual(row["status"], "open" if managed else "unverified")
+
     def test_native_stop_checks_head_and_content_after_waiting_for_sqlite_writer(self):
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import contextmanager

@@ -5,6 +5,7 @@ import re
 import sqlite3
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import orquesta_ledger as ledger
@@ -202,7 +203,7 @@ def verify_command(args, root, base, data, attached, source):
     risk = risk_for(args, attached, current, data)
     report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args), task=args.task)
     if attached:
-        ledger.record_check(args.task, provider.NAME, report)
+        report = ledger.record_check(args.task, provider.NAME, report)
     report = {**report, "policy_source": source}
     if args.output:
         policy.write_json(args.output, report)
@@ -230,6 +231,7 @@ def review_command(args, root, repo, base, data, attached):
     account = provider.account()
     ledger.record_quota(provider.NAME, account, windows)
     status = "failed"
+    finished = False
     try:
         report = policy.check_change(root, current, data, risk, require_review=False,
                                      cache=checks_cache_enabled(args), review_task=task, observe_tests=args.incremental)
@@ -247,8 +249,20 @@ def review_command(args, root, repo, base, data, attached):
                               if args.incremental and not args.full and entry["id"] in cached)
         with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + witness_seconds + 60):
             receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
-                                             lambda: args.timeout, output=args.output, report=report,
-                                             variant="full" if args.full else "compact", incremental=args.incremental)
+                                             lambda: args.timeout, report=report, variant="full" if args.full else "compact",
+                                             incremental=args.incremental, persist=False)
+        publish_receipt = partial(workflow.write_review, root, receipt, args.output, args.incremental)
+        if receipt["blocking"]:
+            publish_receipt()
+        else:
+            review_key = policy.review_generation_key(task, report["fingerprint"])
+            generations = {**report["check_generations"], review_key: receipt["review_generation"]}
+            proof = ledger.publish_verification(
+                task, provider.NAME, {**report, "check_generations": generations}, count_check=False,
+                finish_as=None if args.task else "answered", on_pass=publish_receipt)
+            finished = not args.task
+            if proof["status"] != "pass":
+                raise policy.WorkflowError(proof["checks"][-1]["detail"])
         status = "answered"
         if args.json:
             print_json(receipt)
@@ -261,7 +275,7 @@ def review_command(args, root, repo, base, data, attached):
                 print(f"  {item['path']}:{item['line']} {item['message']}")
         return 1 if receipt["blocking"] else 0
     finally:
-        if not args.task:
+        if not args.task and not finished:
             ledger.finish_task(task, provider.NAME, status)
         ledger.record_quota(provider.NAME, account, provider.quota())
 
@@ -291,6 +305,7 @@ def run_command(args, root, repo, base, data, attached):
     task = args.task or ledger.start_task(provider.NAME, repo, root, kind, category)
     ledger.decide_task(task, provider.NAME, repo, root, kind, decision)
     status = "failed"
+    finished = False
     try:
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
@@ -298,6 +313,17 @@ def run_command(args, root, repo, base, data, attached):
             review_variant="full" if requested == "full" else "compact",
             fast_feedback=args.fast_feedback, incremental_review=args.incremental_review,
         )
+        if status == "accepted":
+            status = "unverified"
+            publish_receipt = (partial(workflow.write_review, root, report["review"], None, args.incremental_review)
+                               if "review" in report else None)
+            if args.task:
+                report = ledger.record_check(task, provider.NAME, report, on_pass=publish_receipt)
+            else:
+                report = ledger.finish_task(task, provider.NAME, "accepted", report, on_pass=publish_receipt)
+                finished = True
+            if report["status"] == "pass":
+                status = "accepted"
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
         else:
@@ -315,7 +341,7 @@ def run_command(args, root, repo, base, data, attached):
         status = "abandoned"
         raise
     finally:
-        if not args.task:
+        if not args.task and not finished:
             ledger.finish_task(task, provider.NAME, status)
 
 

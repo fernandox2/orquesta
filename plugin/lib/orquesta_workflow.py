@@ -237,14 +237,17 @@ def compact_brief(root, data, current, report):
 
 
 def review_change(root, task, data, current, risk, chosen, brief, time_left, output=None, report=None,
-                  variant="compact", incremental=False, check_deadline=None):
+                  variant="compact", incremental=False, check_deadline=None, persist=True):
     if not current["paths"]:
         raise policy.WorkflowError("No changes to review against the base")
     if report is None or "gate:git-diff" not in report.get("check_generations", {}):
         report = policy.check_change(root, current, data, risk, require_review=False, review_task=task, observe_tests=incremental)
     review_key = policy.review_generation_key(task, current["fingerprint"])
-    if risk != "mechanical" and review_key not in report["check_generations"]:
-        report = {**report, "check_generations": {review_key: None, **report["check_generations"]}}
+    if review_key not in report["check_generations"]:
+        # A requested mechanical review also has a generation, even though the
+        # project's mechanical verification does not require an independent reviewer.
+        generation = policy.check_generation(policy.checks_cache_file(root), review_key) if risk == "mechanical" else None
+        report = {**report, "check_generations": {review_key: generation, **report["check_generations"]}}
     if any(row["status"] != "pass" for row in report["checks"] if row["id"] != "independent-review"):
         raise policy.WorkflowError("Required checks did not pass before review")
     context = (f"Requirements:\n{brief}\n\nBase: {current['base']}\n"
@@ -378,14 +381,20 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         evidence["reason"] = reason
     if mode == "full-fallback":
         evidence["fallback_reason"] = reason
-    policy.write_json(review_path(root), evidence)
-    if collect:
-        policy.write_json(history_file, evidence)
+    if persist:
+        write_review(root, evidence, output, incremental)
+    return evidence
+
+
+def write_review(root, evidence, output, incremental):
+    path = review_path(root)
+    policy.write_json(path, evidence)
+    if incremental and evidence["risk"] in ("logic", "critical"):
+        policy.write_json(path.with_name("review-evidence.json"), evidence)
     elif evidence["blocking"]:
-        review_path(root).with_name("review-evidence.json").unlink(missing_ok=True)
+        path.with_name("review-evidence.json").unlink(missing_ok=True)
     if output:
         policy.write_json(output, evidence)
-    return evidence
 
 
 def verify(root, data, current, risk, receipt=None, cache=False, task=None):
@@ -526,12 +535,15 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                         reviewer = assignment(model, risk, "review")
                     review = review_change(root, task, data, current, risk, reviewer, brief, time_left,
                                            report=report, variant=review_variant, incremental=incremental_review,
-                                           check_deadline=deadline)
+                                           check_deadline=deadline, persist=False)
+                    if review["blocking"]:
+                        write_review(root, review, None, incremental_review)
                     report = policy.apply_review(report, review)
                     report["review"] = review
-                ledger.record_check(task, provider.NAME, report)
                 if report["status"] == "pass":
+                    # The caller publishes this candidate after releasing the lease and recording quota.
                     return "accepted", result["text"], report
+                ledger.record_check(task, provider.NAME, report)
                 if attempt == retries or "pending" in check_states:
                     return "unverified", result["text"], report
                 blocked = [item["id"] for item in report["checks"] if item["status"] == "fail"]

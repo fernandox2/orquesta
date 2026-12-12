@@ -228,49 +228,74 @@ def blocked_review_totals(provider, since):
     return {"calls": sum(row["calls"] for row in groups), "groups": groups}
 
 
-def record_check(task, provider, result):
-    passed = result["status"] == "pass"
+def proof_matches(row, proof):
+    """Validate the checked revision and all required gate generations while holding the writer."""
+    root = Path(row["root"])
+    base = proof["base"]
+    try:
+        route = json.loads(row["route"] or "{}")
+        if route and route.get("base") != base:
+            return False
+        data = policy.read_policy(root, base)
+        current = policy.snapshot(root, base, data)
+        risk = policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
+        checks = policy.selected(data.get("checks", []), current["paths"], risk)
+        benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
+        extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, proof["fingerprint"])
+        required = {check["id"] for check in checks} | set(extra.values())
+        saved = proof.get("check_generations")
+        return (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
+                and isinstance(saved, dict) and required.issubset(saved)
+                and current["fingerprint"] == proof["fingerprint"] and not policy.invalidated_checks(root, saved)
+                and policy.git_text(root, "rev-parse", "HEAD") == proof.get("head"))
+    except (OSError, TypeError, ValueError, WorkflowError):
+        return False
+
+
+def publish_verification(task, provider, result, count_check, finish_as=None, on_pass=None):
     with connect() as db, db:
-        updated = db.execute(
-            """UPDATE tasks SET checks=checks+1, first_pass=coalesce(first_pass, ?), fingerprint=?
-               WHERE id=? AND provider=? AND status='open'""",
-            (int(passed), result["fingerprint"] if passed else None, task, provider),
-        )
-        if updated.rowcount != 1:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT id, kind, root, route, session FROM tasks WHERE id=? AND provider=? AND status='open'",
+                         (task, provider)).fetchone()
+        if row is None:
             raise WorkflowError("Cannot record verification for an inactive task")
-        if passed and result.get("head") and result.get("risk") in RISKS and isinstance(result.get("check_generations"), dict):
-            db.execute("""INSERT OR REPLACE INTO task_verifications(task, head, generations, risk)
-                          SELECT id, ?, ?, ? FROM tasks WHERE id=? AND session IS NOT NULL""",
-                       (result["head"], json.dumps(result["check_generations"], sort_keys=True), result["risk"], task))
-        else:
-            db.execute("DELETE FROM task_verifications WHERE task=?", (task,))
+        if result["status"] == "pass" and not proof_matches(row, result):
+            stale = {"id": "snapshot", "status": "pending",
+                     "detail": "The verified HEAD, change, route or required gates changed before publication."}
+            result = {**result, "status": "pending", "checks": [*result["checks"], stale]}
+            result.pop("review", None)
+        passed = result["status"] == "pass"
+        if passed and on_pass is not None:
+            on_pass()
+        if count_check:
+            db.execute("UPDATE tasks SET checks=checks+1, first_pass=coalesce(first_pass, ?), fingerprint=? WHERE id=?",
+                       (int(passed), result["fingerprint"] if passed else None, task))
+            if passed and row["session"]:
+                db.execute("INSERT OR REPLACE INTO task_verifications(task, head, generations, risk) VALUES (?, ?, ?, ?)",
+                           (task, result["head"], json.dumps(result["check_generations"], sort_keys=True), result["risk"]))
+            else:
+                db.execute("DELETE FROM task_verifications WHERE task=?", (task,))
+        if finish_as:
+            db.execute("UPDATE tasks SET status=?, ended=? WHERE id=?",
+                       (finish_as if passed else "unverified", time.time(), task))
+    return result
 
 
-def finish_task(task, provider, status):
+def record_check(task, provider, result, finish=False, on_pass=None):
+    return publish_verification(task, provider, result, count_check=True,
+                                finish_as="accepted" if finish else None, on_pass=on_pass)
+
+
+def finish_task(task, provider, status, verification=None, on_pass=None):
     if status not in FINAL_STATES:
         raise ValueError(status)
+    if status == "accepted":
+        if verification is None:
+            raise WorkflowError("An accepted task requires a current verification report")
+        return record_check(task, provider, verification, finish=True, on_pass=on_pass)
     with connect() as db, db:
         db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND provider=? AND status='open'",
                    (status, time.time(), task, provider))
-
-
-def native_proof_matches(row, base):
-    root = Path(row["root"])
-    try:
-        data = policy.read_policy(root, base)
-        current = policy.snapshot(root, base, data)
-        risk = policy.risk_for(current["paths"], data, row["kind"])
-        checks = policy.selected(data.get("checks", []), current["paths"], risk)
-        benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
-        extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
-        required = {check["id"] for check in checks} | set(extra.values())
-        saved = json.loads(row["checked_generations"])
-        return (row.get("checked_risk") in RISKS and RISKS.index(row["checked_risk"]) >= RISKS.index(risk)
-                and isinstance(saved, dict) and required.issubset(saved)
-                and current["fingerprint"] == row["fingerprint"] and not policy.invalidated_checks(root, saved)
-                and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"])
-    except (OSError, TypeError, ValueError, WorkflowError):
-        return False
 
 
 def finish_session(row, status, event, result):
@@ -282,9 +307,15 @@ def finish_session(row, status, event, result):
             latest = db.execute("SELECT kind, root, route, checks FROM tasks WHERE id=? AND status='open'",
                                 (row["id"],)).fetchone()
             base = json.loads(row["route"] or "{}").get("base")
+            try:
+                generations = json.loads(row["checked_generations"])
+            except (TypeError, ValueError):
+                generations = None
+            proof = {"base": base, "fingerprint": row["fingerprint"], "head": row["checked_head"],
+                     "risk": row["checked_risk"], "check_generations": generations}
             if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
                     or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
-                    or not native_proof_matches(row, base)):
+                    or not proof_matches(row, proof)):
                 status = "unverified"
         updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
                              (status, now, row["id"]))
