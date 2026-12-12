@@ -29,12 +29,12 @@ def worker_sleep(side_effect):
 
 def review(review_id, user="alice", state="APPROVED", sha=ONE, second=1, kind="User", writer=True):
     return {"id": review_id, "author": {"__typename": kind, "id": user}, "authorCanPushToRepository": writer,
-            "state": state, "commit": {"oid": sha}, "submittedAt": f"2026-12-12T09:00:{second:02d}Z"}
+            "state": state, "commit": {"oid": sha}, "submittedAt": f"2026-12-12T08:54:{second:02d}Z"}
 
 
 def review_page(sha, decision, rows, *, total=None, more=False, cursor=None):
     return {"data": {"repository": {"pullRequest": {"url": URL, "headRefOid": sha, "author": {"__typename":"User", "id":"owner"},
-            "reviewDecision": decision or None, "updatedAt": "2026-12-12T09:02:00Z",
+            "reviewDecision": decision or None, "updatedAt": "2026-12-12T08:55:00Z",
             "reviews": {"totalCount": len(rows) if total is None else total,
                         "pageInfo": {"hasNextPage": more, "endCursor": cursor}, "nodes": rows}}}}}
 
@@ -68,7 +68,8 @@ class FollowTests(OrquestaTestCase):
         """)
         self.env["ORQUESTA_PYTHON"] = sys.executable
         self.env["TEST_PR_STATE"] = str(self.feed)
-        self.fixture_clock = 1735689600
+        # Ordinary PR publications follow the fixture's reviews at 08:55 UTC.
+        self.fixture_clock = int(datetime(2026, 12, 12, 8, 55, tzinfo=timezone.utc).timestamp())
         self.set_state(observation())
 
     def set_state(self, value):
@@ -404,6 +405,7 @@ class FollowTests(OrquestaTestCase):
         ]
         for head, checks, history_access, replaced, expected_sha, expected in cases:
             with self.subTest(head=head, checks=checks, history_access=history_access, replaced=replaced):
+                self.independent_history()
                 self.set_state(observation(status="IN_PROGRESS"))
                 self.cli("follow", "7", "--once")
                 with closing(cmd_follow.connect(dbfile)) as db:
@@ -456,7 +458,9 @@ class FollowTests(OrquestaTestCase):
         """Commit a competing foreground observation between the first read and its retry."""
         self.independent_history()
         dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
-        self.set_state(observation(status="IN_PROGRESS", reviewDecision="REVIEW_REQUIRED"))
+        # The per-case checks have not been posted yet. An unrelated, unresolved
+        # external check from setup would remain a real barrier on this head.
+        self.set_state(observation(statusCheckRollup=[], reviewDecision="REVIEW_REQUIRED"))
         self.cli("follow", "7", "--until", goal, "--once")
         with closing(cmd_follow.connect(dbfile)) as db:
             db.execute("UPDATE follows SET monitor=1,owner='worker',expires=0")
@@ -782,6 +786,72 @@ class FollowTests(OrquestaTestCase):
                 self.assertTrue(partial["fresh"] and partial["checks_complete"])
                 self.assertFalse(partial["reviews_complete"])
                 self.assertEqual(partial["decision"], "waiting-approval")
+
+    def test_overlapping_external_check_runs_use_start_time_even_with_a_shared_dashboard(self):
+        def item(state, start, end, url):
+            return {"name": "unit", "status": "IN_PROGRESS" if end is None else "COMPLETED",
+                    "conclusion": state, "detailsUrl": "https://ci.example/" + url,
+                    "startedAt": f"2026-12-12T09:{start:02}:00Z",
+                    "completedAt": f"2026-12-12T09:{end:02}:00Z" if end is not None else None}
+        for reused in (False, True):
+            with self.subTest(reused=reused):
+                self.independent_history()
+                older = item("SUCCESS", 1, 10, "dashboard" if reused else "1")
+                newer = item("FAILURE", 5, 6, "dashboard" if reused else "2")
+                pending = item(None, 11, None, "dashboard" if reused else "3")
+                done = item("SUCCESS", 11, 12, "dashboard" if reused else "3")
+                self.set_state(observation(statusCheckRollup=[older]))
+                self.assertEqual(self.cli("follow", "7", "--require", "unit", "--once")["decision"], "goal-met")
+                for check, goal in ((newer, "failed"), (older, "failed"), (pending, "waiting-checks"), (done, "goal-met")):
+                    self.set_state(observation(statusCheckRollup=[check]))
+                    self.assertEqual(self.cli("resume")["decision"], goal)
+        # A single response can contain both executions under the same dashboard.
+        # The slower completion must not become the watermark on the next poll.
+        for reverse in (False, True):
+            self.independent_history()
+            rows = [item("FAILURE", 1, 10, "dashboard"), item("SUCCESS", 5, 6, "dashboard")]
+            self.set_state(observation(statusCheckRollup=rows[::-1] if reverse else rows))
+            self.cli("follow", "7", "--once")
+            self.set_state(observation(statusCheckRollup=[rows[1]]))
+            self.assertEqual(self.cli("resume")["decision"], "goal-met")
+            self.set_state(observation(statusCheckRollup=[rows[0]]))
+            self.assertEqual(self.cli("resume")["decision"], "goal-met")
+
+    def test_missing_external_run_cannot_clear_an_unresolved_check(self):
+        lint = {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example/lint"}
+        for times in ({}, {"startedAt": "2026-12-12T09:00:00Z", "completedAt": "2026-12-12T09:10:00Z"}):
+            with self.subTest(times=times):
+                self.independent_history()
+                failed = {**lint, "name": "unit", "conclusion": "FAILURE", "detailsUrl": "https://ci.example/unit", **times}
+                self.set_state(observation(statusCheckRollup=[failed, lint]))
+                self.assertEqual(self.cli("follow", "7", "--once")["decision"], "failed")
+                self.set_state(observation(statusCheckRollup=[lint]))
+                for _ in range(2):
+                    rejected = self.cli("resume")
+                    self.assertEqual((rejected["decision"], rejected["checks_complete"]), ("unknown-checks", False))
+                self.set_state(observation(statusCheckRollup=[{**failed, "startedAt": "2026-12-12T09:11:00Z",
+                    "completedAt": "2026-12-12T09:12:00Z", "conclusion": "SUCCESS"}, lint]))
+                self.assertEqual(self.cli("resume")["decision"], "goal-met")
+
+    def test_head_order_uses_corroborating_review_page_pr_updates(self):
+        def record(head, first, reviewed=None):
+            page = review_page(head, "", [])
+            if reviewed is not None:
+                page["data"]["repository"]["pullRequest"]["updatedAt"] = f"2026-12-12T00:{reviewed:02}:00Z"
+            return observation(head, updatedAt=f"2026-12-12T00:{first:02}:00Z",
+                               pages=[page] if reviewed is not None else [], status="IN_PROGRESS")
+        self.set_state(record(ONE, 10, 30))
+        initial = self.cli("follow", "7", "--until", "approval", "--once")
+        self.set_state(record(TWO, 20, 25))
+        stale = self.cli("resume", code=3)
+        self.assertEqual((stale["sha"], stale["observed_at"]), (ONE, initial["observed_at"]))
+        self.set_state(record(ONE, 12))  # Even a newly restricted observer must preserve the verified head clock.
+        self.assertFalse(self.cli("resume")["reviews_complete"])
+        self.set_state(record(TWO, 20))
+        self.assertFalse(self.cli("resume", code=3)["fresh"])
+        self.set_state(record(TWO, 20, 35))
+        accepted = self.cli("resume")
+        self.assertEqual((accepted["sha"], accepted["fresh"]), (TWO, True))
 
     def test_status_versions_survive_stale_and_partial_observations(self):
         self.install_actions_feed()

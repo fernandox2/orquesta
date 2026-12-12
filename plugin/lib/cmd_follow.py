@@ -460,6 +460,15 @@ def rest_identity(snapshot, previous_time):
         return None, f"Cannot corroborate the PR head and state through GitHub REST: {error}"
 
 
+def identity_time(snapshot, compare_heads):
+    times = [snapshot.get("pr_updated_at"), snapshot.get("identity_updated_at")]
+    if compare_heads and snapshot.get("review_version"):
+        # Review pagination verifies the SHA and PR updatedAt on every page. It
+        # does not query the open/closed state, nor date the first poll's checks.
+        times.append(snapshot["review_version"][0])
+    return max((stamp for stamp in times if stamp is not None), default=None)
+
+
 def current_observation(db, ref, allow_cached, goal=None, lease=None):
     """Return a GitHub observation and its current row inside a write transaction."""
     # GitHub does not supply an ordering token for reads. When overlapping
@@ -496,8 +505,9 @@ def current_observation(db, ref, allow_cached, goal=None, lease=None):
         changed = (saved["sha"], saved["state"]) != (snap["sha"], snap["state"])
         if saved["state"] == "MERGED" and changed:
             return saved, row, "GitHub returned a conflicting observation for an already merged PR"
-        old_time = saved.get("identity_updated_at", saved.get("pr_updated_at"))
-        new_time = snap.get("pr_updated_at")
+        compare_heads = saved["sha"] != snap["sha"]
+        old_time = identity_time(saved, compare_heads)
+        new_time = identity_time(snap, compare_heads)
         if old_time is not None and new_time is not None and new_time < old_time and (changed or snap.get("identity_only")):
             return saved, row, "GitHub returned an older PR update"
         if changed and (old_time is None or new_time is None or old_time == new_time):
@@ -505,7 +515,8 @@ def current_observation(db, ref, allow_cached, goal=None, lease=None):
             # A changed row or lease invalidates this pair of reads.
             version = (row["observed"], row["snapshot"], row["lease_epoch"], row["owner"], row["monitor"])
             db.rollback()
-            stamp, conflict = rest_identity(snap, old_time)
+            minimum = max((t for t in (old_time, new_time) if t is not None), default=None)
+            stamp, conflict = rest_identity(snap, minimum)
             db.execute("BEGIN IMMEDIATE")
             row = select(db, url)
             if version != (row["observed"], row["snapshot"], row["lease_epoch"], row["owner"], row["monitor"]):
@@ -557,8 +568,11 @@ def check_stream(url, check):
 def reconcile_check_times(saved, current):
     history = {}
     for check in saved.get("historical_check_times", []) + saved["checks"]:
-        if "event_time" in check and not check.get("uncertainty") and not check.get("attempt_unconfirmed"):
-            history.setdefault(check_stream(current["url"], check), []).append(check)
+        if check.get("uncertainty") or check.get("attempt_unconfirmed"):
+            continue
+        key = check_stream(current["url"], check)
+        if "event_time" in check or (key[0] != "job" and (check["state"] in FAILED or check["state"] in PENDING)):
+            history.setdefault(key, []).append(check)
     if not history:
         return current
     streams = [check_stream(current["url"], check) for check in current["checks"]]
@@ -572,14 +586,17 @@ def reconcile_check_times(saved, current):
             candidates = [item for item in candidates if item["link"] == check["link"]]
         if candidates and not check.get("uncertainty") and not check.get("attempt_unconfirmed"):
             matched.update((key, item["link"]) for item in candidates)
-            old = max(candidates, key=lambda c: (c["event_time"], c["state"] in FAILED, c["state"] in PENDING))
-            field = "event_time"
-            if key[0] == "check" and old["link"] != check["link"] and "started_at" in old and "started_at" in check:
-                field = "started_at"  # Order different executions by start, even if the older one finished later.
-            prior, incoming = old[field], check.get(field)
-            if incoming is not None and incoming < prior:
+            # Compare executions by start even if they share a dashboard URL.
+            # With the same start, later lifecycle events order that execution.
+            starts = key[0] == "check" and "started_at" in check and all("started_at" in c for c in candidates)
+            first = "started_at" if starts else "event_time"
+            old = max(candidates, key=lambda c: (c.get(first, float("-inf")), c.get("event_time", float("-inf")),
+                                                  c["state"] in FAILED, c["state"] in PENDING))
+            field = first if old.get(first) != check.get(first) else "event_time"
+            prior, incoming = old.get(field), check.get(field)
+            if prior is not None and incoming is not None and incoming < prior:
                 check = old
-            elif incoming is None or incoming == prior:
+            elif prior is not None and (incoming is None or incoming == prior):
                 # A tie/undated success cannot defeat a known failure. A completed
                 # check run can advance from running at the same recorded start time.
                 same_run = key[0] != "status" and bool(check["link"]) and old["link"] == check["link"]
@@ -595,11 +612,11 @@ def reconcile_check_times(saved, current):
     # checked against the job API and must not be revived.
     partial = not current.get("checks_complete", True)
     omitted = [c for key, items in history.items() for c in items
-               if (key, c["link"]) not in matched and (partial or key[0] == "status")]
+               if (key, c["link"]) not in matched and (partial or key[0] != "job")]
     if omitted:
         result["historical_check_times"] = omitted
         if not partial and any(c["state"] in FAILED or c["state"] in PENDING for c in omitted):
-            result.update(checks_complete=False, checks_error="The rollup omitted a previously unresolved status context")
+            result.update(checks_complete=False, checks_error="The rollup omitted a previously unresolved check")
     return result
 
 
