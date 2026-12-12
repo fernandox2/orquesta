@@ -38,8 +38,7 @@ python3 scripts/benchmark_review_rounds.py --offline --results review-replay.jso
 python3 -m unittest discover -s test -p 'test_benchmark_review_rounds.py'
 ```
 
-Replay checks both languages and scores the same 20 provider-specific pairs
-on every run. The receipts, verdicts and token totals in replay are synthetic.
+With the default fixtures and one repeat, replay scores 24 pairs across the two providers, including both direct-import controls. The receipts, verdicts and token totals in replay are synthetic.
 The tests also exercise the public Claude and Codex launchers using fake native
 executables. Offline replay measures the evaluator. Provider costs require live runs, and human timing requires participants.
 
@@ -50,8 +49,7 @@ revision. Keep the holdout out of tuning and preserve the oracle criteria across
 arms. Pin the native CLI versions and exact model IDs, and use the same account,
 provider settings, tool permissions, and timeout throughout each provider's run.
 Use a new result file for every campaign. Three repeats rotate the execution
-order so each arm goes first once per case. Each repeat schedules 60 reviews
-per provider and uses real quota.
+order so each arm goes first once per case. For each provider, the default 12 histories × 3 strategies × 2 revisions schedule 72 live reviews per repeat. The two commands below request 216 Claude reviews and 216 Codex reviews, or 432 in total. Selecting individual histories with `--case` reduces this count to six reviews per selected history, per provider and repeat.
 
 ```sh
 python3 scripts/build_codex.py
