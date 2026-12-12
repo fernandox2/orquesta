@@ -1006,3 +1006,90 @@ class SymbolTests(OrquestaTestCase):
             with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
                 cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
         self.assertIn("def price(", source.read_text())
+
+    def test_sparse_linked_worktree_cannot_rename_without_its_tracked_caller(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("pricing.py").write_text("def price(): return 7\n")
+        Path("visible").mkdir()
+        Path("visible/included.txt").write_text("included\n")
+        Path("outside").mkdir()
+        Path("outside/caller.py").write_text("from pricing import price\nassert price() == 7\n")
+        self.git("add", ".", cwd=self.repo)
+        self.git("commit", "-qm", "Tracked caller", cwd=self.repo)
+        checkout = (Path(self.tmp) / "sparse").resolve()
+        self.git("worktree", "add", "-b", "sparse-rename", str(checkout), cwd=self.repo)
+        self.repo = checkout
+        os.chdir(checkout)
+        self.git("sparse-checkout", "set", "--cone", "--sparse-index", "visible", cwd=checkout)
+        self.assertFalse(Path("outside/caller.py").exists())
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        preview = self.payload(*args)
+        self.assertTrue(preview["incomplete"])
+        self.assertIn("def subtotal", preview["patch"])
+        self.assertIn("sparse checkout", self.invoke(*args, "--apply").stderr)
+        self.assertIn("def price(", Path("pricing.py").read_text())
+        self.git("sparse-checkout", "disable", cwd=checkout)
+        subprocess.run([sys.executable, "-B", "-m", "outside.caller"], check=True, capture_output=True)
+        self.payload(*args, "--apply")
+        subprocess.run([sys.executable, "-B", "-m", "outside.caller"], check=True, capture_output=True)
+
+    def test_missing_or_staged_deleted_tracked_typescript_sources_require_preview(self):
+        self.require_typescript()
+        Path("model.mts").write_text("export function price() { return 7; }\n")
+        missing = Path("caller.mts")
+        missing.write_text('import { price } from "./model.mts";\nprice();\n')
+        self.git("add", "model.mts", missing.name, cwd=self.repo)
+        self.git("commit", "-qm", "Tracked sources", cwd=self.repo)
+        missing.unlink()
+        args = ["rename", "model.mts:1:17", "--to", "subtotal"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn(missing.name, self.invoke(*args, "--apply").stderr)
+        self.git("add", "-u", cwd=self.repo)
+        self.assertIn(missing.name, self.invoke(*args, "--apply").stderr)
+        self.git("restore", "--staged", "--worktree", "--", missing.name, cwd=self.repo)
+        ignored = Path(".venv/another.mts")
+        ignored.parent.mkdir()
+        ignored.write_text('import { price } from "../model.mts";\nprice();\n')
+        self.git("add", "-f", ignored.as_posix(), cwd=self.repo)
+        self.assertIn(ignored.as_posix(), self.invoke(*args, "--apply").stderr)
+        self.assertIn("function price(", Path("model.mts").read_text())
+
+    def test_uninitialized_submodule_cannot_hide_consumers(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        dependency = self.git_repo(str(Path(self.tmp) / "dependency"), remote=False)
+        (Path(dependency) / "caller.py").write_text("from pricing import price\nprice()\n")
+        self.git("add", "caller.py", cwd=dependency)
+        self.git("commit", "-qm", "Consumer", cwd=dependency)
+        Path("pricing.py").write_text("def price(): return 7\n")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/pkg", cwd=self.repo)
+        self.git("add", "pricing.py", cwd=self.repo)
+        self.git("commit", "-qm", "Add submodule", cwd=self.repo)
+        self.git("submodule", "deinit", "-f", "--", "vendor/pkg", cwd=self.repo)
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("submodule", self.invoke(*args, "--apply").stderr)
+        self.assertIn("def price(", Path("pricing.py").read_text())
+
+    def test_skip_worktree_bit_set_during_publication_rolls_back(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source, hidden = Path("pricing.py"), Path(".venv/runner.cfg")
+        source.write_text("def price(): return 7\n")
+        hidden.parent.mkdir()
+        hidden.write_text("fixture\n")
+        self.git("add", source.name, cwd=self.repo)
+        self.git("add", "-f", hidden.as_posix(), cwd=self.repo)
+        self.git("commit", "-qm", "Full worktree", cwd=self.repo)
+        publish = cmd_symbols.publish_source
+        def hide_during_publication(*args):
+            publish(*args)
+            self.git("update-index", "--skip-worktree", hidden.as_posix(), cwd=self.repo)
+        args = mock.Mock(location=(source.name, 1, 5), to="subtotal", apply=True)
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=hide_during_publication):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "skip-worktree"):
+                cmd_symbols.analyze("rename", args)
+        self.assertIn("def price(", source.read_text())
+        self.assertTrue(hidden.is_file())
+        self.assertIn("skip-worktree", self.invoke("rename", "pricing.py:1:5", "--to", "subtotal", "--apply").stderr)

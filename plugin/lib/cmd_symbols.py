@@ -43,16 +43,59 @@ def location(value):
     return file, row, column
 
 
-def sources(root, suffixes):
-    entries = policy.split_paths(policy.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))
-    result = set()
-    for p in entries:
-        file = root / p
-        if file.suffix not in suffixes or {"node_modules", ".venv", "__pycache__"}.intersection(Path(p).parts):
+def source_inventory(root, suffixes):
+    paths, omitted = set(), {}
+    def note(reason, path):
+        examples = omitted.setdefault(reason, [])
+        if len(examples) < 3:
+            examples.append(path)
+
+    sparse = policy.git_text(root, "config", "--bool", "core.sparseCheckout", required=False) == "true"
+    if sparse:
+        note("sparse checkout", "core.sparseCheckout")
+    # Do not expand a sparse index just to build a partial preview.
+    flags = ("--sparse",) if sparse else ()
+    records = policy.git(root, "ls-files", "--cached", "--stage", "-t", *flags, "-z")
+    tracked = set()
+    for entry in policy.split_paths(records):
+        header, relative = entry.split("\t", 1)
+        status, mode, _, stage = header.split()
+        if status == "S" or mode == "040000":
+            note("skip-worktree entry", relative)
+        if mode == "160000":
+            # The superproject index cannot enumerate consumers in the submodule.
+            note("tracked submodule outside the verified source graph", relative)
+        if Path(relative).suffix not in suffixes:
             continue
-        if file.resolve() != file or file.is_file():
-            result.add(p)  # Links count toward the inventory even though engines cannot edit them.
-    return sorted(result)
+        if stage != "0":
+            note("unmerged tracked source", relative)
+        tracked.add(relative)
+
+    # A staged removal is absent from ls-files. Recover its path and type from
+    # the HEAD-to-index diff, including gitlinks which have no source suffix.
+    deleted = policy.split_paths(policy.git(root, "diff", "--cached", "--raw", "--no-renames", "--diff-filter=D", "-z", "--"))
+    for header, relative in zip(deleted[::2], deleted[1::2]):
+        if Path(relative).suffix in suffixes or header.startswith(":160000 "):
+            note("staged deletion from the tracked source graph", relative)
+    others = policy.split_paths(policy.git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    for relative in sorted(tracked.union(others)):
+        file = root / relative
+        if file.suffix not in suffixes:
+            continue
+        if {"node_modules", ".venv", "__pycache__"}.intersection(Path(relative).parts):
+            if relative in tracked:
+                note("tracked source excluded by the symbol engine", relative)
+        elif file.resolve() != file or file.is_file():
+            paths.add(relative)  # Linked paths still count toward the inventory even though engines cannot edit them.
+        elif relative in tracked:
+            note("missing tracked source", relative)
+    warnings = [reason + ": " + ", ".join(examples) for reason, examples in omitted.items()]
+    return sorted(paths), warnings
+
+
+def require_materialized_sources(warnings):
+    if warnings:
+        raise policy.WorkflowError("Only a preview is available for an incomplete tracked source graph. " + ". ".join(warnings))
 
 
 def file_stamp(path):
@@ -750,6 +793,8 @@ def verify_configuration(inputs):
 
 
 def verify_sources(root, suffixes, expected, collection_context=None):
+    paths, omissions = source_inventory(root, suffixes)
+    require_materialized_sources(omissions)
     if collection_context is not None:
         try:
             _, _, current = pytest_context(root)
@@ -757,7 +802,7 @@ def verify_sources(root, suffixes, expected, collection_context=None):
             raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.") from error
         if current != collection_context:
             raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.")
-    if sources(root, suffixes) != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
+    if paths != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
         raise policy.WorkflowError("Repository sources changed during analysis or publication. Run the command again.")
 
 
@@ -838,7 +883,9 @@ def analyze(command, args):
             with rename_lock(lock):
                 if journal.exists():
                     recover(root, journal)
-    paths = sources(root, suffixes)
+    paths, omissions = source_inventory(root, suffixes)
+    if apply:
+        require_materialized_sources(omissions)
     if file not in paths:
         raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
     linked = {p for p in paths if (root / p).resolve() != root / p}
@@ -847,6 +894,9 @@ def analyze(command, args):
     report = engine_report(root, {"file": file, "line": line, "column": column,
                                   "to": new_name, "files": [p for p in regular if not p.endswith(".pyi")],
                                   "impact": command == "impact"}, python)
+    if omissions:
+        report["incomplete"] = True
+        report["warnings"].extend("Incomplete tracked source graph: " + warning for warning in omissions)
     if linked:
         report["incomplete"] = True
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
