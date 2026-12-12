@@ -160,7 +160,8 @@ class WaitCiTests(OrquestaTestCase):
                 "state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "reviewDecision": "",
                 "statusCheckRollup": nodes}
         jobs = [{"check_run_url": "https://api.github.com/repos/test/repo/check-runs/" + str(key),
-                 "id": key, "run_id": 17, "name": "unit", "head_sha": snap["headRefOid"]} for key in (92, 76)]
+                 "id": key, "run_id": 17, "run_attempt": attempt, "name": "unit", "head_sha": snap["headRefOid"]}
+                for key, attempt in ((92, 2), (76, 1))]
         self.fake("gh", f"""
             if ARGV[:2] == ["pr","view"]:
                 snap = {snap!r}
@@ -168,10 +169,13 @@ class WaitCiTests(OrquestaTestCase):
                     snap["statusCheckRollup"] = [dict(r, conclusion="SUCCESS") for r in snap["statusCheckRollup"]]
                     snap["statusCheckRollup"].append({lint!r})
                 print(json.dumps(snap))
-            elif ARGV[0] == "api" and any("/runs/17/jobs?filter=latest" in v for v in ARGV):
+            elif ARGV[0] == "api" and any("/runs/17/jobs?filter=" in v for v in ARGV):
+                history = any("filter=all" in v for v in ARGV)
                 current = {jobs!r} if os.getenv("TEST_BOTH_JOBS") else {jobs!r}[:1]
                 if os.getenv("TEST_DROPPED"):
-                    current = [dict(id=93, name="lint", head_sha="a" * 40, run_id=17)]
+                    current = [dict(id=93, name="lint", head_sha="a" * 40, run_id=17, run_attempt=3)]
+                if history:
+                    current = {jobs!r} + ([current[0]] if os.getenv("TEST_DROPPED") else [])
                 print(json.dumps([dict(total_count=len(current), jobs=current)]))
             """)
         self.assertEqual(self.wait_ci("--diagnose", minutes="0").returncode, 0)

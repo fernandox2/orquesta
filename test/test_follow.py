@@ -417,10 +417,77 @@ class FollowTests(OrquestaTestCase):
             with self.subTest(unpublished=unpublished):
                 self.set_state(observation(statusCheckRollup=[{**failed, "conclusion": "SUCCESS"}, lint], latest=unpublished))
                 self.assertNotEqual(wait().returncode, 0)
-                self.assertFalse(self.cli("resume", code=3)["fresh"])
+                unresolved = self.cli("resume")
+                self.assertTrue(unresolved["fresh"])
+                self.assertFalse(unresolved["checks_complete"])
+                self.assertEqual(unresolved["decision"], "waiting-checks")
         mismatched = [{**active, "id": 100}]
         self.set_state(observation(statusCheckRollup=[unit, lint], latest=mismatched))
-        self.assertFalse(self.cli("resume", code=3)["fresh"])
+        self.assertFalse(self.cli("resume")["checks_complete"])
+
+    def test_current_and_historical_attempts_must_agree_before_settling_a_rerun(self):
+        self.fake("gh", """
+            data = json.load(open(os.environ["TEST_PR_STATE"]))
+            if ARGV[:2] == ["pr", "view"]:
+                print(json.dumps(data))
+            elif ARGV[0] == "api" and any("/jobs?filter=" in arg for arg in ARGV):
+                key = "all_jobs" if any("filter=all" in arg for arg in ARGV) else "latest_jobs"
+                jobs = data[key]
+                if jobs == "forbidden":
+                    print("HTTP 403: forbidden", file=sys.stderr)
+                    sys.exit(1)
+                if "publish_after" in data and key == "latest_jobs":
+                    with open(LOG) as log:
+                        polls = sum(any("filter=latest" in arg for arg in json.loads(line)["argv"]) for line in log)
+                    if polls <= data["publish_after"]:
+                        jobs = []
+                print(json.dumps([dict(total_count=len(jobs),jobs=jobs)]))
+            else:
+                sys.exit(1)
+        """)
+        def job(number, attempt):
+            return {"id": number, "name": "unit", "run_id": 42, "run_attempt": attempt, "head_sha": ONE}
+
+        def item(job, outcome):
+            return {"name": "unit", "status": "COMPLETED", "conclusion": outcome,
+                    "detailsUrl": f"https://github.com/example/project/actions/runs/42/job/{job['id']}"}
+
+        def wait(minutes="0"):
+            return self.run_orquesta("wait-ci", "7", "--interval", "0", "--max-minutes", minutes, cwd=self.repo)
+
+        # Job IDs are opaque, including when a newer attempt has a smaller ID.
+        old, new = job(201, 1), job(105, 2)
+        for older, newer, settled in (("SUCCESS", "FAILURE", "failed"), ("FAILURE", "SUCCESS", "goal-met")):
+            rollup = [item(old, older), item(new, newer)]
+            self.set_state(observation(statusCheckRollup=rollup, latest_jobs=[old], all_jobs=[old, new]))
+            uncertain = self.cli("follow", "7", "--once")
+            self.assertEqual((uncertain["decision"], uncertain["checks_complete"]), ("waiting-checks", False))
+            self.assertEqual(wait().returncode, 2)
+            self.set_state(observation(statusCheckRollup=rollup, latest_jobs=[new], all_jobs=[old, new]))
+            result = self.cli("resume")
+            self.assertEqual((result["decision"], result["checks_complete"]), (settled, True))
+            self.assertEqual(wait().returncode, 1 if settled == "failed" else 0)
+
+        external = {"context": "external", "state": "FAILURE", "targetUrl": "https://checks.example/failure"}
+        self.set_state(observation(statusCheckRollup=[item(new, "SUCCESS"), external], latest_jobs="forbidden"))
+        result = self.cli("resume")
+        self.assertEqual((result["decision"], result["fresh"], result["checks_complete"]), ("failed", True, False))
+        failure = wait("1")
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.assertIn(external["targetUrl"], failure.stdout)
+        self.assertIn("403", failure.stderr)
+        self.set_state(observation(state="MERGED", statusCheckRollup=[item(new, "SUCCESS"), external], latest_jobs="forbidden"))
+        terminal = self.cli("resume")
+        self.assertEqual((terminal["decision"], terminal["fresh"], terminal["checks_complete"]), ("merged", True, False))
+        self.assertEqual([check["state"] for check in terminal["checks"]], ["FAILURE"])
+
+        before = len(self.fake_calls("gh"))
+        latest_queries = sum(any("filter=latest" in a for a in c["argv"]) for c in self.fake_calls("gh"))
+        self.set_state(observation(statusCheckRollup=[item(new, "SUCCESS")], latest_jobs=[new], publish_after=latest_queries + 4))
+        self.assertEqual(wait("1").returncode, 0)
+        polls = [c["argv"] for c in self.fake_calls("gh")[before:]]
+        self.assertEqual(sum(any("filter=latest" in a for a in call) for call in polls), 5)
+        self.assertFalse(any("filter=all" in arg for call in polls for arg in call))
 
     def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))

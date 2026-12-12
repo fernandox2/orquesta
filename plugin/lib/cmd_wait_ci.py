@@ -90,6 +90,8 @@ def ejecutar_gh(argumentos, timeout=30):
 def rollup_check(item):
     if not isinstance(item, dict):
         raise GhFalla("unexpected check in PR rollup")
+    if "uncertainty" in item:
+        return {"name": item["name"], "bucket": "unconfirmed", "link": item["detailsUrl"], "detail": item["uncertainty"]}
     state = item.get("conclusion") or item.get("state") or item.get("status")
     if state == "SUCCESS":
         bucket = "pass"
@@ -128,11 +130,11 @@ def action_job(pr_url, link_url):
     return pr.hostname, *job.groups()
 
 
-def current_job_ids(host, repo, run, head):
+def jobs_for_run(host, repo, run, head, scope):
     try:
         pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
-                             f"repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100"])
-    except GhFalla as error:
+                             f"repos/{repo}/actions/runs/{run}/jobs?filter={scope}&per_page=100"])
+    except (GhAusente, GhFalla) as error:
         raise JobsUnavailable(str(error)) from error
     try:
         if not isinstance(pages, list) or not pages or any(not isinstance(page["jobs"], list) for page in pages):
@@ -140,17 +142,54 @@ def current_job_ids(host, repo, run, head):
         jobs = [job for page in pages for job in page["jobs"]]
         if any(type(page["total_count"]) is not int or page["total_count"] != len(jobs) for page in pages):
             raise ValueError
-        members = set()
+        members = {}
         for job in jobs:
             if (type(job["id"]) is not int or job["id"] < 1 or job["run_id"] != run or job["head_sha"] != head
                     or not isinstance(job["name"], str) or not job["name"]):
                 raise ValueError
-            members.add((job["name"], job["id"]))
+            attempt = job.get("run_attempt")
+            if attempt is not None and (type(attempt) is not int or attempt < 1):
+                raise ValueError
+            members[job["name"], job["id"]] = attempt
         if len({job_id for _, job_id in members}) != len(jobs):
             raise ValueError
         return members
     except (KeyError, TypeError, ValueError, IndexError):
         raise GhFalla("incomplete list of current jobs for the PR head") from None
+
+
+def actions_attempts(items, job_ids, url, head, run):
+    parsed = urlsplit(url)
+    repo = "/".join(parsed.path.split("/")[1:3])
+    observed = {(item["name"], job_ids[item["detailsUrl"]]): item for item in items}
+    unresolved = [item for item in items if rollup_check(item)["bucket"] == "pending"]
+    reason = "Actions has not published the current jobs for this head"
+    try:
+        active = jobs_for_run(parsed.hostname, repo, run, head, "latest")
+        if active and active.keys() == observed.keys() and len(observed) == len(items):
+            return items
+        if active and active.keys() < observed.keys() and len(observed) == len(items):
+            # Job IDs and timestamps do not establish attempt order. Confirm omitted jobs
+            # were retired and that no newer attempt exists before trusting a partial match.
+            history = jobs_for_run(parsed.hostname, repo, run, head, "all")
+            if (observed.keys() <= history.keys() and all(history.values())
+                    and all(attempt in (None, history[key]) for key, attempt in active.items())):
+                newest = max(history.values())
+                if all(key in active for key, attempt in history.items() if attempt == newest):
+                    return [item for key, item in observed.items() if key in active]
+        if active:
+            reason = "The PR rollup and Actions disagree about the current attempt"
+    except JobsUnavailable as error:
+        reason = str(error)
+        # A lone failed check is itself a negative observation on this head. Access
+        # failure supplies no contrary job membership; an empty latest response does.
+        if len(items) == 1 and rollup_check(items[0])["bucket"] == "fail":
+            unresolved = items
+    except GhFalla as error:
+        reason = str(error)
+    marker = {"name": f"Actions run {run}", "status": "PENDING", "uncertainty": reason,
+              "detailsUrl": f"https://{parsed.netloc}/{repo}/actions/runs/{run}"}
+    return [*unresolved, marker]
 
 
 def latest_check_attempts(raw, url=None, head=None):
@@ -172,26 +211,7 @@ def latest_check_attempts(raw, url=None, head=None):
     current = []
     for key, items in groups.items():
         if key[0] == "actions":
-            # A rerun can drop a matrix job completely. Resolve the entire run,
-            # including unique names, using the job IDs for this exact commit.
-            parsed = urlsplit(url)
-            repo = "/".join(parsed.path.split("/")[1:3])
-            try:
-                active = current_job_ids(parsed.hostname, repo, key[1], head)
-            except JobsUnavailable:
-                # A single non-passing check on this head still blocks, even without Actions read permission.
-                if len(items) == 1 and rollup_check(items[0])["bucket"] in ("fail", "pending"):
-                    current.extend(items)
-                    continue
-                raise
-            available = {(item["name"], job_ids[item["detailsUrl"]]) for item in items}
-            if not active.issubset(available):
-                raise GhFalla("check runs changed while reading the PR head")
-            # The rollup can publish a queued job before the latest-jobs list catches up.
-            items = [item for item in items if (item["name"], job_ids[item["detailsUrl"]]) in active
-                     or rollup_check(item)["bucket"] == "pending"]
-            if not items:
-                raise GhFalla("no current Actions jobs could be confirmed for the PR head")
+            items = actions_attempts(items, job_ids, url, head, key[1])
         elif len(items) > 1 and key[0] == "status":
             dates = []
             for item in items:
@@ -246,7 +266,7 @@ def evaluar(opciones):
     failures = [c for c in checks if c.get("bucket") in BUCKETS_FALLIDOS]
     if failures and opciones.get("diagnose"):
         return checks, None
-    pendientes = [c for c in checks if c.get("bucket") not in ("pass", "skipping", *BUCKETS_FALLIDOS)]
+    pendientes = [c for c in checks if c.get("bucket") not in ("pass", "skipping", "unconfirmed", *BUCKETS_FALLIDOS)]
     if pendientes:
         announced = opciones.setdefault("announced_failures", set())
         for check in failures:
@@ -257,6 +277,9 @@ def evaluar(opciones):
         return None, f"{len(pendientes)} of {len(checks)} checks pending"
     if failures:
         return checks, None
+    uncertain = [c for c in checks if c.get("bucket") == "unconfirmed"]
+    if uncertain:
+        return None, "; ".join(f"{c['name']}: {c['detail']}" for c in uncertain)
     incomplete = [name for name in opciones.get("required", []) if not any(check.get("name") == name for check in checks)
                   or any(check.get("bucket") != "pass" for check in checks if check.get("name") == name)]
     if incomplete:
@@ -320,13 +343,17 @@ def informar(checks, snapshot=None):
     if not fallidos:
         print(f"Green: {len(checks)} checks")
         return 0
-    print(f"{len(fallidos)} of {len(checks)} checks failed:")
+    confirmed = [check for check in checks if check.get("bucket") != "unconfirmed"]
+    print(f"{len(fallidos)} of {len(confirmed)} checks failed:")
     if snapshot:
         print(f"PR head: {snapshot[0]}")
     for index, check in enumerate(fallidos):
         print(f"- {check.get('name')}: {check.get('link') or 'no link'}")
         if snapshot and index < 3:
             diagnose(check, *snapshot)
+    for check in checks:
+        if check.get("bucket") == "unconfirmed":
+            print(f"{check['name']}: {check['detail']}", file=sys.stderr)
     return 1
 
 

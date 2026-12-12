@@ -145,6 +145,8 @@ def check_history(raw, head, url):
         state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
         checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
                        "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
+        if "uncertainty" in item:
+            checks[-1]["uncertainty"] = item["uncertainty"]
     return sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))
 
 
@@ -173,6 +175,11 @@ def observe(pr, confirm_approval=False):
             review, merge = record["reviewDecision"] or "", record["mergeStateStatus"]
             try:
                 checks = check_history(record["statusCheckRollup"], head, url)
+                unresolved = [f"{c['name']}: {c['uncertainty']}" for c in checks if "uncertainty" in c]
+                if unresolved:
+                    details_error = "; ".join(unresolved)
+                    if record["state"] in TERMINAL:
+                        checks = [c for c in checks if "uncertainty" not in c]
             except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as error:
                 if record["state"] not in TERMINAL:
                     raise
@@ -180,7 +187,7 @@ def observe(pr, confirm_approval=False):
         evidence = {"checks_complete": details_error is None}
         if details_error is not None:
             evidence["checks_error"] = details_error
-        elif confirm_approval and record["state"] == "OPEN" and review in ("", "APPROVED"):
+        if confirm_approval and record["state"] == "OPEN" and review in ("", "APPROVED"):
             evidence["head_review"] = head_review(url, head, review)
         return {**evidence, "url": url, "number": number, "sha": head, "state": record["state"], "draft": record["isDraft"],
                 "review": review, "merge": merge, "checks": checks}
@@ -425,7 +432,7 @@ def main(command, argv):
             print(change)
         print(result["next"])
         if not result.get("checks_complete", True):
-            print(f"Check history unavailable: {result['checks_error']}")
+            print(f"Check history incomplete: {result['checks_error']}")
         for check in result["checks"]:
             label = (check["workflow"] + " / ") if check["workflow"] else ""
             print(f"  {label}{check['name']} · {check['state']} {check['link']}".rstrip())
