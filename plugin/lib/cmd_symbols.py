@@ -30,6 +30,8 @@ import orquesta_policy as policy
 from orquesta_workflow import guard_worktree
 
 JS_EXTENSIONS = {".ts", ".tsx", ".cts", ".mts", ".js", ".jsx", ".mjs", ".cjs"}
+TEXT_EXAMPLES = {".md", ".rst", ".txt"}
+NODE_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
 # Rope covers .py; notebooks, compiled modules, templates and alternate script
 # formats can call the same API without producing locations in the language service.
 OTHER_PYTHON_EXTENSIONS = {".pyw", ".pyc", ".pyo", ".pyz", ".pyzw", ".pyx", ".pxi", ".pxd",
@@ -73,6 +75,20 @@ def location(value):
     return file, row, column
 
 
+def untracked_executable(path):
+    if sys.platform != "win32":
+        return os.access(path, os.X_OK)
+    # Windows X_OK only tests existence. Native executable and script suffixes
+    # (including configured PATHEXT entries) determine direct launchability.
+    extensions = {".exe", ".com", ".bat", ".cmd", ".ps1"}
+    extensions.update(item.strip().casefold() for item in os.environ.get("PATHEXT", "").split(";") if item.strip())
+    return path.suffix.casefold() in extensions
+
+
+def doctest_examples(text):
+    return ">>>" in text and re.search(r"(?m)^[^\S\r\n]*>>>(?:\s|$)", text) is not None
+
+
 def source_inventory(root, suffixes):
     paths, omitted, settings = set(), {}, set()
     def note(reason, path):
@@ -96,6 +112,9 @@ def source_inventory(root, suffixes):
         if python and unverified_python_source(root, relative, executable):
             note("Python source outside Rope's verified formats", relative)
             return
+        if not executable and (file.name in NODE_LOCKFILES or python and file.suffix.lower() in TEXT_EXAMPLES):
+            settings.add(relative)
+            return
         if file.name == "package.json" or (file.name == "tsconfig.json" and not python) or file.name == policy.POLICY_FILE or (
                 python and file.name in PYTEST_CONFIG):
             settings.add(relative)
@@ -115,7 +134,7 @@ def source_inventory(root, suffixes):
             note("tracked submodule outside the verified source graph", relative)
         if Path(relative).suffix not in suffixes:
             if mode not in ("160000", "040000"):
-                outside_engine(relative, mode == "100755" or os.access(root / relative, os.X_OK), True)
+                outside_engine(relative, mode == "100755", True)
             continue
         if stage != "0":
             note("unmerged tracked source", relative)
@@ -132,7 +151,7 @@ def source_inventory(root, suffixes):
     for relative in sorted(tracked.union(others)):
         file = root / relative
         if file.suffix not in suffixes:
-            outside_engine(relative, os.access(file, os.X_OK), False)
+            outside_engine(relative, untracked_executable(file), False)
             continue
         if (re.search(r"\.(?:config|setup)\.[cm]?[jt]sx?$", file.name, re.I)
                 or python and file.name in {"setup.py", "noxfile.py", "fabfile.py", "dodo.py", "unittest.py", "pytest.py"}):
@@ -468,7 +487,8 @@ def pytest_context(root):
         for directory in directories:
             if (Path(folder) / directory).is_symlink():
                 raise ValueError("linked directory outside the verified scan")
-        files.extend((Path(folder) / n).relative_to(root).as_posix() for n in names if n in (*PYTEST_CONFIG, "conftest.py"))
+        files.extend((Path(folder) / n).relative_to(root).as_posix() for n in names
+                     if n in (*PYTEST_CONFIG, "conftest.py") or n.lower().startswith("test") and n.lower().endswith(".txt"))
     policies = rename_policies(root)
     environment = [os.environ.get(key, "") for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")]
     digest = hashlib.sha256(json.dumps([sorted(files), policies, environment], sort_keys=True).encode()).hexdigest()
@@ -550,8 +570,15 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
         try:
             if path.resolve() != path or path.exists() and not path.is_file():
                 raise ValueError("irregular configuration")
+            if relative.suffix.lower() == ".txt" and path.stat().st_size > 1024 * 1024:
+                warnings.append(f"Cannot verify doctest examples in {relative}; inspect the preview.")
+                continue
             data = path.read_bytes()
             inputs[str(path)] = hashlib.sha256(data).hexdigest()
+            if relative.suffix.lower() == ".txt":
+                if doctest_examples(data.decode("utf-8-sig")):
+                    warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
+                continue
             if name == "conftest.py":
                 raise ValueError("plugin outside the verified sources")
             options, entry_points, dynamic = python_tool_settings(path, data)
@@ -589,12 +616,29 @@ def direct_node_check(command, cwd, root, files):
     return True
 
 
+def dependency_lock(name, data):
+    # These formats describe package resolution, while executable npm commands
+    # live in the separate manifest and still go through direct_node_check.
+    if name in {"package-lock.json", "npm-shrinkwrap.json"}:
+        value = json.loads(data)
+        return (isinstance(value, dict) and type(value.get("lockfileVersion")) is int
+                and value["lockfileVersion"] in {1, 2, 3}
+                and not value.keys() - {"name", "version", "lockfileVersion", "requires", "packages", "dependencies"}
+                and isinstance(value.get("packages", {} if value["lockfileVersion"] == 1 else None), dict)
+                and isinstance(value.get("dependencies", {}), dict))
+    if name == "pnpm-lock.yaml":
+        return re.match(r"""\AlockfileVersion:\s*['"]?\d+(?:\.\d+)?['"]?[ \t]*\r?(?:\n|$)""", data) is not None
+    return (data.startswith("#") and not data.startswith("#!") and ("# yarn lockfile v1" in data[:1024]
+            or re.search(r"(?m)^__metadata:\s*\n[ \t]+version:[ \t]+\d+", data[:2048]) is not None))
+
+
 def runtime_settings(root, settings, files, names, python, configuration):
     warnings, scripts = [], {}
     for relative in settings:
         path = root / relative
         try:
-            if path.resolve() != path or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            size_limit = (32 if path.name in NODE_LOCKFILES else 1) * 1024 * 1024
+            if path.resolve() != path or not path.is_file() or path.stat().st_size > size_limit:
                 raise ValueError
             raw = path.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
@@ -604,6 +648,14 @@ def runtime_settings(root, settings, files, names, python, configuration):
                 continue
             configuration[str(path)] = digest
             data = raw.decode("utf-8-sig")
+            if path.name in NODE_LOCKFILES:
+                if not dependency_lock(path.name, data):
+                    raise ValueError("unknown dependency lock format")
+                continue
+            if python and path.suffix.lower() in TEXT_EXAMPLES:
+                if doctest_examples(data):
+                    warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
+                continue
             if path.suffix == ".json":
                 value = json.loads(data)
                 if not isinstance(value, dict):
@@ -662,6 +714,10 @@ def python_apply_boundary(tree, symbol):
                 or isinstance(node, ast.keyword) and node.arg == "specname" and isinstance(node.value, ast.Constant)
                 and pytest_collection_hook(node.value.value)):
             return "Custom pytest collection hook or plugin"
+        if ((isinstance(node, ast.ImportFrom) and node.module == "doctest")
+                or isinstance(node, ast.Import) and any(alias.name == "doctest" for alias in node.names)
+                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_examples(node.value)):
+            return "Python doctest loading or executable examples"
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
             return "The symbol is also present in runtime string data"
         if isinstance(node, ast.Name):
@@ -962,6 +1018,8 @@ def verify_configuration(inputs):
             except (FileNotFoundError, NotADirectoryError):
                 changed = True
         if changed:
+            if file.suffix.lower() in TEXT_EXAMPLES:
+                raise policy.WorkflowError(f"Python doctest input changed: {path}. Run the command again.")
             if file.name in (*PYTEST_CONFIG, "conftest.py"):
                 raise policy.WorkflowError(f"Python pytest collection configuration changed: {path}. Run the command again.")
             raise policy.WorkflowError(f"TypeScript configuration changed or a runtime source changed: {path}. Run the command again.")
@@ -1114,7 +1172,7 @@ def analyze(command, args):
         runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
     if runtime_warnings:
         report["incomplete"] = True
-        report["warnings"].extend(runtime_warnings)
+        report["warnings"].extend(warning for warning in runtime_warnings if warning not in report["warnings"])
     if not python:
         collection_context = policy_context
     if python:

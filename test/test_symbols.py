@@ -1243,3 +1243,109 @@ class SymbolTests(OrquestaTestCase):
             self.assertEqual(impact["tests"], ["pricing.test.mts"])
             self.payload("rename", "pricing.mts:1:17", "--to", "subtotal", "--apply")
         subprocess.run(["node", "--test", "pricing.test.mts"], check=True, capture_output=True)
+
+    def test_pytest_text_doctest_cannot_keep_an_old_import(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("def price(): return 7\n")
+        doc = Path("test_pricing.txt")
+        doc.write_text("Price example\n\n    >>> from pricing import price\n    >>> price()\n    7\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        pytest = shutil.which("pytest")
+        if pytest:
+            result = subprocess.run([pytest, "-q"], env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": str(self.repo)},
+                                    capture_output=True, text=True, check=True)
+            self.assertIn("1 passed", result.stdout)
+        for sources in ("tracked", "ignored"):
+            with self.subTest(sources=sources):
+                if sources == "tracked":
+                    self.git("add", doc.name, cwd=self.repo)
+                else:
+                    self.git("rm", "--cached", doc.name, cwd=self.repo)
+                    with Path(".gitignore").open("a") as stream:
+                        stream.write("test_pricing.txt\n")
+                self.assertTrue(self.payload(*args)["incomplete"])
+                self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+                self.assertIn("def price()", source.read_text())
+        doc.unlink()
+        Path("guide.md").write_text("An ordinary prose mention of price.\n")
+        self.payload(*args, "--apply")
+
+    def test_index_modes_and_windows_untracked_launchability(self):
+        self.git("add", ".gitignore", cwd=self.repo)
+        plain, launcher = Path("notes.txt"), Path("hook.cmd")
+        plain.write_text("plain notes\n")
+        launcher.write_text("@echo off\n")
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, {"PATHEXT": ".EXE;.CMD;.BAT"}), \
+                mock.patch.object(cmd_symbols.os, "access", return_value=True):
+            _, warnings, _ = cmd_symbols.source_inventory(self.repo, {".py", ".pyi"})
+            self.assertNotIn(".gitignore", " ".join(warnings))
+            self.assertNotIn("notes.txt", " ".join(warnings))
+            self.assertIn("hook.cmd", " ".join(warnings))
+            with mock.patch.dict(os.environ, {"PATHEXT": ".EXE;.TXT"}):
+                _, warnings, _ = cmd_symbols.source_inventory(self.repo, {".py", ".pyi"})
+                self.assertIn("notes.txt", " ".join(warnings))
+            self.git("update-index", "--chmod=+x", ".gitignore", cwd=self.repo)
+            _, warnings, _ = cmd_symbols.source_inventory(self.repo, {".py", ".pyi"})
+            self.assertIn(".gitignore", " ".join(warnings))
+
+    def test_npm_lockfile_preserves_a_real_typescript_test_and_compiler(self):
+        self.require_typescript()
+        source, consumer = Path("pricing.mts"), Path("pricing.test.mts")
+        source.write_text("export function price() { return 7; }\n")
+        consumer.write_text('import { price } from "./pricing.mts";\nif (price() !== 7) throw Error();\n')
+        Path("package.json").write_text(json.dumps({"name":"pricing-fixture", "version":"1.0.0", "private": True,
+            "type":"module", "scripts":{"test":"node --test pricing.test.mts"},
+            "devDependencies":{"typescript":"file:" + os.environ["ORQUESTA_TEST_TYPESCRIPT"]}}))
+        subprocess.run(["npm", "install", "--package-lock-only", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
+                       check=True, capture_output=True)
+        lock = Path("package-lock.json")
+        self.assertIn("typescript", lock.read_text())
+        self.git("add", "package.json", lock.name, source.name, consumer.name, cwd=self.repo)
+        subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
+        args = ["rename", "pricing.mts:1:17", "--to", "subtotal"]
+        self.assertFalse(self.payload(*args)["incomplete"])
+        self.payload(*args, "--apply")
+        subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
+        self.assertIn("import { subtotal }", consumer.read_text())
+        self.assertEqual(self.git("diff", "--", lock.name, cwd=self.repo), "")
+
+    def test_dependency_lock_recognition_keeps_launchers_and_unknown_formats_in_preview(self):
+        self.require_typescript()
+        Path("model.mts").write_text("export function price() { return 7 }\n")
+        args = ["rename", "model.mts:1:17", "--to", "subtotal"]
+        for filename, body in [
+                ("npm-shrinkwrap.json", '{"lockfileVersion":3,"packages":{}}'),
+                ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n"),
+                ("yarn.lock", "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n")]:
+            with self.subTest(filename=filename):
+                lock = Path(filename)
+                lock.write_text(body)
+                self.assertFalse(self.payload(*args)["incomplete"])
+                lock.write_text("#!/bin/sh\n# yarn lockfile v1\nrun_this_script\n")
+                self.assertIn(filename, self.invoke(*args, "--apply").stderr)
+                lock.write_text(body)
+                self.git("add", "--", filename, cwd=self.repo)
+                self.git("update-index", "--chmod=+x", filename, cwd=self.repo)
+                self.assertIn(filename, self.invoke(*args, "--apply").stderr)
+                self.git("rm", "-f", "--", filename, cwd=self.repo)
+
+    def test_new_ignored_text_doctest_after_publication_rolls_back(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("def price(): return 7\n")
+        with Path(".gitignore").open("a") as stream:
+            stream.write("examples/\n")
+        late = Path("examples/test_hidden.txt")
+        publish = cmd_symbols.publish_source
+        def introduce_doctest(*args):
+            publish(*args)
+            late.parent.mkdir()
+            late.write_text(">>> from pricing import price\n>>> price()\n7\n")
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=introduce_doctest):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="subtotal", apply=True))
+        self.assertTrue(late.is_file())
+        self.assertIn("def price()", source.read_text())
