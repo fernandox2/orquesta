@@ -470,6 +470,17 @@ def check_generation(cache_file, name):
     return token
 
 
+def invalidated_checks(root, generations):
+    if not isinstance(generations, dict):
+        raise WorkflowError("Missing required check verification state")
+    if not generations:
+        return []
+    path = checks_cache_file(root)
+    if path is None:
+        raise WorkflowError("Cannot identify the verification state in this worktree")
+    return [name for name, generation in generations.items() if check_generation(path, name) != generation]
+
+
 def cached_pass(item, fingerprint, now, generation):
     return (bool(item) and item["fingerprint"] == fingerprint and item.get("generation") == generation
             and 0 <= now - item["passed_at"] < CACHE_SECONDS)
@@ -484,11 +495,13 @@ def save_checks_cache(path, stored):
         pass
 
 
-def invalidate_cached_check(root, name, fingerprint):
+def invalidate_cached_check(root, name, fingerprint, cache=True):
     path = checks_cache_file(root)
     if path:
         # A concurrent verifier may still have the old cache in memory when it publishes another pass.
         write_json(generation_file(path, name), os.urandom(16).hex())
+        if not cache:
+            return
         stored = load_checks_cache(path)
         if stored.get(name, {}).get("fingerprint") == fingerprint:
             del stored[name]
@@ -513,8 +526,9 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                   and not any(in_scope(p, entry["paths"]) for entry in benchmarks)]
     if unmeasured:
         results.append({"id": "performance-coverage", "status": "pending", "paths": unmeasured})
-    cache_file = checks_cache_file(root) if cache else None
-    stored = load_checks_cache(cache_file) if cache_file else {}
+    # Generations identify subsequent failures even when the caller requires freshly run checks.
+    cache_file = checks_cache_file(root) if planned else None
+    stored = load_checks_cache(cache_file) if cache and cache_file else {}
     passed = {}
     generations = {}
     for entry in planned:
@@ -529,29 +543,29 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
         if code == 0 and passed_single_test(test_file, output):
             result["executed_test_file"] = test_file
-        if cache_file and code != 0 and force_checks:
-            invalidate_cached_check(root, entry["id"], current["fingerprint"])
+        if cache_file and code != 0:
+            invalidate_cached_check(root, entry["id"], current["fingerprint"], cache=cache)
         if code is None:
             result["detail"] = output
         if code != 0 and output.strip():
             print(f"[{entry['id']}] {output.rstrip()}", file=sys.stderr)
         if result["status"] == "fail" and failures is not None:
             failures[entry["id"]] = output.rstrip()[-FAILURE_TAIL:]
-        if (cache_file and code == 0
+        if (cache and cache_file and code == 0
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
             passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(), "generation": generation}
         results.append(result)
     results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
+    if not verification_state_matches(root, policy, current, verified_head):
+        results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
+    elif passed:
+        save_checks_cache(cache_file, {**stored, **passed})
     if cache_file:
         for item in results:
             name = item["id"]
             if name in generations and item["status"] == "pass" and check_generation(cache_file, name) != generations[name]:
                 item.update(status="pending", detail="a newer failure invalidated the check during verification")
-    if not verification_state_matches(root, policy, current, verified_head):
-        results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
-    elif passed:
-        save_checks_cache(cache_file, {**stored, **passed})
-    report = {"version": 1, "risk": risk, "head": verified_head,
+    report = {"version": 1, "risk": risk, "head": verified_head, "check_generations": generations,
               **current, "checks": results}
     return apply_review(report, review, require_review)
 

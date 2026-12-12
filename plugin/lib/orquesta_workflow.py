@@ -83,8 +83,15 @@ def guard_worktree(root):
         raise policy.WorkflowError("Run changes in a linked Git worktree")
 
 
-def invoke(root, task, role, chosen, instructions, brief, timeout, attempts=None):
+def invoke(root, task, role, chosen, instructions, brief, timeout, attempts=None, before_launch=None):
     attempt = ledger.start_attempt(task, role, chosen["model"], chosen["effort"])
+    if before_launch:
+        try:
+            before_launch()
+        except BaseException:
+            # Waiting for the ledger's write lock can outlive the verification. No provider has started.
+            ledger.discard_unlaunched_attempt(attempt)
+            raise
     if attempts is not None:
         attempts.append(attempt)
     start = time.monotonic()
@@ -122,13 +129,20 @@ def review_response(result):
     return response
 
 
-def validate_review_session(root, task, data, current, head, result):
+def require_current_checks(root, report):
+    stale = policy.invalidated_checks(root, report["check_generations"])
+    if stale:
+        raise policy.WorkflowError("Required checks were invalidated: " + ", ".join(stale) + ". Run verification again.")
+
+
+def validate_review_session(root, task, data, current, head, result, report):
     if not isinstance(result.get("session"), str) or not result["session"]:
         raise policy.WorkflowError("Review did not return a session")
     if result["session"] in ledger.editor_sessions(task):
         raise policy.WorkflowError("The reviewer must use a separate session")
     if not policy.verification_state_matches(root, data, current, head):
         raise policy.WorkflowError("Change was modified during review")
+    require_current_checks(root, report)
 
 
 def guidance_text(root, file):
@@ -226,6 +240,10 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
                   variant="compact", incremental=False):
     if not current["paths"]:
         raise policy.WorkflowError("No changes to review against the base")
+    if report is None or "check_generations" not in report:
+        report = policy.check_change(root, current, data, risk, require_review=False)
+    if any(row["status"] != "pass" for row in report["checks"] if row["id"] != "independent-review"):
+        raise policy.WorkflowError("Required checks did not pass before review")
     context = (f"Requirements:\n{brief}\n\nBase: {current['base']}\n"
                f"Changed paths: {json.dumps(current['paths'])}\n"
                f"New paths to open: {json.dumps(current['untracked'])}\n")
@@ -268,12 +286,12 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     response = {}
     attempts = []
     outcome = None
-    verified_head = report["head"] if report else policy.git_text(root, "rev-parse", "HEAD")
+    verified_head = report["head"]
 
-    def invoke_reviewer(role, instructions, prompt):
+    def check_before_review():
         if not policy.verification_state_matches(root, data, current, verified_head):
             raise policy.WorkflowError("Change or effective policy was modified before review. Run verification again.")
-        return invoke(root, task, role, chosen, instructions, prompt, time_left(), attempts)
+        require_current_checks(root, report)
 
     try:
         compact = None
@@ -285,7 +303,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             reason = "requested"
         elif risk != "logic":
             reason = risk
-        elif comparison and comparison["claims"] and comparison["scope"] == "full":
+        elif comparison and comparison["scope"] == "full":
             reason = comparison["reason"]
         elif "compact" not in provider.REVIEW_VARIANTS:
             outcome = "full"
@@ -294,7 +312,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         if compact:
             role = "review-compact" if "compact" in provider.REVIEW_VARIANTS else "review"
             reviewer = DELTA_REVIEW if delta else COMPACT_REVIEW
-            result = invoke_reviewer(role, reviewer + instructions, f"{context}{compact}")
+            result = invoke(root, task, role, chosen, reviewer + instructions, f"{context}{compact}", time_left(),
+                            attempts, before_launch=check_before_review)
             if not result["code"]:
                 parsed = review_response(result)
                 if parsed.get("needs_full_review") is False or parsed.get("blocking"):
@@ -302,7 +321,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
                     mode = "delta" if delta else "compact"
                     outcome = mode
                 else:
-                    validate_review_session(root, task, data, current, verified_head, result)
+                    validate_review_session(root, task, data, current, verified_head, result, report)
                     reason = "additional-context" if parsed.get("needs_full_review") is True else "invalid-response"
             else:
                 reason = "review-failed"
@@ -318,7 +337,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             outcome = f"full:{reason}"
         if not response:
             diff = policy.git(root, *DIFF_ARGS, "--unified=3", current["base"], "--").decode("utf-8", "replace")
-            result = invoke_reviewer("review", REVIEW + instructions, f"{context}\n{diff}")
+            result = invoke(root, task, "review", chosen, REVIEW + instructions, f"{context}\n{diff}", time_left(),
+                            attempts, before_launch=check_before_review)
             if result["code"]:
                 raise failure("Review", result)
             response = review_response(result)
@@ -341,7 +361,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             evidence["reviewed_commit"] = evidence["head"]
         if comparison:
             evidence["comparison"] = comparison
-    validate_review_session(root, task, data, current, verified_head, result)
+    validate_review_session(root, task, data, current, verified_head, result, report)
     if reason:
         evidence["reason"] = reason
     if mode == "full-fallback":
@@ -433,14 +453,21 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                 context += provider.implementation_context(root, brief, data)
             role = "implement"
             feedback_history = []
+            def check_before_retry():
+                if not policy.verification_state_matches(root, data, current, report["head"]):
+                    raise policy.WorkflowError("Change or effective policy was modified before retry. Run verification again.")
+
             for attempt in range(retries + 1):
                 if capacity(provider.quota()) == 0:
                     raise policy.WorkflowError("Quota reached the reserve limit during the task")
                 instructions = ("Implement the requested change. Leave commits and publication to the caller."
                                 if baseline else EDIT)
-                result = invoke(root, task, role, selected["implement"], instructions, context, time_left())
+                result = invoke(root, task, role, selected["implement"], instructions, context, time_left(),
+                                before_launch=check_before_retry if role == "retry" else None)
                 if result["code"]:
                     raise failure("Implementation", result)
+                if fast_feedback:
+                    focused_head = policy.git_text(root, "rev-parse", "HEAD")
                 current = policy.snapshot(root, base, data)
                 risk = policy.risk_for(current["paths"], data, kind)
                 failures = {}
@@ -449,14 +476,14 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     import orquesta_feedback
                     diagnostics, early_failure = orquesta_feedback.run(root, current, data, risk, deadline)
                     feedback_history.extend({**row, "attempt": attempt + 1} for row in diagnostics)
-                    if policy.snapshot(root, base, data)["fingerprint"] != current["fingerprint"]:
+                    if not policy.verification_state_matches(root, data, current, focused_head):
                         raise policy.WorkflowError("The change was modified during focused testing")
                 if early_failure:
                     check = diagnostics[-1]
                     policy.invalidate_cached_check(root, check["id"], current["fingerprint"])
                     failures[check["id"]] = early_failure
                     print(f"[{check['id']}] focused test failed:\n{early_failure}", file=sys.stderr)
-                    report = {**current, "version": 1, "risk": risk, "head": policy.git_text(root, "rev-parse", "HEAD"),
+                    report = {**current, "version": 1, "risk": risk, "head": focused_head,
                               "status": "fail", "checks": [{**check, "scope": "focused"}], "full_checks_run": False}
                 else:
                     report = policy.check_change(root, current, data, risk, deadline=deadline,

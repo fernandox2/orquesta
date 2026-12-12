@@ -419,14 +419,16 @@ def close_native(row, event, transcript):
             state = "unverified" if changed_since(row["root"], row["started"]) else "answered"
         else:
             state = "unverified"
-            if row["fingerprint"] and row["route"]:
+            if row["fingerprint"] and row["route"] and row.get("checked_head"):
                 base = json.loads(row["route"])["base"]
                 root = Path(row["root"])
                 try:
                     data = policy.read_policy(root, base)
-                    if policy.snapshot(root, base, data)["fingerprint"] == row["fingerprint"]:
+                    if (policy.snapshot(root, base, data)["fingerprint"] == row["fingerprint"]
+                            and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"]
+                            and not policy.invalidated_checks(root, json.loads(row["checked_generations"]))):
                         state = "accepted"
-                except (OSError, policy.WorkflowError):
+                except (OSError, ValueError, policy.WorkflowError):
                     pass
     ledger.finish_session(row, state, event, result)
 

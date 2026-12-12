@@ -7,6 +7,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from support import OrquestaTestCase, ROOT, write_file
 
@@ -493,6 +494,111 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual([(row["attempt"], row["status"]) for row in feedback], [(1, "fail"), (2, "pass")])
         self.assertEqual(counter.read_text(), "x")
         self.assertEqual(len(self.fake_calls("claude")), 3)
+
+    def test_focused_failure_on_replaced_head_never_launches_a_retry(self):
+        self.feedback_suite()
+        write_file(self.root / "tests/test_code.py",
+                   "import code, subprocess, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self):\n"
+                   "        subprocess.run(['git','commit','--allow-empty','-qm','concurrent change'], check=True)\n"
+                   "        self.assertEqual(code.ANSWER, 42)\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "focus on answer", cwd=self.root)
+        result = self.call("run", "--fast-feedback", "--retries", "1", "--json", input="Set the answer",
+                           env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"}, status=1)
+        self.assertIn("modified during focused testing", result.stdout + result.stderr)
+        self.assertEqual(len(self.fake_calls("claude")), 1)
+
+    def test_stale_required_check_never_starts_a_reviewer_or_its_fallback(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+        import orquesta_workflow as workflow
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer")
+        args = cli.parser_for("review").parse_args(["--brief", str(brief), "--risk", "logic"])
+        original = policy.check_change
+        start_attempt = ledger.start_attempt
+        for boundary in ("after-check", "during-allocation", "inside-compact"):
+            with self.subTest(boundary=boundary), patch.dict(os.environ, self.env):
+                def check_then_invalidate(*params, **options):
+                    report = original(*params, **options)
+                    if boundary == "after-check":
+                        policy.invalidate_cached_check(self.root, "unit", report["fingerprint"])
+                    return report
+
+                def allocate(*params):
+                    identifier = start_attempt(*params)
+                    if boundary == "during-allocation":
+                        policy.invalidate_cached_check(self.root, "unit", "revoked")
+                    return identifier
+
+                def native(*params):
+                    policy.invalidate_cached_check(self.root, "unit", "revoked")
+                    return {"code": 0, "text": '{"blocking":[],"needs_full_review":true}', "session": "first"}
+
+                with patch.object(policy, "check_change", side_effect=check_then_invalidate), \
+                     patch.object(ledger, "start_attempt", side_effect=allocate), \
+                     patch.object(workflow.provider, "run", side_effect=native) as provider_call, \
+                     self.assertRaisesRegex(WorkflowError, "invalidated"):
+                    cli.review_command(args, self.root, workflow.identity(self.root), self.start, self.policy, None)
+                expected = int(boundary == "inside-compact")
+                self.assertEqual(provider_call.call_count, expected)
+                self.assertEqual(len(ledger.task_rows("claude")[-1]["attempts"]), expected)
+                self.assertFalse((self.root / ".git/orquesta/review.json").exists())
+
+    def test_new_head_between_verification_and_retry_does_not_start_the_editor(self):
+        import cmd_workflow as cli
+        import orquesta_workflow as workflow
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer")
+        args = cli.parser_for("run").parse_args(["--brief", str(brief), "--retries", "1"])
+        allocate = ledger.start_attempt
+
+        def commit_while_waiting(task, role, model, effort):
+            identifier = allocate(task, role, model, effort)
+            if role == "retry":
+                self.git("commit", "--allow-empty", "-qm", "new head before retry", cwd=self.root)
+            return identifier
+
+        with patch.dict(os.environ, {**self.env, "ORQUESTA_TEST_FAIL_FIRST": "1"}), \
+             patch.object(ledger, "start_attempt", side_effect=commit_while_waiting), \
+             self.assertRaisesRegex(WorkflowError, "modified before retry"):
+            cli.run_command(args, self.root, workflow.identity(self.root), self.start, self.policy, None)
+        self.assertEqual(len(self.fake_calls("claude")), 1)
+
+    def test_claimless_seed_uses_full_review_with_read_tools(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "first head", cwd=self.root)
+        args = ("review", "--incremental", "--base", self.start, "--risk", "logic", "--json", "--brief", "-")
+        seed = self.payload(*args, "--full", input="Set the answer")
+        self.assertFalse(seed["claims"])
+        latest = self.payload(*args, input="Set the answer")
+        self.assertEqual(latest["comparison"]["scope"], "full")
+        self.assertEqual(latest["mode"], "full")
+        native = self.fake_calls("claude")[-1]["argv"]
+        self.assertIn("Read", native[native.index("--tools") + 1])
+
+    def test_stop_hook_rejects_invalidated_checks_or_a_new_head_for_identical_content(self):
+        import orquesta_policy as policy
+        for mode in ("generation", "head"):
+            with self.subTest(mode=mode):
+                event = json.dumps({"cwd": str(self.root), "session_id": mode})
+                context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = context.split()[6].strip(".")
+                self.payload("route", "--task", task, "--json")
+                write_file(self.root / "code.py", "ANSWER = 42\n")
+                self.call("review", "--task", task, "--brief", "-", input="Set the answer")
+                report = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(report["status"], "pass")
+                if mode == "generation":
+                    policy.invalidate_cached_check(self.root, "unit", report["fingerprint"])
+                else:
+                    self.git("commit", "--allow-empty", "-qm", "same source, new head", cwd=self.root)
+                self.call("track", "stop", input=event)
+                rows = self.payload("metrics", "report", "--json")["tasks"]
+                self.assertEqual(next(row for row in rows if row["id"] == task)["status"], "unverified")
 
     def test_focused_failure_invalidates_a_previous_full_pass_for_the_same_content(self):
         self.feedback_suite()

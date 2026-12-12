@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_repo ON tasks (provider, repo, started);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_session
     ON tasks (provider, session) WHERE status = 'open' AND session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS task_verifications (
+    task TEXT PRIMARY KEY REFERENCES tasks(id), head TEXT NOT NULL, generations TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), role TEXT NOT NULL,
     started REAL NOT NULL, duration REAL, status TEXT NOT NULL,
@@ -115,7 +118,9 @@ def start_task(provider, repo, root, kind, variant="workflow", session=None, tra
 
 def active_task(provider, session):
     with connect() as db:
-        row = db.execute("SELECT * FROM tasks WHERE provider=? AND session=? AND status='open'",
+        row = db.execute("""SELECT tasks.*, proof.head AS checked_head, proof.generations AS checked_generations
+                            FROM tasks LEFT JOIN task_verifications AS proof ON proof.task=tasks.id
+                            WHERE provider=? AND session=? AND status='open'""",
                          (provider, session)).fetchone()
     return dict(row) if row else None
 
@@ -150,6 +155,11 @@ def start_attempt(task, role, model=None, effort=None):
             (identifier, task, role, model, model, effort, time.time()),
         )
     return identifier
+
+
+def discard_unlaunched_attempt(identifier):
+    with connect() as db, db:
+        db.execute("DELETE FROM attempts WHERE id=? AND status='open' AND session IS NULL", (identifier,))
 
 
 def end_attempt(identifier, result, seconds, status):
@@ -225,6 +235,12 @@ def record_check(task, provider, result):
         )
         if updated.rowcount != 1:
             raise WorkflowError("Cannot record verification for an inactive task")
+        if passed and result.get("head") and isinstance(result.get("check_generations"), dict):
+            db.execute("""INSERT OR REPLACE INTO task_verifications(task, head, generations)
+                          SELECT id, ?, ? FROM tasks WHERE id=? AND session IS NOT NULL""",
+                       (result["head"], json.dumps(result["check_generations"], sort_keys=True), task))
+        else:
+            db.execute("DELETE FROM task_verifications WHERE task=?", (task,))
 
 
 def finish_task(task, provider, status):
@@ -238,8 +254,9 @@ def finish_task(task, provider, status):
 def finish_session(row, status, event, result):
     now = time.time()
     with connect() as db, db:
-        updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
-                             (status, now, row["id"]))
+        updated = db.execute("""UPDATE tasks SET status=CASE WHEN ?='accepted' AND checks!=? THEN 'unverified'
+                                ELSE ? END, ended=? WHERE id=? AND status='open'""",
+                             (status, row["checks"], status, now, row["id"]))
         if updated.rowcount == 1:
             db.execute(
                 """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage,
