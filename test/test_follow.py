@@ -378,6 +378,50 @@ class FollowTests(OrquestaTestCase):
                 self.assertTrue(detailed["checks_complete"])
                 self.assertEqual(detailed["checks"][0]["state"], "FAILURE")
 
+    def test_latest_jobs_cannot_erase_pending_check_or_hide_an_unambiguous_failure(self):
+        job_link = "https://github.com/example/project/actions/runs/42/job/"
+        self.fake("gh", """
+            data = json.load(open(os.environ["TEST_PR_STATE"]))
+            if ARGV[:2] == ["pr", "view"]:
+                print(json.dumps(data))
+            elif ARGV[0] == "api" and any("/runs/42/jobs?filter=latest" in arg for arg in ARGV):
+                if data["latest"] == "forbidden":
+                    print("HTTP 403: Actions jobs are unavailable", file=sys.stderr)
+                    sys.exit(1)
+                print(json.dumps([{"total_count": len(data["latest"]), "jobs": data["latest"]}]))
+            else:
+                sys.exit(1)
+        """)
+        def wait(minutes="0"):
+            return self.run_orquesta("wait-ci", "7", "--interval", "0", "--max-minutes", minutes, cwd=self.repo)
+
+        active = {"id": 101, "name": "lint", "run_id": 42, "head_sha": ONE}
+        lint = {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        unit = {"name": "unit", "status": "IN_PROGRESS", "detailsUrl": job_link + "100"}
+        for latest, passing in (([], lint), ([active], {**lint, "detailsUrl": job_link + "101"})):
+            with self.subTest(latest=latest):
+                self.set_state(observation(statusCheckRollup=[unit, passing], latest=latest))
+                result = self.cli("follow", "7", "--once")
+                self.assertEqual(result["decision"], "waiting-checks")
+                self.assertIn("IN_PROGRESS", [check["state"] for check in result["checks"]])
+                self.assertEqual(wait().returncode, 2)
+
+        failed = {**unit, "status": "COMPLETED", "conclusion": "FAILURE"}
+        self.set_state(observation(statusCheckRollup=[failed], latest="forbidden"))
+        failure = wait("1")
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.assertIn(job_link + "100", failure.stdout)
+        self.assertEqual(self.cli("resume")["decision"], "failed")
+
+        for unpublished in ([], "forbidden"):
+            with self.subTest(unpublished=unpublished):
+                self.set_state(observation(statusCheckRollup=[{**failed, "conclusion": "SUCCESS"}, lint], latest=unpublished))
+                self.assertNotEqual(wait().returncode, 0)
+                self.assertFalse(self.cli("resume", code=3)["fresh"])
+        mismatched = [{**active, "id": 100}]
+        self.set_state(observation(statusCheckRollup=[unit, lint], latest=mismatched))
+        self.assertFalse(self.cli("resume", code=3)["fresh"])
+
     def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
         self.cli("follow", "7", "--until", "approval", "--once")

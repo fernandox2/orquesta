@@ -60,6 +60,10 @@ class GhFalla(Exception):
     pass
 
 
+class JobsUnavailable(GhFalla):
+    """The Actions endpoint could not be read. A conflicting response is a separate error."""
+
+
 def ejecutar_gh(argumentos, timeout=30):
     gh = which("gh")
     if not gh:
@@ -125,20 +129,26 @@ def action_job(pr_url, link_url):
 
 
 def current_job_ids(host, repo, run, head):
-    pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
-                         f"repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100"])
     try:
+        pages = ejecutar_gh(["api", "--hostname", host, "--paginate", "--slurp",
+                             f"repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100"])
+    except GhFalla as error:
+        raise JobsUnavailable(str(error)) from error
+    try:
+        if not isinstance(pages, list) or not pages or any(not isinstance(page["jobs"], list) for page in pages):
+            raise ValueError
         jobs = [job for page in pages for job in page["jobs"]]
-        if not pages or len(jobs) != pages[0]["total_count"]:
+        if any(type(page["total_count"]) is not int or page["total_count"] != len(jobs) for page in pages):
             raise ValueError
-        by_name = {}
+        members = set()
         for job in jobs:
-            if type(job["id"]) is not int or job["id"] < 1 or job["run_id"] != run or job["head_sha"] != head:
+            if (type(job["id"]) is not int or job["id"] < 1 or job["run_id"] != run or job["head_sha"] != head
+                    or not isinstance(job["name"], str) or not job["name"]):
                 raise ValueError
-            by_name.setdefault(job["name"], set()).add(job["id"])
-        if sum(len(ids) for ids in by_name.values()) != len(jobs):
+            members.add((job["name"], job["id"]))
+        if len({job_id for _, job_id in members}) != len(jobs):
             raise ValueError
-        return by_name
+        return members
     except (KeyError, TypeError, ValueError, IndexError):
         raise GhFalla("incomplete list of current jobs for the PR head") from None
 
@@ -166,11 +176,22 @@ def latest_check_attempts(raw, url=None, head=None):
             # including unique names, using the job IDs for this exact commit.
             parsed = urlsplit(url)
             repo = "/".join(parsed.path.split("/")[1:3])
-            active = current_job_ids(parsed.hostname, repo, key[1], head)
-            available = {job_ids[item["detailsUrl"]] for item in items}
-            if any(ids - available for ids in active.values()):
+            try:
+                active = current_job_ids(parsed.hostname, repo, key[1], head)
+            except JobsUnavailable:
+                # A single non-passing check on this head still blocks, even without Actions read permission.
+                if len(items) == 1 and rollup_check(items[0])["bucket"] in ("fail", "pending"):
+                    current.extend(items)
+                    continue
+                raise
+            available = {(item["name"], job_ids[item["detailsUrl"]]) for item in items}
+            if not active.issubset(available):
                 raise GhFalla("check runs changed while reading the PR head")
-            items = [item for item in items if job_ids[item["detailsUrl"]] in active.get(item["name"], set())]
+            # The rollup can publish a queued job before the latest-jobs list catches up.
+            items = [item for item in items if (item["name"], job_ids[item["detailsUrl"]]) in active
+                     or rollup_check(item)["bucket"] == "pending"]
+            if not items:
+                raise GhFalla("no current Actions jobs could be confirmed for the PR head")
         elif len(items) > 1 and key[0] == "status":
             dates = []
             for item in items:
