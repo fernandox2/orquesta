@@ -12,6 +12,7 @@ import tempfile
 import time
 import zipfile
 
+import orquesta_feedback as feedback
 import orquesta_policy as policy
 
 
@@ -110,7 +111,7 @@ def _environment(root, home):
     # Share the developer's installed toolchain, while giving ordinary project
     # checks their own Git configuration, package caches and working directory.
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
-                                           "LANG", "LC_ALL", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+                                           "LANG", "LC_ALL", "CI", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
            if key in os.environ}
     paths = []
     for entry in os.get_exec_path(env):
@@ -118,7 +119,7 @@ def _environment(root, home):
         if directory.is_absolute() and directory.resolve() != root and root not in directory.resolve().parents:
             paths.append(entry)
     env.update(PATH=os.pathsep.join(paths), HOME=str(home), USERPROFILE=str(home),
-               TMPDIR=str(home), TMP=str(home), TEMP=str(home), CI="1",
+               TMPDIR=str(home), TMP=str(home), TEMP=str(home),
                XDG_CACHE_HOME=str(home / "cache"), GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
@@ -136,14 +137,23 @@ def _git(root, env, *args, raw=None):
 
 
 def _dependency_dirs(root, visible, commands):
-    # npm scripts and workspace packages must resolve their installed packages
-    # from the private checkout. Avoid fetching dependencies during a rename.
+    # Node searches from each importing module, including tests in a directory
+    # with no manifest. Snapshot each installation once, keeping nested package
+    # copies inside their outer node_modules tree.
     if all(entry["command"] == ["git", "diff", "--check", "--no-ext-diff"] for entry in commands):
         return []
-    packages = {Path(name).parent for name in visible if Path(name).name == "package.json"}
-    if any(Path(entry["command"][0]).stem in ("node", "npm", "pnpm", "yarn", "bun", "tsc") for entry in commands):
-        packages.update(Path(entry.get("cwd", ".")) for entry in commands)
-    return sorted(p / "node_modules" for p in packages if (root / p / "node_modules").exists())
+    directories = []
+    def onerror(error):
+        raise error
+    for parent, children, files in os.walk(root, onerror=onerror):
+        parent = Path(parent)
+        # os.walk reports a broken symlink or regular file in files. Rehearsal
+        # should reject such an installation rather than silently ignore it.
+        if "node_modules" in children or "node_modules" in files:
+            directories.append((parent / "node_modules").relative_to(root))
+        children[:] = [child for child in children if child not in {".git", ".venv", "node_modules"}
+                       and (os.name != "nt" or (parent / child).resolve() == parent / child)]
+    return sorted(directories)
 
 
 def _copy_tree(source, dest, boundary, python_packages=False):
@@ -167,6 +177,8 @@ def _copy_tree(source, dest, boundary, python_packages=False):
                     if not output.is_symlink():
                         output.symlink_to(link, target_is_directory=path.is_dir())
             elif path.is_dir():
+                if os.name == "nt" and path.resolve() != path:
+                    raise policy.WorkflowError(f"Cannot privately reproduce linked dependency directory: {relative}")
                 if output is not None:
                     output.mkdir(parents=True, exist_ok=True)
             elif path.is_file():
@@ -197,8 +209,8 @@ def _dependencies(root, directories, destination=None):
     inventory = {}
     for directory in directories:
         base = root / directory
-        if base.resolve() != base:
-            raise policy.WorkflowError(f"Cannot privately reproduce linked node_modules: {directory}")
+        if base.resolve() != base or not base.is_dir():
+            raise policy.WorkflowError(f"Cannot privately reproduce linked or invalid node_modules: {directory}")
         target = destination / directory if destination is not None else None
         if target is not None:
             target.mkdir(parents=True, exist_ok=True)
@@ -206,9 +218,72 @@ def _dependencies(root, directories, destination=None):
     if destination is not None:
         for directory, files in inventory.items():
             for name, (kind, _) in files.items():
-                if kind == "link" and not (destination / directory / name).exists():
+                path = destination / directory / name
+                if kind == "link" and (not path.exists() or destination not in path.resolve().parents):
                     raise policy.WorkflowError(f"Dependency link cannot resolve in the private checkout: {directory / name}")
     return inventory
+
+
+def _pytest_launcher(launcher, interpreter, packages, bindir):
+    """Rebind only an executable console script whose native interpreter is this venv."""
+    error = policy.WorkflowError("Cannot reproduce the configured pytest console script or its interpreter.")
+    if launcher.is_symlink() or not launcher.is_file() or not os.access(launcher, os.X_OK):
+        raise error
+    content = launcher.read_bytes()
+    mode = stat.S_IMODE(launcher.stat().st_mode)
+    start = 0
+    shell = content.startswith(b"#!/bin/sh\n")
+    if os.name == "nt":
+        # A ZIP-containing .exe need not be a console launcher. Match the PE
+        # stub shipped by distlib before rebinding its embedded interpreter.
+        from io import BytesIO
+        try:
+            with zipfile.ZipFile(BytesIO(content)) as archive:
+                if archive.namelist() != ["__main__.py"]:
+                    raise error
+                end = archive.infolist()[0].header_offset
+        except zipfile.BadZipFile as exc:
+            raise error from exc
+        start = content.rfind(b"#!", 0, end)
+        stubs = [stub for folder in (packages / "pip/_vendor/distlib", packages / "distlib")
+                 for stub in folder.glob("t*.exe")]
+        if start < 0 or not any(stub.read_bytes() == content[:start] for stub in stubs):
+            raise error
+        header = content[start:end]
+        match = re.fullmatch(rb'#!("[^"\r\n]+"|[^\s"]+)\r?\n', header)
+    elif shell:
+        # pip uses this exact sh/Python trampoline for long paths and spaces.
+        match = re.match(rb"#!/bin/sh\n" + re.escape(b"'''exec' ") +
+                         rb'("[^"$`\\\r\n]+"|[A-Za-z0-9_./:+-]+)' +
+                         re.escape(b' "$0" "$@"\n' + b"' '''\n"), content)
+    else:
+        # Keep the kernel's optional interpreter flag. A shebang too long
+        # to work consistently across POSIX systems stays in preview.
+        match = re.match(rb'#!([^\s"]+)(?:[ \t]+-(?:B|E|I|O|OO|s|S|u))?\n', content)
+        if match and match.end() > 127:
+            raise error
+    if not match:
+        raise error
+    original = Path(os.fsdecode(match.group(1).strip(b'"')))
+    if (not original.is_absolute() or original.parent.resolve() != interpreter.parent.resolve()
+            or not re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", original.name, re.I)
+            or not original.is_file() or not os.access(original, os.X_OK) or not original.samefile(interpreter)):
+        raise error
+    if bindir is not None:
+        private = bindir / original.name
+        if not private.is_file() or not os.access(private, os.X_OK):
+            raise error
+        name = os.fsencode(private)
+        if shell or os.name == "nt":
+            if any(ch in name for ch in (b'"', b'\n', b'\r')) or shell and any(ch in name for ch in (b"$", b"`", b"\\")):
+                raise error
+            name = b'"' + name + b'"'
+        elif any(ch in name for ch in (b" ", b"\t", b"\n", b"\r")) or match.end() + len(name) - len(match.group(1)) > 127:
+            raise error
+        copied = bindir / launcher.name
+        copied.write_bytes(content[:start + match.start(1)] + name + content[start + match.end(1):])
+        copied.chmod(mode)
+    return (mode, hashlib.sha256(content).hexdigest(), str(original))
 
 
 def _python_env(root, commands, checkout=None, env=None):
@@ -233,6 +308,8 @@ def _python_env(root, commands, checkout=None, env=None):
     if len(roots) != 1 or not roots[0].is_dir():
         raise policy.WorkflowError("Cannot locate the project's Python packages for the rename checks.")
     packages = roots[0].resolve()
+    if venv.resolve() not in packages.parents or interpreter.parent.resolve() != venv.resolve() / bin_dir:
+        raise policy.WorkflowError("Cannot reproduce Python packages or launchers located outside the selected environment.")
     target = None
     if checkout is not None:
         temporary = checkout / ".venv"
@@ -245,30 +322,20 @@ def _python_env(root, commands, checkout=None, env=None):
         target.mkdir(parents=True, exist_ok=True)
         env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
         env["VIRTUAL_ENV"] = str(temporary)
-    launcher_hash = None
+    launcher_state = None
     if any(entry["command"][0] == "pytest" for entry in commands):
         launcher = venv / bin_dir / ("pytest.exe" if os.name == "nt" else "pytest")
-        if not launcher.is_file() or (os.name == "nt" and not zipfile.is_zipfile(launcher)):
-            raise policy.WorkflowError("Cannot reproduce the configured pytest console script in the private environment.")
-        launcher_hash = _digest(launcher)
-        if checkout is not None:
-            copied = bindir / launcher.name
-            shutil.copy2(launcher, copied)
-            if _digest(copied) != launcher_hash:
-                raise policy.WorkflowError("The pytest console script changed during verification.")
-    return (str(venv.resolve()), str(interpreter.resolve()), _digest(config), launcher_hash,
+        launcher_state = _pytest_launcher(launcher, interpreter, packages, bindir if checkout is not None else None)
+    return (str(venv.resolve()), str(interpreter.resolve()), _digest(config), launcher_state,
             _copy_tree(packages, target, packages, python_packages=True))
 
 
 def _private_command(checkout, entry, env):
     program, *args = entry["command"]
     if program == "pytest" and "VIRTUAL_ENV" in env:
-        # Starting the original script keeps its sys.path[0] at the console
-        # launcher, including the embedded zip on Windows. -m adds cwd.
         bindir = Path(env["VIRTUAL_ENV"]) / ("Scripts" if os.name == "nt" else "bin")
-        python = bindir / ("python.exe" if os.name == "nt" else "python")
         script = bindir / ("pytest.exe" if os.name == "nt" else "pytest")
-        return {**entry, "command": [str(python), str(script), *args]}
+        return {**entry, "command": [str(script), *args]}
     if program == "tsc":
         directory = (checkout / entry.get("cwd", ".")).resolve()
         while directory == checkout or checkout in directory.parents:
@@ -277,6 +344,39 @@ def _private_command(checkout, entry, env):
                 return {**entry, "command": ["node", str(compiler), *args]}
             directory = directory.parent
     return entry
+
+
+def _command_for_checkout(root, checkout, entry, env):
+    args = []
+    for position, value in enumerate(entry["command"]):
+        path = Path(value)
+        if ".." in path.parts:
+            path = (root / entry.get("cwd", ".") / path).resolve()
+            if path != root and root not in path.parents:
+                raise policy.WorkflowError(f"Check path escapes the project: {value}")
+        if path.is_absolute():
+            if path == root or root in path.parents:
+                value = str(checkout / path.relative_to(root))
+                if Path(value).resolve() != checkout and checkout not in Path(value).resolve().parents:
+                    raise policy.WorkflowError(f"Check path escapes the private checkout: {path}")
+            elif position:
+                raise policy.WorkflowError(f"Cannot reproduce absolute check argument outside the project: {path}")
+        args.append(value)
+    return _private_command(checkout, {**entry, "command": args}, env)
+
+
+def _missing_test_evidence(command, output):
+    name = Path(command[0]).stem
+    module = command[2] if len(command) > 2 and command[1] == "-m" else None
+    if name == "pytest" or module in ("pytest", "unittest"):
+        runner = "pytest" if name == "pytest" else module
+        return not feedback.saw_passing_tests(runner, output, None)
+    # Node emits TAP or its spec reporter. npm can also run node --test
+    # through a declared package script without changing these summary lines.
+    count = re.search(r"(?m)^(?:#|ℹ) tests (\d+)\s*$", output)
+    if count or name == "node" and "--test" in command:
+        return not re.search(r"(?m)^(?:#|ℹ) pass [1-9]\d*\s*$", output)
+    return bool(re.search(r"(?im)^(?:Ran 0 tests? in |No test files found)", output))
 
 
 def _benchmarks(root, checkout, home, base, entries, directories, candidate, env, results):
@@ -308,8 +408,8 @@ def _benchmarks(root, checkout, home, base, entries, directories, candidate, env
         result = {"id": entry["id"], "status": "fail", "max_ratio": entry["max_ratio"]}
         results.append(result)
         try:
-            original = policy.metric(before, _private_command(before, entry, baseline_env), None, environment=baseline_env)
-            updated = policy.metric(checkout, _private_command(checkout, entry, env), None, environment=env)
+            original = policy.metric(before, _command_for_checkout(root, before, entry, baseline_env), None, environment=baseline_env)
+            updated = policy.metric(checkout, _command_for_checkout(root, checkout, entry, env), None, environment=env)
         except policy.WorkflowError as error:
             raise CheckFailure(f"Cannot verify rename benchmark {entry['id']}: {error}", results) from error
         result.update(before=original, after=updated, ratio=updated / original, seconds=round(time.monotonic() - start, 3))
@@ -393,13 +493,19 @@ def rehearse(root, edits, configuration=None):
                                [{"id": "git-diff", "status": "fail", "exit_code": code}])
         results = []
         for entry in commands:
-            check = _private_command(checkout, entry, env)
+            check = _command_for_checkout(root, checkout, entry, env)
             code, output, seconds = policy.run_check(checkout, check, include_stderr=True, environment=env)
-            zero_tests = re.search(r"(?:^Ran 0 tests? in |^(?:#|ℹ) tests 0\s*$|^No test files found)", output, re.M | re.I)
+            empty = bool(re.search(r"(?im)^(?:Ran 0 tests? in |No test files found)", output))
+            missing_pass = code == 0 and _missing_test_evidence(entry["command"], output)
             result = {"id": entry["id"], "status": "pass", "seconds": seconds, "exit_code": code}
             results.append(result)
-            if code != 0 or zero_tests:
-                reason = "no tests ran" if zero_tests else (f"exit {code}" if code is not None else "unavailable")
+            if code != 0 or missing_pass:
+                if empty:
+                    reason = "no tests ran"
+                elif missing_pass:
+                    reason = "did not confirm a passing test"
+                else:
+                    reason = f"exit {code}" if code is not None else "unavailable"
                 result["status"] = "fail"
                 raise CheckFailure(f"Rename check {entry['id']} {reason} in the private checkout.\n{output.strip()[-1500:]}", results)
             if any(_version(checkout, name) != expected for name, expected in candidate.items()):
@@ -411,11 +517,11 @@ def rehearse(root, edits, configuration=None):
     def still_current():
         # Hash large installations first. Check paths, HEAD and index last so
         # a commit or new caller during the dependency scan invalidates it.
-        if (_dependency_dirs(root, names, required) != directories
-                or _dependencies(root, directories) != deps
+        if (_dependencies(root, directories) != deps
                 or _python_env(root, required) != python_env
                 or any(_version(root, name) != value for name, value in unchanged.items())
                 or _commands(root, paths) != (commands, benchmarks, source, base)
+                or _dependency_dirs(root, names, required) != directories
                 or _visible(root) != visible or _git_state(root) != (head, staged, index)):
             raise policy.WorkflowError("Project inputs changed after the isolated rename checks. Run the command again.")
 

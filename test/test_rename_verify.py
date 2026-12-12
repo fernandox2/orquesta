@@ -219,6 +219,57 @@ class RenameVerificationTests(OrquestaTestCase):
         with self.assertRaisesRegex(policy.WorkflowError, "No project check covers consumer.py"):
             verification.rehearse(self.repo, edits)
 
+    def test_absolute_discovery_paths_use_the_candidate_and_cannot_write_to_the_live_repo(self):
+        size = len(b"def total(): return 7\n")
+        self.write("tests/__init__.py", "")
+        self.write("tests/test_contract.py", f"""
+            from pathlib import Path
+            import unittest
+            class Size(unittest.TestCase):
+                def test_size(self):
+                    root = Path(__file__).resolve().parents[1]
+                    (root / "ran-here.txt").write_text("check ran")
+                    self.assertEqual(len((root / "model.py").read_bytes()), {size})
+        """)
+        cmd = ["python", "-m", "unittest", "discover", "-s", str(self.repo / "tests"), "-t", str(self.repo)]
+        edits = self.candidate_check(cmd)
+        before = subprocess.run([sys.executable, *cmd[1:]], cwd=self.repo, capture_output=True, env=self.env)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        marker = self.repo / "ran-here.txt"
+        marker.unlink()
+        with self.assertRaises(verification.CheckFailure) as error:
+            verification.rehearse(self.repo, edits)
+        self.assertEqual(error.exception.checks[-1]["exit_code"], 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.repo / "model.py").read_bytes(), edits[0][1])
+
+    def test_all_skipped_checks_do_not_verify_renames(self):
+        self.write("test_contract.py", """
+            import os
+            import unittest
+            class Environment(unittest.TestCase):
+                @unittest.skipIf(os.environ.get("CI") == "1", "local-only contract")
+                def test_local_contract(self):
+                    self.fail("real failure outside CI")
+        """)
+        edits = self.candidate_check(["python", "-m", "unittest", "discover"])
+        for ci, diagnostic in ((None, "real failure outside CI"), ("1", "did not confirm a passing test")):
+            with self.subTest(ci=ci), mock.patch.dict(os.environ):
+                if ci is None:
+                    os.environ.pop("CI", None)
+                else:
+                    os.environ["CI"] = ci
+                with self.assertRaisesRegex(verification.CheckFailure, diagnostic):
+                    verification.rehearse(self.repo, edits)
+
+    def test_skipped_node_suite_has_no_passing_evidence(self):
+        if not shutil.which("node"):
+            self.skipTest("Node is unavailable")
+        self.write("contract.test.cjs", 'require("node:test").skip("no observed behavior", () => {});\n')
+        edits = self.candidate_check(["node", "--test", "contract.test.cjs"])
+        with self.assertRaisesRegex(verification.CheckFailure, "did not confirm a passing test"):
+            verification.rehearse(self.repo, edits)
+
     def test_unavailable_timed_out_and_empty_checks_fail(self):
         discovery = [sys.executable, "-m", "unittest", "discover"]
         # unittest reports empty discovery with different exit codes across

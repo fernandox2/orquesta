@@ -114,8 +114,11 @@ def saw_passing_tests(runner, output, report_path):
         return bool(re.search(r"\b[1-9]\d* passed\b", output))
     if runner == "unittest":
         ran = re.search(r"(?m)^Ran (\d+) tests? in ", output)
-        skipped = re.search(r"(?m)^OK \(skipped=(\d+)\)", output)
-        return bool(ran and int(ran[1]) > (int(skipped[1]) if skipped else 0))
+        summary = re.search(r"(?m)^OK(?: \(([^)]+)\))?\s*$", output)
+        if not ran or not summary:
+            return False
+        excluded = sum(int(value) for value in re.findall(r"(?:skipped|expected failures)=(\d+)", summary[1] or ""))
+        return int(ran[1]) > excluded
     try:
         return int(json.loads(report_path.read_bytes())["numPassedTests"]) > 0
     except (OSError, ValueError, TypeError, KeyError):
