@@ -1492,3 +1492,75 @@ class SymbolTests(OrquestaTestCase):
             with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "changed since language analysis"):
                 cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 17), to="subtotal", apply=False))
         self.assertEqual(source.read_text(), program.replace("first", "later"))
+
+    def test_new_python_grammar_in_plain_scripts_keeps_real_language_names(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        model = Path("pricing.py")
+        model.write_text("def price(): return 7\n")
+        launcher = Path("fixture.txt")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        modern = next((path for minor in range(15, 9, -1) for path in [shutil.which(f"python3.{minor}")] if path), None)
+        examples = [
+            '"""The docs include >>> and a fenced example.\n```py\n```\n"""\n'
+            "from pricing import (\n    price as calculate,\n)\nmatch calculate():\n    case 7: pass\n    case _: raise AssertionError\n",
+            "import pricing as api\nmatch api:\n    case object(price=calculate): assert calculate() == 7\n    case _: raise AssertionError\n",
+            "import pricing as api\nmatch api:\n    case object(currency=_): raise AssertionError\n    case value: assert callable(vars(value)['pr'+'ice'])\n",
+        ]
+        for program in examples:
+            with self.subTest(program=program):
+                launcher.write_text(program)
+                self.git("add", launcher.name, cwd=self.repo)
+                if modern:
+                    subprocess.run([modern, "-B", launcher.name], check=True, capture_output=True)
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"], preview["warnings"])
+                self.assertIn(launcher.name, self.invoke(*args, "--apply").stderr)
+                self.assertIn("def price()", model.read_text())
+
+    def test_doctest_namespace_escapes_and_unrelated_fenced_documentation(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        model = Path("pricing.py")
+        model.write_text("def price(): return 7\ncurrency = 'CLP'\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        doc = Path("test_pricing.txt")
+        for call in ("inspect.getmembers(api, inspect.isfunction)", "members(api)"):
+            doc.write_text(">>> import pricing as api, inspect\n"
+                           ">>> members = lambda obj: inspect.getmembers(obj, inspect.isfunction)\n"
+                           f">>> [name for name, value in {call}]\n['price']\n")
+            subprocess.run([sys.executable, "-B", "-m", "doctest", doc.name], check=True, capture_output=True)
+            self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+        doc.unlink()
+        guide = Path("README.md")
+        guide.write_text("An ordinary prose mention of price.\n\n```python\nfrom pricing import price\nassert price() == 7\n```\n")
+        self.assertIn(guide.name, self.invoke(*args, "--apply").stderr)
+        guide.write_text("Setup\n\n```python\nimport pricing as api\n```\nThen enumerate.\n"
+                         "```python\nimport inspect\ninspect.getmembers(api, inspect.isfunction)\n```\n")
+        self.assertIn(guide.name, self.invoke(*args, "--apply").stderr)
+        guide.write_text("An ordinary prose mention of price.\n\n```python\nfrom pricing import currency\n"
+                         "assert currency == 'CLP'  # price is unrelated\n```\n")
+        self.assertFalse(self.payload(*args)["incomplete"])
+        self.payload(*args, "--apply")
+        subprocess.run([sys.executable, "-B", "-c", "from pricing import currency; assert currency == 'CLP'"],
+                       check=True, capture_output=True)
+
+    def test_tracked_python_namespace_used_as_a_value_or_reflected(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        model, caller = Path("pricing.py"), Path("consumer.py")
+        model.write_text("def price(): return 7\ndef quantity(): return 2\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for use in ("inspect.getmembers(api, inspect.isfunction)", "inventory(inspect.getmembers, api)",
+                    "inspect.getmembers(inspect.getmodule(quantity), inspect.isfunction)",
+                    "inspect.getmembers(loaded['pricing'], inspect.isfunction)"):
+            caller.write_text("import inspect, pricing as api\nfrom sys import modules as loaded\nfrom pricing import quantity\n"
+                              "def inventory(callback, obj): return callback(obj, inspect.isfunction)\n"
+                              f"assert sum(len(k) for k, v in {use}) == 13\n")
+            self.git("add", caller.name, cwd=self.repo)
+            subprocess.run([sys.executable, "-B", caller.name], check=True, capture_output=True)
+            self.assertIn("namespace", self.invoke(*args, "--apply").stderr)
+        caller.write_text("import pricing as api\nassert api.quantity() == 2\n")
+        Path("README.md").write_text(">>> import pricing\n>>> 'real' in dir(2)\nTrue\n")
+        self.payload(*args, "--apply")
+        subprocess.run([sys.executable, "-B", caller.name], check=True, capture_output=True)

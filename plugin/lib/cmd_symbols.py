@@ -108,85 +108,221 @@ def module_names(paths):
     return {part for path in paths for part in Path(path).with_suffix("").parts if part.isidentifier()}
 
 
-def python_examples_use_names(trees, names, modules, collected, script=False):
-    # Examples in one document share globals; an import in an earlier example
-    # makes a later alias, a computed attribute or a namespace query relevant.
-    namespace = collected
-    dynamic = False
-    name_literal = False
-    loader = False
-    reflection = {"dir", "getattr", "setattr", "delattr", "hasattr", "vars", "globals", "locals",
-                  "attrgetter", "methodcaller", "itemgetter"}
+def python_namespace_use(nodes, modules, implicit=False):
+    # Imports can bind a whole module under an alias or just a named member.
+    namespaces = set(modules) if implicit else set()
+    members, sys_aliases, registries = set(), set(), set()
+    related = False
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            parent_related = isinstance(node, ast.ImportFrom) and not modules.isdisjoint((node.module or "").split("."))
+            related |= parent_related
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if isinstance(node, ast.Import) and alias.name == "sys":
+                    sys_aliases.add(local)
+                if isinstance(node, ast.ImportFrom) and node.module == "sys" and alias.name == "modules":
+                    registries.add(local)
+                if parent_related and alias.name == "*":
+                    return True, True
+                if not modules.isdisjoint(alias.name.split(".")):
+                    namespaces.add(local)
+                    related = True
+                elif parent_related:
+                    members.add(local)
+
+    # Reading a specific public member is verifiable. Passing the module itself
+    # to any function, matching, iterating or assigning it can expose all names.
+    receivers = {id(node.value) for node in nodes if isinstance(node, ast.Attribute) and not node.attr.startswith("_")}
+    direct_uses = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    for node in nodes:
+        if isinstance(node, ast.Compare):
+            direct_uses.update(id(item) for item in (node.left, *node.comparators))
+    indexed = {id(node.value): node.slice for node in nodes if isinstance(node, ast.Subscript)}
+    namespace_values = set()
+    for node in reversed(nodes):
+        if (isinstance(node, ast.Name) and node.id in registries or isinstance(node, ast.Attribute)
+                and node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id in sys_aliases):
+            key = indexed.get(id(node))
+            key = key.value if isinstance(key, ast.Index) else key
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not modules.isdisjoint(key.value.split(".")):
+                return True, True
+        member_access = isinstance(node, ast.Attribute) and id(node.value) in namespace_values
+        if isinstance(node, ast.Name) and node.id in namespaces or member_access and node.attr in modules:
+            namespace_values.add(id(node))
+            related = True
+            if id(node) not in receivers:
+                return True, True
+        elif member_access or isinstance(node, ast.Name) and node.id in members:
+            # A callback (including inspect.getmodule) can recover the defining
+            # module from the imported object. A direct call or comparison doesn't
+            # pass the object to another callable for introspection.
+            if id(node) not in direct_uses:
+                return True, True
+    return related, False
+
+
+def python_examples_use_names(tree, names, modules, collected=False, script=False):
+    # Aliases and globals survive across prompts in the same document.
+    nodes = list(ast.walk(tree))
+    related, escaped = python_namespace_use(nodes, modules, implicit=True)
+    if escaped:
+        return True
     loaders = {"eval", "exec", "compile", "__import__", "import_module", "run_module", "run_path",
                "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
-    for tree in trees:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                callee = getattr(node.func, "id", getattr(node.func, "attr", None))
-                if callee in loaders and (not node.args or not isinstance(node.args[0], ast.Constant)):
-                    return True  # The executable source or import target is computed at runtime.
-                continue
-            if isinstance(node, ast.alias):
-                spellings = node.name.split(".") + ([node.asname] if node.asname else [])
-                dynamic |= node.name == "*"
-            elif isinstance(node, ast.ImportFrom):
-                spellings = (node.module or "").split(".")
-            elif isinstance(node, (ast.Name, ast.Attribute)):
-                spellings = [node.id if isinstance(node, ast.Name) else node.attr]
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                name_literal |= bool(names.search(node.value))
-                namespace |= not modules.isdisjoint(re.findall(r"\w+", node.value))
-                continue
-            elif isinstance(node, ast.Subscript):
-                key = node.slice.value if isinstance(node.slice, ast.Index) else node.slice
-                dynamic |= not isinstance(node.value, (ast.Constant, ast.Dict, ast.List, ast.Tuple)) and not isinstance(key, ast.Constant)
-                continue
-            else:
-                continue
-            if any(names.fullmatch(part) for part in spellings):
+    identifier = literal = loader = literal_module = False
+    for node in nodes:
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                literal |= bool(names.search(node.value))
+                literal_module |= not modules.isdisjoint(re.findall(r"\w+", node.value))
+            continue
+        if isinstance(node, ast.Call):
+            callee = getattr(node.func, "id", getattr(node.func, "attr", None))
+            if callee in loaders and (not node.args or not isinstance(node.args[0], ast.Constant)):
                 return True
-            namespace |= not modules.isdisjoint(spellings)
-            loader |= not loaders.isdisjoint(spellings)
-            dynamic |= any(part in reflection or part.startswith("__") for part in spellings)
-    return (loader and (script or namespace or name_literal)) or (namespace and (dynamic or name_literal))
+        # Python stores identifiers in scalar and list AST fields. This covers
+        # import aliases, keyword arguments, class pattern attributes and future
+        # grammar nodes without treating comments or expected output as names.
+        for field, value in ast.iter_fields(node):
+            if field in ("type_comment", "kind"):
+                continue
+            for item in value if isinstance(value, list) else (value,):
+                if isinstance(item, str):
+                    words = item.split(".")
+                    identifier |= any(names.fullmatch(word) for word in words)
+                    loader |= not loaders.isdisjoint(words)
+    if (related or collected) and (identifier or literal):
+        return True
+    return loader and (script or related or literal or literal_module)
+
+
+def markdown_python_examples(source, markers):
+    # Only a marker observed outside strings/comments by the tokenizer counts.
+    # All Python fences share one namespace so setup in an earlier block counts.
+    code, delimiter, python, fenced, prompts = [], None, False, False, False
+    for row, line in enumerate(source.split("\n"), 1):
+        marker = re.match(r"^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$", line) if row in markers else None
+        if marker:
+            fence, language = marker.groups()
+            if delimiter is None:
+                delimiter, fenced = fence, True
+                python = language.casefold() in ("", "py", "python", "python3", "pycon")
+                continue
+            if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language:
+                delimiter = None
+                continue
+        if delimiter is not None:
+            if python:
+                code.append(line)
+        else:
+            prompts |= row in markers and re.match(r"^\s*>>>(?:\s|$)", line) is not None
+            if re.match(r"^\s*(?:from|import)\s+[.\w]", line):
+                code.append(line)
+    if fenced:
+        return "\n".join(code)
+    if prompts:
+        return ""  # The doctest parser separates genuine prompts from their expected output.
+    return None
+
+
+def lexical_python_caller(source, names, modules, declared=False):
+    # Older hosts tokenize newer grammar such as match and type aliases. Only
+    # Python NAME tokens count; triple-quoted docs, comments and prose do not.
+    statements, current, markers = [], [], set()
+    partial = False
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.string in ("`", "~", ">", ">>") and not token.line[:token.start[1]].strip():
+                markers.add(token.start[0])
+            if token.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                if current:
+                    statements.append(current)
+                    current = []
+            elif token.type not in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+                current.append(token)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        partial = True
+        if current:
+            statements.append(current)
+
+    if not declared and markers:
+        code = markdown_python_examples(source, markers)
+        if code is not None:
+            return python_code_uses_names(code, names, modules, declared=True)
+    identifiers, imports = set(), []
+    formatted_name = False
+    program = declared
+    for statement in statements:
+        words = [unicodedata.normalize("NFKC", t.string) for t in statement if t.type == tokenize.NAME]
+        if not words or statement[0].string in (">>", ">"):
+            continue
+        spellings = [t.string for t in statement]
+        # Colons and semicolons can introduce an import inside a simple suite.
+        for i, token in enumerate(statement):
+            if token.string not in ("from", "import") or i and spellings[i - 1] not in (":", ";"):
+                continue
+            end = next((j for j in range(i + 1, len(statement)) if spellings[j] == ";"), len(statement))
+            text = tokenize.untokenize([(t.type, t.string) for t in statement[i:end]])
+            try:
+                imports.extend(ast.parse(text).body)
+                program = True
+            except SyntaxError:
+                if any(names.fullmatch(word) or word in modules for word in words):
+                    return True
+        program |= statement[0].string in ("def", "class", "match", "case", "type", "if", "async", "assert")
+        identifiers.update(words)
+        formatted_name |= any(t.type == tokenize.STRING and re.match(r"(?i)^[rf]*f", t.string) and names.search(t.string)
+                              for t in statement)
+    if not program:
+        return False
+    if partial:
+        return True  # The host tokenizer could not establish the rest of a possible program.
+    if formatted_name or any(names.fullmatch(word) for word in identifiers):
+        return True
+    # In an unparsed program an imported namespace can flow through syntax
+    # this host cannot inspect. A named sibling import exposes no such namespace.
+    for node in imports:
+        for alias in node.names:
+            if not modules.isdisjoint(alias.name.split(".")) or (isinstance(node, ast.ImportFrom)
+                    and not modules.isdisjoint((node.module or "").split(".")) and alias.name == "*"):
+                return True
+    return not identifiers.isdisjoint({"eval", "exec", "__import__", "import_module", "run_path", "run_module"})
+
+
+def python_code_uses_names(source, names, modules, collected=False, script=False, declared=False):
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return lexical_python_caller(source, names, modules, declared=declared or collected)
+    except RecursionError as error:
+        raise ValueError("Python program exceeds the analysis depth") from error
+    return python_examples_use_names(tree, names, modules, collected=collected, script=script)
 
 
 def doctest_uses_names(text, names, modules, collected=False):
     if ">>>" not in text:
         return False
-    # The standard parser removes prose, comments outside prompts and expected output.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         examples = doctest.DocTestParser().get_examples(text)
-        trees = [ast.parse(item.source) for item in examples if not item.options.get(doctest.SKIP)]
-    except (ValueError, SyntaxError, RecursionError):
-        prompts = "\n".join(line for line in text.splitlines() if line.lstrip().startswith((">>>", "...")))
-        return collected or bool(names.search(prompts)) or not modules.isdisjoint(re.findall(r"\w+", prompts))
-    return python_examples_use_names(trees, names, modules, collected)
+    except ValueError:
+        prompts = "\n".join(line.lstrip()[3:] for line in text.splitlines() if line.lstrip().startswith((">>>", "...")))
+        return collected or lexical_python_caller(prompts, names, modules, declared=True)
+    source = "\n".join(item.source for item in examples if not item.options.get(doctest.SKIP))
+    return python_code_uses_names(source, names, modules, collected=collected, declared=True)
 
 
 def plain_python_caller(raw, names, modules):
-    # The Python executable accepts arbitrary extensions and encoding cookies.
-    # Parse the bytes as a script; ordinary prose and binary assets have no AST.
-    try:
-        tree = ast.parse(raw)
-    except (SyntaxError, ValueError, UnicodeError):
-        # An older host grammar can still recognize an import in a newer script.
-        # Doctest documents use a separate grammar for prompts and expected output.
-        if b">>>" in raw or b"\x00" in raw:
-            return False
-        try:
-            encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
-            lines = raw.decode(encoding).splitlines()
-        except (LookupError, SyntaxError, UnicodeError):
-            return False
-        for line in lines:
-            if re.match(r"^\s*(?:from|import)\s+\w", line) and (names.search(line) or not modules.isdisjoint(re.findall(r"\w+", line))):
-                return True
+    # Python accepts any file extension and honors encoding cookies.
+    if b"\x00" in raw:
         return False
-    except RecursionError as error:
-        raise ValueError("Python program exceeds the analysis depth") from error
-    return python_examples_use_names([tree], names, modules, False, script=True)
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+        source = raw.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+    except (LookupError, SyntaxError, UnicodeError):
+        return False
+    return python_code_uses_names(source, names, modules, script=True)
 
 
 def text_input(path):
@@ -367,6 +503,7 @@ def rope_report(root, request):
                 elif {change.resource.path: change.new_contents for change in planned.changes} != expected:
                     warnings.append("Rope requires edits beyond the references shown in the preview.")
         by_file = grouped(references)
+        affected_modules = module_names(by_file)
         member = rename.is_method()
         class_occurrence = False
         alias_locations = []
@@ -416,7 +553,7 @@ def rope_report(root, request):
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
-                unsupported = python_apply_boundary(tree, symbol, name)
+                unsupported = python_apply_boundary(tree, symbol, name, affected_modules)
                 if unsupported:
                     warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
@@ -842,8 +979,11 @@ def pytest_collection_hook(name):
     })
 
 
-def python_apply_boundary(tree, symbol, new_name):
+def python_apply_boundary(tree, symbol, new_name, affected_modules):
     nodes = list(ast.walk(tree))
+    _, escaped = python_namespace_use(nodes, affected_modules)
+    if escaped:
+        return "The affected Python module namespace or an imported member escapes direct use"
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
                for alias in node.names}
