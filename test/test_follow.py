@@ -302,6 +302,62 @@ class FollowTests(OrquestaTestCase):
                                  (None, old_epoch + int(replaced), green))
                 self.assertEqual(db.execute("SELECT count(*) FROM transitions").fetchone()[0], 0)
 
+    def test_released_worker_reconciles_terminal_state_despite_unreadable_checks(self):
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        github_observe = cmd_follow.observe
+        check = {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "detailsUrl": "https://github.com/example/project/actions/runs/42/job/100"}
+        cases = [
+            # First response, reread, foreground state, lease replacement, cached decision and SHA.
+            (TWO, "MERGED", TWO, "MERGED", "OPEN", False, "merged", TWO),
+            (TWO, "CLOSED", TWO, "CLOSED", "OPEN", False, "closed", TWO),
+            (ONE, "MERGED", ONE, "MERGED", "OPEN", False, "merged", ONE),
+            (ONE, "CLOSED", ONE, "CLOSED", "OPEN", False, "closed", ONE),
+            (TWO, "CLOSED", ONE, "OPEN", "OPEN", False, "goal-met", ONE),
+            (TWO, "MERGED", TWO, "MERGED", "OPEN", True, "goal-met", ONE),
+            (TWO, "CLOSED", TWO, "CLOSED", "MERGED", False, "merged", ONE),
+        ]
+        self.install_actions_feed()
+        for first, state, confirmed, final_state, foreground, replaced, decision, head in cases:
+            with self.subTest(first=first, state=state, final_state=final_state, foreground=foreground, replaced=replaced):
+                self.set_state(observation(status="IN_PROGRESS"))
+                self.cli("follow", "7", "--once")
+                with closing(cmd_follow.connect(dbfile)) as db:
+                    db.execute("UPDATE follows SET monitor=1,owner='worker',expires=0")
+                self.set_state(observation(first, state=state, statusCheckRollup=[check], latest_jobs="forbidden"))
+                reads = []
+
+                def poll(ref):
+                    current = github_observe(ref)
+                    reads.append((current["sha"], current["state"]))
+                    if len(reads) == 1:
+                        with mock.patch.object(cmd_follow, "observe", side_effect=github_observe):
+                            opts = cmd_follow.parse("resume", ["7"])
+                            if replaced:
+                                self.set_state(observation(status="IN_PROGRESS"))
+                                self.assertTrue(cmd_follow.run("resume", opts)["monitoring"])
+                            self.set_state(observation(state=foreground))
+                            expected = "merged" if foreground == "MERGED" else "goal-met"
+                            self.assertEqual(cmd_follow.run("resume", opts)["decision"], expected)
+                        self.set_state(observation(confirmed, state=final_state, statusCheckRollup=[check],
+                                                   latest_jobs="forbidden"))
+                    return current
+
+                with self.patched_environ(), mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                        mock.patch.object(cmd_follow, "observe", side_effect=poll), \
+                        mock.patch.object(cmd_follow, "start_worker"), \
+                        mock.patch.object(cmd_follow.time, "sleep", side_effect=AssertionError("finished lease renewed")):
+                    cmd_follow.worker(dbfile, URL, "worker")
+                self.assertEqual(reads, [(first, state), (confirmed, final_state)])
+                self.set_state("offline")
+                cached = self.cli("resume", "7", code=3)
+                self.assertEqual((cached["fresh"], cached["sha"], cached["decision"]), (False, head, decision))
+                self.assertEqual(cached["checks_complete"], decision == "goal-met" or foreground == "MERGED")
+                if not cached["checks_complete"]:
+                    self.assertEqual(cached["checks"], [])
+                    self.assertIn("403", cached["checks_error"])
+                self.assertFalse(cached["monitoring"])
+
     def test_session_with_working_credentials_replaces_the_failed_worker(self):
         self.set_state(observation(status="IN_PROGRESS"))
         self.cli("follow", "7", "--once")

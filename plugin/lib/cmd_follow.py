@@ -338,9 +338,14 @@ def worker(path, url, owner):
             if not latest["monitor"] or latest["lease_epoch"] != epoch or latest["owner"] not in (None, owner):
                 return
             if latest["owner"] is None:
-                # Another session finished this lease. Only a complete observation of
-                # a different head, re-read after the competing write, can restart it.
-                if problem or not snap.get("checks_complete", True) or snap["sha"] == json.loads(latest["snapshot"])["sha"]:
+                # Reconciliation runs under the write lock after current_observation
+                # has re-read any conflicting result. GitHub's terminal PR state is
+                # authoritative even when its check history cannot be read.
+                saved = json.loads(latest["snapshot"])
+                changed_head = snap["sha"] != saved["sha"]
+                terminal_change = snap["state"] in TERMINAL and (changed_head or snap["state"] != saved["state"])
+                complete_new_head = changed_head and snap.get("checks_complete", True)
+                if problem or saved["state"] == "MERGED" or not (terminal_change or complete_new_head):
                     return
             if not problem:
                 payload = json.dumps(snap)
