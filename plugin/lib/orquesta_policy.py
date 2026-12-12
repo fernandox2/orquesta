@@ -388,14 +388,87 @@ def explicit_test_file(entry):
     return (Path(entry.get("cwd", ".")) / target).as_posix()
 
 
-def passed_single_test(path, output):
+NODE_TEST_DECLARATION = re.compile(
+    r"""test\((?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'),[ \t]*\(\)[ \t]*=>[ \t]*\{"""
+)
+
+
+def node_test_name(root, path):
+    if not path or Path(path).suffix not in (".ts", ".mts", ".cts", ".tsx"):
+        return None
+    try:
+        source = root / path
+        if source.resolve() != source or not source.is_file():
+            return None
+        with source.open("rb") as stream:
+            content = stream.read(65537)
+        if len(content) > 65536:
+            return None
+        lines = content.decode("utf-8").splitlines()
+    except (OSError, UnicodeError, RuntimeError):
+        return None
+    names = []
+    for line in lines:
+        match = NODE_TEST_DECLARATION.fullmatch(line.strip())
+        if match:
+            names.append(match[1] or match[2])
+    if len(names) != 1:
+        return None
+    name = names[0]
+    # Node also reports an unmatched/empty file as a successful subtest bearing its path.
+    if (not name.isprintable() or len(name) > 256 or name.strip() != name or "#" in name
+            or name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == Path(path).name.casefold()):
+        return None
+    return name
+
+
+def plain_node_runner():
+    if any(value and (name in ("NODE_OPTIONS", "NODE_PATH") or name.startswith("NODE_TEST_"))
+           for name, value in os.environ.items()):
+        return False
+    executable = which("node")
+    if not executable or not os.path.isabs(executable):
+        return False
+    try:
+        with open(executable, "rb") as stream:
+            header = stream.read(4)
+        # Avoid probing a project wrapper as a native runtime. Compiled version-manager
+        # shims are checked against Node's own executable identity as well.
+        if (header != b"\x7fELF" and header[:2] != b"MZ" and
+                header.hex() not in ("feedface", "cefaedfe", "feedfacf", "cffaedfe",
+                                     "cafebabe", "bebafeca", "cafebabf", "bfbafeca")):
+            return False
+        run = subprocess.run([executable, "-p", "JSON.stringify([process.release.name,process.execPath])"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=2, check=True)
+        runtime, actual = json.loads(run.stdout)
+        return runtime == "node" and os.path.samefile(executable, actual)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def passed_single_test(path, output, expected_name=None):
     if not path:
         return False
     if path.endswith(".py"):
         return bool(re.search(r"(?m)^Ran 1 test in ", output) and re.search(r"(?m)^OK\s*\Z", output))
-    # Both the native TAP and spec reporters include these summary counts.
-    counts = dict(re.findall(r"(?m)^(?:#|ℹ) (tests|pass|fail|skipped) (\d+)[ \t]*$", output))
-    return counts == {"tests": "1", "pass": "1", "fail": "0", "skipped": "0"}
+    if not expected_name or expected_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == Path(path).name.casefold():
+        return False
+    lines = output.splitlines()
+    counts = re.findall(r"(?m)^(?:#|ℹ) (tests|suites|pass|fail|cancelled|skipped|todo) (\d+)[ \t]*$", output)
+    expected = {"tests": "1", "suites": "0", "pass": "1", "fail": "0", "cancelled": "0", "skipped": "0", "todo": "0"}
+    if len(counts) != len(expected) or dict(counts) != expected:
+        return False
+    if "TAP version 13" in lines:
+        outcomes = [line for line in lines if re.match(r"^(?:ok|not ok) \d+", line)]
+        named = (outcomes == [f"ok 1 - {expected_name}"]
+                 and [line for line in lines if line.startswith("# Subtest: ")] == [f"# Subtest: {expected_name}"]
+                 and [line for line in lines if line.startswith("1..")] == ["1..1"])
+    else:
+        outcomes = [line for line in lines if line.startswith(("✔ ", "✖ "))]
+        named = (len(outcomes) == 1 and re.fullmatch(
+            r"✔ " + re.escape(expected_name) + r" \(\d+(?:\.\d+)?ms\)", outcomes[0]) is not None)
+    return named and plain_node_runner()
 
 
 def metric(root, entry, deadline):
@@ -410,7 +483,7 @@ def metric(root, entry, deadline):
     raise WorkflowError(f"{entry['id']} must succeed and print one positive number")
 
 
-def run_benchmarks(root, base, entries_, deadline):
+def run_benchmarks(root, base, entries_, deadline, cache_file):
     if not entries_:
         return []
     with tempfile.TemporaryDirectory(prefix="orquesta-benchmark-") as temp:
@@ -427,6 +500,8 @@ def run_benchmarks(root, base, entries_, deadline):
                               "max_ratio": entry["max_ratio"], "status": "pass" if ratio <= entry["max_ratio"] else "fail"}
                 except WorkflowError as error:
                     result = {"status": "pending", "detail": str(error)}
+                if result["status"] != "pass":
+                    invalidate_generation(cache_file, "benchmark:" + entry["id"])
                 results.append({"id": entry["id"], "seconds": round(time.monotonic() - start, 3), **result})
             return results
         finally:
@@ -456,6 +531,22 @@ def load_checks_cache(path):
 def generation_file(cache_file, name):
     key = hashlib.sha256(name.encode()).hexdigest()
     return cache_file.parent / "check-generations" / key
+
+
+def invalidate_generation(cache_file, name):
+    write_json(generation_file(cache_file, name), os.urandom(16).hex())
+
+
+def review_generation_key(task, fingerprint):
+    return f"review:{task}:{fingerprint}"
+
+
+def extra_gate_keys(benchmarks, review_task, fingerprint):
+    keys = {"git-diff": "gate:git-diff"}
+    keys.update((entry["id"], "benchmark:" + entry["id"]) for entry in benchmarks)
+    if review_task:
+        keys["independent-review"] = review_generation_key(review_task, fingerprint)
+    return keys
 
 
 def check_generation(cache_file, name):
@@ -499,7 +590,7 @@ def invalidate_cached_check(root, name, fingerprint, cache=True):
     path = checks_cache_file(root)
     if path:
         # A concurrent verifier may still have the old cache in memory when it publishes another pass.
-        write_json(generation_file(path, name), os.urandom(16).hex())
+        invalidate_generation(path, name)
         if not cache:
             return
         stored = load_checks_cache(path)
@@ -509,12 +600,19 @@ def invalidate_cached_check(root, name, fingerprint, cache=True):
 
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
-                 cache=False, failures=None, force_checks=False):
+                 cache=False, failures=None, force_checks=False, review_task=None):
     verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
     benchmarks = selected(policy.get("benchmarks", []), paths, risk)
+    cache_file = checks_cache_file(root)
+    if cache_file is None:
+        raise WorkflowError("Cannot identify the verification state in this worktree")
+    extra = extra_gate_keys(benchmarks, review_task if risk != "mechanical" else None, current["fingerprint"])
+    generations = {key: check_generation(cache_file, key) for key in extra.values()}
     git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
+    if not git_check:
+        invalidate_generation(cache_file, extra["git-diff"])
     results = [{"id": "git-diff", "status": "pass" if git_check else "fail", "seconds": 0}]
     if not paths:
         results.append({"id": "change", "status": "pending", "detail": "no changes against the base"})
@@ -527,10 +625,8 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
     if unmeasured:
         results.append({"id": "performance-coverage", "status": "pending", "paths": unmeasured})
     # Generations identify subsequent failures even when the caller requires freshly run checks.
-    cache_file = checks_cache_file(root) if planned else None
-    stored = load_checks_cache(cache_file) if cache and cache_file else {}
+    stored = load_checks_cache(cache_file) if cache and planned else {}
     passed = {}
-    generations = {}
     for entry in planned:
         generation = check_generation(cache_file, entry["id"]) if cache_file else None
         generations[entry["id"]] = generation
@@ -541,8 +637,11 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         code, output, seconds = run_check(root, entry, deadline, include_stderr=bool(test_file))
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
-        if code == 0 and passed_single_test(test_file, output):
+        expected_name = node_test_name(root, test_file) if code == 0 else None
+        if code == 0 and passed_single_test(test_file, output, expected_name):
             result["executed_test_file"] = test_file
+            if expected_name:
+                result["executed_test_name"] = expected_name
         if cache_file and code != 0:
             invalidate_cached_check(root, entry["id"], current["fingerprint"], cache=cache)
         if code is None:
@@ -555,18 +654,21 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
             passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(), "generation": generation}
         results.append(result)
-    results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
+    results.extend(run_benchmarks(root, current["base"], benchmarks, deadline, cache_file))
     if not verification_state_matches(root, policy, current, verified_head):
         results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
     elif passed:
         save_checks_cache(cache_file, {**stored, **passed})
-    if cache_file:
-        for item in results:
-            name = item["id"]
-            if name in generations and item["status"] == "pass" and check_generation(cache_file, name) != generations[name]:
-                item.update(status="pending", detail="a newer failure invalidated the check during verification")
+    for item in results:
+        key = extra.get(item["id"], item["id"])
+        if key in generations and item["status"] == "pass" and check_generation(cache_file, key) != generations[key]:
+            item.update(status="pending", detail="a newer failure invalidated the check during verification")
     report = {"version": 1, "risk": risk, "head": verified_head, "check_generations": generations,
               **current, "checks": results}
+    if "independent-review" in extra:
+        report["review_task"] = review_task
+        if check_generation(cache_file, extra["independent-review"]) != generations[extra["independent-review"]]:
+            report["checks"].append({"id": "snapshot", "status": "pending", "detail": "a newer review invalidated verification"})
     return apply_review(report, review, require_review)
 
 
@@ -579,6 +681,11 @@ def apply_review(report, review, require_review=True):
                  and review.get("base") == report["base"] and review.get("risk") == risk
                  and review.get("provider") in ("claude", "codex") and review.get("session")
                  and isinstance(review.get("blocking"), list))
+        task = report.get("review_task")
+        if valid and task and not review["blocking"]:
+            generation = report["check_generations"][review_generation_key(task, report["fingerprint"])]
+            if generation is not None:
+                valid = review.get("task") == task and review.get("review_generation") == generation
         status = "pending" if not valid else ("fail" if review["blocking"] else "pass")
         results.append({"id": "independent-review", "status": status,
                         "reviewer": review.get("model") if valid else None,

@@ -200,7 +200,7 @@ def verify_command(args, root, base, data, attached, source):
         raise policy.WorkflowError("CI verification requires a clean committed checkout")
     current = policy.snapshot(root, base, data)
     risk = risk_for(args, attached, current, data)
-    report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args))
+    report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args), task=args.task)
     if attached:
         ledger.record_check(args.task, provider.NAME, report)
     report = {**report, "policy_source": source}
@@ -232,7 +232,7 @@ def review_command(args, root, repo, base, data, attached):
     status = "failed"
     try:
         report = policy.check_change(root, current, data, risk, require_review=False,
-                                     cache=checks_cache_enabled(args))
+                                     cache=checks_cache_enabled(args), review_task=task)
         if report["status"] != "pass":
             ledger.record_blocked_review(task, report)
             blocked = []
@@ -424,9 +424,19 @@ def close_native(row, event, transcript):
                 root = Path(row["root"])
                 try:
                     data = policy.read_policy(root, base)
-                    if (policy.snapshot(root, base, data)["fingerprint"] == row["fingerprint"]
+                    current = policy.snapshot(root, base, data)
+                    risk = policy.risk_for(current["paths"], data, row["kind"])
+                    benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
+                    required = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
+                    # Older saved proofs predate these gates. A recorded failure since then revokes that proof.
+                    observed = {key: None for key in required.values()}
+                    saved = json.loads(row["checked_generations"])
+                    if not isinstance(saved, dict):
+                        raise policy.WorkflowError("Invalid stored verification state")
+                    observed.update(saved)
+                    if (current["fingerprint"] == row["fingerprint"]
                             and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"]
-                            and not policy.invalidated_checks(root, json.loads(row["checked_generations"]))):
+                            and not policy.invalidated_checks(root, observed)):
                         state = "accepted"
                 except (OSError, ValueError, policy.WorkflowError):
                     pass

@@ -212,6 +212,58 @@ class SuccessiveReviewTests(unittest.TestCase):
         self.assertNotEqual(safe_run.returncode, 0)
         self.assertTrue(calls.exists())
 
+    def test_real_node_report_must_identify_the_declared_test_in_tap_and_spec(self):
+        fixture, source, _, test, _ = self.checkout("codex")
+        node = shutil.which("node")
+        marker = Path(fixture.tmp) / "node-assertion-calls"
+        write_file(fixture.root / source, 'import {appendFileSync} from "node:fs";\n'
+                   f'export function quantity() {{ appendFileSync({json.dumps(str(marker))},"x"); return 2; }}\n')
+        src = fixture.root / test
+        expected = evidence.policy.node_test_name(fixture.root, test)
+        self.assertEqual(expected, "quantity")
+        plain = {k:v for k,v in os.environ.items() if k not in ("NODE_OPTIONS", "NODE_PATH") and not k.startswith("NODE_TEST_")}
+        for reporter in ("tap", "spec"):
+            with self.subTest(reporter=reporter), mock.patch.dict(os.environ, plain, clear=True):
+                command = [node, "--test", "--test-reporter=" + reporter, test]
+                matched = subprocess.run(command, cwd=fixture.root, env=plain, text=True, encoding="utf-8",
+                                         capture_output=True, check=True)
+                self.assertTrue(evidence.policy.passed_single_test(test, matched.stdout, expected))
+                marker.unlink()
+                filtered = subprocess.run(command, cwd=fixture.root, env={**plain, "NODE_OPTIONS":"--test-name-pattern=unmatched"},
+                                          text=True, encoding="utf-8", capture_output=True, check=True)
+                # Some Node versions count the file as a passing test, others report zero matches.
+                self.assertFalse(evidence.policy.passed_single_test(test, filtered.stdout, expected))
+                self.assertFalse(marker.exists())
+                self.assertFalse(evidence.policy.passed_single_test(test, filtered.stdout, test))
+                with mock.patch.dict(os.environ, {"NODE_OPTIONS":"--test-name-pattern=unmatched"}):
+                    self.assertFalse(evidence.policy.passed_single_test(test, matched.stdout, expected))
+        write_file(src, src.read_text().replace('test("quantity"', f'test("{test}"'))
+        self.assertIsNone(evidence.policy.node_test_name(fixture.root, test))
+
+    def test_filtered_named_file_and_reporter_wrapper_cannot_supply_a_node_witness(self):
+        fixture, source, _, test, _ = self.checkout("codex")
+        marker = Path(fixture.tmp) / "node-assertion-calls"
+        write_file(fixture.root / source, 'import {appendFileSync} from "node:fs";\n'
+                   f'export function quantity() {{ appendFileSync({json.dumps(str(marker))},"x"); return 2; }}\n')
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed working test", cwd=fixture.root)
+        self.review(fixture)
+        marker.unlink()
+        path = fixture.root / test
+        write_file(path, path.read_text().replace("quantity(), 2)", "quantity(), 999)"))
+        filtered = {"NODE_OPTIONS": "--test-name-pattern=unmatched"}
+        for check_state in ("passed", "replayed"):
+            result = self.review(fixture, env_extra=filtered)["comparison"]
+            self.assertEqual((result["scope"], result["witness_checks"], result["executed_test_files"]),
+                             ("full", {"unit": check_state}, {}))
+            self.assertFalse(marker.exists())
+        forged = "✔ quantity (1ms)\n" + "\n".join("ℹ " + k + " " + str(v) for k,v in
+            (("tests",1), ("suites",0), ("pass",1), ("fail",0), ("cancelled",0), ("skipped",0), ("todo",0)))
+        fixture.fake("node", f"print({forged!r})")
+        wrapped = self.review(fixture)["comparison"]
+        self.assertEqual((wrapped["scope"], wrapped["executed_test_files"]), ("full", {}))
+        self.assertFalse(marker.exists())
+
     def test_unittest_load_tests_hook_can_replace_the_named_suite(self):
         fixture, _, _, test, _ = self.checkout("claude")
         path = fixture.root / test

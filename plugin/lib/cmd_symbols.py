@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import builtins
 import codecs
 import ctypes
 import errno
@@ -47,16 +48,14 @@ def sources(root, suffixes):
         file = root / p
         if file.suffix not in suffixes or {"node_modules", ".venv", "__pycache__"}.intersection(Path(p).parts):
             continue
-        if file.suffix == ".pyi" and file.is_symlink():
-            result.add(p)  # Its target is outside Rope's verified sources.
-        elif file.is_file() and file.resolve() == file:
-            result.add(p)
+        if file.resolve() != file or file.is_file():
+            result.add(p)  # Links count toward the inventory even though engines cannot edit them.
     return sorted(result)
 
 
 def file_stamp(path):
     info = path.lstat()
-    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_ctime_ns
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_ctime_ns, info.st_dev
 
 
 def line_offset(text, row, column):
@@ -132,16 +131,21 @@ def rope_report(root, request):
                     compile(expected[path], path, "exec", dont_inherit=True)
                 except (ValueError, SyntaxError) as exc:
                     warnings.append(f"The renamed Python source does not compile in {path}: {exc}")
-            planned = rename.get_changes(name, resources=allowed, in_hierarchy=rename.is_method())
-            if any(not hasattr(change, "new_contents") for change in planned.changes):
-                raise policy.WorkflowError("Module and resource renames are outside this command's scope.")
-            if {change.resource.path: change.new_contents for change in planned.changes} != expected:
-                raise policy.WorkflowError("Rope requires edits beyond the validated references.")
+            try:
+                planned = rename.get_changes(name, resources=allowed, in_hierarchy=rename.is_method())
+            except exceptions.RopeError:
+                warnings.append("Rope could not verify a complete rename plan; the patch shows resolved references only.")
+            else:
+                if any(not hasattr(change, "new_contents") for change in planned.changes):
+                    warnings.append("Module and resource moves are outside the validated textual preview.")
+                elif {change.resource.path: change.new_contents for change in planned.changes} != expected:
+                    warnings.append("Rope requires edits beyond the references shown in the preview.")
         by_file = grouped(references)
         member = rename.is_method()
         class_occurrence = False
         alias_locations = []
         other_bindings = []
+        direct_function = False
         for path in request["files"]:
             try:
                 tree = ast.parse(source_text(project.get_file(path)), filename=path)
@@ -149,6 +153,14 @@ def rope_report(root, request):
                 warnings.append(f"Cannot inspect symbol bindings in {path}.")
                 continue
             rows = {ref["line"] for ref in by_file.get(path, [])}
+            if name:
+                if definition and definition.resource and definition.resource.path == path:
+                    direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                          and node.name == symbol and node.lineno == definition.lineno
+                                          and not node.decorator_list for node in tree.body)
+                unsupported = python_apply_boundary(tree, symbol)
+                if unsupported:
+                    warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
                     if any(node.lineno <= row <= node.end_lineno for row in rows):
@@ -157,8 +169,7 @@ def rope_report(root, request):
                             and node.lineno < definition.lineno <= node.end_lineno):
                         member = True
                 if isinstance(node, ast.ImportFrom):
-                    if (name and name.startswith("_") != symbol.startswith("_")
-                            and any(alias.name == "*" for alias in node.names)):
+                    if name and any(alias.name == "*" for alias in node.names):
                         warnings.append(f"Wildcard import at {path}:{node.lineno} may change the public Python bindings.")
                     for alias in node.names:
                         if alias.name == symbol and alias.asname and alias.asname != symbol:
@@ -177,6 +188,9 @@ def rope_report(root, request):
                     tokens = tokenize.generate_tokens(io.StringIO(text).readline)
                     if any(t.type == tokenize.NAME and unicodedata.normalize("NFKC", t.string) == name for t in tokens):
                         other_bindings.append(path)
+        if name and (not direct_function or any(not ordinary_python_name(n) for n in (symbol, name))):
+            warnings.append("Automatic Python rename requires an ordinary undecorated module-level function; "
+                            "classes, members, parameters and convention-based names require manual review.")
         for alias in alias_locations:
             warnings.append(f"Possible consumers through alias {alias['alias']} at {alias['path']}:{alias['line']} "
                             "are outside Rope's verified rename locations.")
@@ -244,6 +258,40 @@ def is_test(path):
     name = Path(path).name
     return name.startswith("test_") or name.endswith("_test.py") or any(s in name for s in (".spec.", ".test.")) or (
         any(p in ("test", "tests", "__tests__") for p in Path(path).parts[:-1]))
+
+
+def ordinary_python_name(name):
+    return (bool(re.fullmatch(r"[a-z][A-Za-z0-9_]*", name)) and name not in vars(builtins)
+            and not name.startswith(("test_", "pytest_", "setup_", "teardown_")))
+
+
+def python_apply_boundary(tree, symbol):
+    nodes = list(ast.walk(tree))
+    callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
+               for alias in node.names}
+    dynamic = {"eval", "exec", "compile", "globals", "locals", "vars", "getattr", "setattr", "delattr",
+               "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
+    name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
+    for node in nodes:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
+            return "The symbol is also present in runtime string data"
+        if isinstance(node, ast.Name):
+            spelling = node.id
+        elif isinstance(node, ast.Attribute):
+            spelling = node.attr
+        else:
+            spelling = None
+        if spelling in dynamic:
+            return "Runtime name lookup or code execution"
+        if spelling == symbol and (id(node) not in callees or isinstance(node, ast.Attribute)
+                                    and (not isinstance(node.value, ast.Name) or node.value.id not in modules)):
+            return "The selected spelling is used outside a direct function call"
+        if isinstance(node, ast.keyword) and node.arg is None:
+            return "Dynamically expanded keyword arguments"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in dynamic:
+            return "Dynamic Python namespace"
+    return None
 
 
 def dynamic_python_access(tree, symbol, affected):
@@ -525,7 +573,12 @@ def verify_configuration(inputs):
             raise policy.WorkflowError(f"TypeScript configuration changed during analysis: {path}. Run the command again.")
 
 
-def write_changes(root, edits, journal, configuration=None):
+def verify_sources(root, suffixes, expected):
+    if sources(root, suffixes) != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
+        raise policy.WorkflowError("Repository sources changed during analysis or publication. Run the command again.")
+
+
+def write_changes(root, edits, journal, configuration=None, source_stamps=None, suffixes=None):
     journal.parent.mkdir(parents=True, exist_ok=True)
     storage = new_archive(root)
     records = [{"path": path, "original": hashlib.sha256(before).hexdigest(),
@@ -533,6 +586,7 @@ def write_changes(root, edits, journal, configuration=None):
                for path, before, after, mode in edits]
     transaction = {"version": 3, "directory": storage.name, "worktree": str(root), "git": git_state(root), "targets": records}
     started = False
+    expected = dict(source_stamps) if source_stamps is not None else None
     try:
         for i, (path, _, after, mode) in enumerate(edits):
             if (root / path).stat().st_dev != storage.stat().st_dev:
@@ -544,6 +598,8 @@ def write_changes(root, edits, journal, configuration=None):
                 raise policy.WorkflowError(f"Rename could not preserve source metadata (owner, attributes or ACL) of {path}.")
             records[i]["metadata"] = metadata
         verify_configuration(configuration or {})
+        if expected is not None:
+            verify_sources(root, suffixes, expected)
         policy.write_json(storage / "manifest.json", transaction)
         policy.write_json(journal, transaction)
         started = True
@@ -553,6 +609,8 @@ def write_changes(root, edits, journal, configuration=None):
                 raise policy.WorkflowError(f"A target changed before publication: {path}")
             publish_source(target, storage / f"{i}.before", storage / f"{i}.new",
                            storage / f"{i}.published", before, mode, records[i]["metadata"])
+            if expected is not None:
+                expected[path] = file_stamp(storage / f"{i}.new")
         # A pre-existing open descriptor may have changed the displaced inode during publication.
         for i, (path, before, after, mode) in enumerate(edits):
             if (not matches(storage / f"{i}.before", hashlib.sha256(before).hexdigest(), mode, records[i]["metadata"]) or
@@ -561,6 +619,8 @@ def write_changes(root, edits, journal, configuration=None):
         verify_configuration(configuration or {})
         if transaction["git"] != git_state(root):
             raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
+        if expected is not None:
+            verify_sources(root, suffixes, expected)
         journal.unlink()
     except BaseException:
         if journal.exists():
@@ -598,10 +658,15 @@ def analyze(command, args):
     paths = sources(root, suffixes)
     if file not in paths:
         raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
-    stamps = {p: file_stamp(root / p) for p in paths} if apply else {}
+    linked = {p for p in paths if (root / p).resolve() != root / p}
+    regular = [p for p in paths if p not in linked]
+    stamps = {p: file_stamp(root / p) for p in regular} if apply else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
-                                  "to": new_name, "files": [p for p in paths if not p.endswith(".pyi")],
+                                  "to": new_name, "files": [p for p in regular if not p.endswith(".pyi")],
                                   "impact": command == "impact"}, python)
+    if linked:
+        report["incomplete"] = True
+        report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
@@ -609,6 +674,10 @@ def analyze(command, args):
         raise policy.WorkflowError("No complete, editable references were found at this position.")
     by_file = grouped(refs)
     scope = "Static references in Git-visible project sources. Test files are direct references only."
+    if command == "rename":
+        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports." if python else
+                  " Apply covers ordinary module functions and primitive constants, with static named imports or reexports.")
+        scope += " Generated files, external callers and runtime registrations require separate review."
     report.update(references=refs, tests=sorted(p for p in by_file if is_test(p)), scope=scope, status="analyzed")
     if command == "impact":
         return report
@@ -621,17 +690,15 @@ def analyze(command, args):
     residuals = []
     other_mentions = []
     old_word = re.compile(r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])")
-    for p in paths:
+    for p in regular:
         if python and p.endswith(".pyi"):
             # Rope edits .py sources only. A sibling stub or a separate stub
             # package can publish the same name independently of that source.
-            stub = None
-            if not (root / p).is_symlink():
-                try:
-                    with tokenize.open(str(root / p)) as stream:
-                        stub = unicodedata.normalize("NFKC", stream.read())
-                except (LookupError, OSError, SyntaxError, UnicodeError):
-                    pass
+            try:
+                with tokenize.open(str(root / p)) as stream:
+                    stub = unicodedata.normalize("NFKC", stream.read())
+            except (LookupError, OSError, SyntaxError, UnicodeError):
+                stub = None
             if (stub is None or Path(p).with_suffix(".py").as_posix() in by_file
                     or old_word.search(stub) or re.search(r"\bimport\s+\*", stub)):
                 report["incomplete"] = True
@@ -673,11 +740,9 @@ def analyze(command, args):
         if report["incomplete"]:
             raise policy.WorkflowError("Rename needs manual review: " + " ".join(report["warnings"]))
         with rename_lock(lock):
-            if sources(root, suffixes) != paths or any(file_stamp(root / p) != stamp for p, stamp in stamps.items()):
-                raise policy.WorkflowError("Repository sources changed during analysis. Run the command again.")
             if journal.exists():
                 raise policy.WorkflowError("A previous rename needs recovery. Run the command again.")
-            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration))
+            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration, stamps, suffixes))
         report["status"] = "applied"
     return report
 

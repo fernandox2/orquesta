@@ -240,8 +240,11 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
                   variant="compact", incremental=False):
     if not current["paths"]:
         raise policy.WorkflowError("No changes to review against the base")
-    if report is None or "check_generations" not in report:
-        report = policy.check_change(root, current, data, risk, require_review=False)
+    if report is None or "gate:git-diff" not in report.get("check_generations", {}):
+        report = policy.check_change(root, current, data, risk, require_review=False, review_task=task)
+    review_key = policy.review_generation_key(task, current["fingerprint"])
+    if risk != "mechanical" and review_key not in report["check_generations"]:
+        report = {**report, "check_generations": {review_key: None, **report["check_generations"]}}
     if any(row["status"] != "pass" for row in report["checks"] if row["id"] != "independent-review"):
         raise policy.WorkflowError("Required checks did not pass before review")
     context = (f"Requirements:\n{brief}\n\nBase: {current['base']}\n"
@@ -362,6 +365,9 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         if comparison:
             evidence["comparison"] = comparison
     validate_review_session(root, task, data, current, verified_head, result, report)
+    evidence["review_generation"] = report["check_generations"].get(review_key)
+    if evidence["blocking"]:
+        policy.invalidate_generation(policy.checks_cache_file(root), review_key)
     if reason:
         evidence["reason"] = reason
     if mode == "full-fallback":
@@ -376,11 +382,12 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     return evidence
 
 
-def verify(root, data, current, risk, receipt=None, cache=False):
+def verify(root, data, current, risk, receipt=None, cache=False, task=None):
     evidence = read_review(receipt or review_path(root))
     if evidence.get("provider") != provider.NAME:
         evidence = None
-    return policy.check_change(root, current, data, risk, evidence, cache=cache)
+    reviewed_task = task or (evidence or {}).get("task")
+    return policy.check_change(root, current, data, risk, evidence, cache=cache, review_task=reviewed_task)
 
 
 def explore(root, task, selected, questions, time_left):
@@ -488,7 +495,7 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                 else:
                     report = policy.check_change(root, current, data, risk, deadline=deadline,
                                                  require_review=not baseline, cache=cache, failures=failures,
-                                                 force_checks=bool(fast_feedback))
+                                                 force_checks=bool(fast_feedback), review_task=task)
                 if fast_feedback:
                     report["fast_feedback"] = list(feedback_history)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]

@@ -141,6 +141,43 @@ function analyze(input) {
       }
     }
     const checker = program.getTypeChecker();
+    // Prove the declaration form, not just the Language Service's display kind.
+    // Only module-level ordinary functions and primitive constants have a
+    // supported automatic edit. Named imports/reexports stay compiler-bound.
+    let lexicalKind;
+    if (input.to && definitions.length === 1) {
+      const definition = definitions[0];
+      const file = program.getSourceFile(definition.fileName);
+      const selectedName = node => node.name && ts.isIdentifier(node.name) && node.name.getStart(file) === definition.textSpan.start;
+      if (file && !file.isDeclarationFile && ts.isExternalModule(file)) {
+        for (const statement of file.statements) {
+          if (statement.decorators?.length || statement.modifiers?.some(m =>
+              m.kind === ts.SyntaxKind.DefaultKeyword || m.kind === ts.SyntaxKind.Decorator)) continue;
+          if (ts.isFunctionDeclaration(statement) && statement.body && selectedName(statement)) lexicalKind = "function";
+          if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+          for (const decl of statement.declarationList.declarations) {
+            if (!selectedName(decl) || !decl.initializer) continue;
+            if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) lexicalKind = "function";
+            if (ts.isStringLiteralLike(decl.initializer) || ts.isNumericLiteral(decl.initializer) ||
+                [ts.SyntaxKind.BigIntLiteral, ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword,
+                 ts.SyntaxKind.NullKeyword].includes(decl.initializer.kind)) lexicalKind = "constant";
+          }
+        }
+      }
+    }
+    const applyWarnings = new Set();
+    const dynamicNames = new Set(["eval", "Function", "Reflect", "Proxy", "require", "globalThis", "global", "window", "constructor"]);
+    const codeModules = new Set(["vm", "node:vm", "module", "node:module", "worker_threads", "node:worker_threads"]);
+    const uses = new Set(editStarts.keys());
+    if (lexicalKind === "function") {
+      // Aliased imports retain their local names but still observe the renamed function.
+      for (const group of service.findReferences(target, offset) || []) {
+        for (const ref of group.references) uses.add(spanKey(ref.fileName, ref.textSpan.start));
+      }
+    }
+    if (input.to && (!lexicalKind || ![input.to, name].every(n => /^[a-z][a-zA-Z0-9_]*$/.test(n)))) {
+      applyWarnings.add("Automatic TypeScript rename requires an ordinary lower-case-initial module function or primitive constant.");
+    }
     const kinds = ts.ScriptElementKind;
     const memberKinds = new Set([kinds.memberFunctionElement, kinds.memberVariableElement, kinds.memberGetAccessorElement,
       kinds.memberSetAccessorElement, kinds.indexSignatureElement, kinds.enumMemberElement]);
@@ -163,8 +200,38 @@ function analyze(input) {
     // c["get" + "Item"] is a runtime consumer even when findRenameLocations only sees the declaration.
     for (const file of program.getSourceFiles()) {
       if (!editable.has(key(file.fileName)) ||
-          (!file.text.includes(name) && !file.text.includes("[") && !file.text.includes("Reflect"))) continue;
+          (!input.to && !file.text.includes(name) && !file.text.includes("[") && !file.text.includes("Reflect"))) continue;
       function visit(node) {
+        if (input.to && ts.isStringLiteralLike(node)) {
+          if (node.parent.moduleSpecifier === node) {
+            if (codeModules.has(node.text)) applyWarnings.add("A runtime code-loading module requires manual review.");
+          } else if (node.text.split(/[^a-zA-Z0-9_$]+/u).includes(name)) {
+            applyWarnings.add("The symbol is also present in runtime string data.");
+          }
+        }
+        if (input.to && ts.isIdentifier(node)) {
+          if (dynamicNames.has(node.text)) {
+            applyWarnings.add("Dynamic JavaScript execution or namespace lookup requires manual review.");
+          }
+          if (uses.has(spanKey(file.fileName, node.getStart()))) {
+            const parent = node.parent;
+            const isTag = (ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent) ||
+              ts.isJsxClosingElement(parent)) && parent.tagName === node;
+            if (isTag) applyWarnings.add("JSX tag resolution follows component naming conventions; inspect the preview.");
+            if (lexicalKind === "function") {
+              const expression = ts.isPropertyAccessExpression(parent) && parent.name === node ? parent : node;
+              const directCall = ts.isCallExpression(expression.parent) && expression.parent.expression === expression;
+              const binding = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === node;
+              if (!binding && !directCall && !ts.isImportSpecifier(parent) && !ts.isExportSpecifier(parent)) {
+                applyWarnings.add("The function is used outside a direct call, named import or named reexport.");
+              }
+            }
+          }
+        }
+        if (input.to && (ts.isWithStatement(node) || ts.isNamespaceImport(node) || node.kind === ts.SyntaxKind.ImportKeyword ||
+            ts.isExportDeclaration(node) && node.moduleSpecifier && !node.exportClause)) {
+          applyWarnings.add("Dynamic imports, wildcard namespaces and dynamic scopes require manual review.");
+        }
         // Comments and unrelated, bound homonyms are harmless. A name on an any-typed
         // receiver cannot be linked to a declaration and may be an actual consumer.
         if (ts.isIdentifier(node) && node.text === name && !editStarts.has(spanKey(file.fileName, node.getStart()))) {
@@ -263,6 +330,10 @@ function analyze(input) {
           }
         }
       }
+    }
+    if (applyWarnings.size) {
+      incomplete = true;
+      warnings.push(...applyWarnings);
     }
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
       warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration), incomplete };

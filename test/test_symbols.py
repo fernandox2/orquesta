@@ -327,7 +327,8 @@ class SymbolTests(OrquestaTestCase):
         args = ["rename", "example.py:2:9", "--to", "count"]
         preview = self.payload(*args)
         self.assertEqual({ref["line"] for ref in preview["references"]}, {2, 4, 5})
-        self.assertEqual(self.payload(*args, "--apply")["status"], "applied")
+        self.assertIn("module-level function", self.invoke(*args, "--apply").stderr)
+        self.assertIn("def total(self)", source.read_text())
         subprocess.run([sys.executable, "-B", str(source)], check=True, capture_output=True)
 
     def test_rope_source_reads_are_bounded_by_file_count(self):
@@ -600,3 +601,74 @@ class SymbolTests(OrquestaTestCase):
         self.assertEqual((archive / "0.before").read_text(), "def total(): return 7\n")
         subprocess.run([sys.executable, "-B", "-c", "from catalog import subtotal; assert subtotal() == 7"],
                        check=True, capture_output=True)
+
+    def test_python_apply_only_renames_ordinary_direct_module_functions(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        cases = [
+            ("class Item:\n    def __init__(self): self.__price = 7\n", "from model import Item\nassert Item()._Item__price == 7\n",
+             "model.py:1:7", "Product", "module-level function"),
+            ("def cost(total): return total\n", "from model import cost\nassert cost(**dict(total=3)) == 3\n",
+             "model.py:1:10", "amount", "module-level function"),
+            ("def total(): return 7\n", "from model import *\nassert total() == 7 and len([1]) == 1\n",
+             "model.py:1:5", "len", "Wildcard import"),
+            ("def total(): return 7\n", "from model import total\nassert total.__name__ == 'to' + 'tal'\n",
+             "model.py:1:5", "amount", "direct function call"),
+        ]
+        for source, consumer, position, name, reason in cases:
+            with self.subTest(position=position, name=name):
+                Path("model.py").write_text(source)
+                Path("consumer.py").write_text(consumer)
+                args = ["rename", position, "--to", name]
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"])
+                self.assertTrue(preview["patch"])
+                failure = self.invoke(*args, "--apply")
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn(reason, failure.stderr)
+                self.assertEqual(Path("model.py").read_text(), source)
+                subprocess.run([sys.executable, "-B", "consumer.py"], check=True, capture_output=True)
+
+    def test_typescript_jsx_tags_and_string_execution_remain_preview(self):
+        self.require_typescript()
+        Path("tsconfig.json").write_text('{"compilerOptions":{"jsx":"preserve","noEmit":true,"module":"NodeNext"}}')
+        Path("banner.tsx").write_text("export function Banner() { return null; }\nexport const view = <Banner />;\n")
+        args = ["rename", "banner.tsx:1:17", "--to", "button"]
+        preview = self.payload(*args)
+        self.assertIn("<button", preview["patch"])
+        self.assertTrue(preview["incomplete"])
+        self.assertIn("JSX tag", self.invoke(*args, "--apply").stderr)
+        self.assertIn("<Banner", Path("banner.tsx").read_text())
+        Path("banner.tsx").unlink()
+        Path("amount.mts").write_text("export const amount = 7;\nif (eval('amount + 1') !== 8) throw Error();\n")
+        args = ["rename", "amount.mts:1:14", "--to", "price"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("Dynamic JavaScript", self.invoke(*args, "--apply").stderr)
+        subprocess.run(["node", "amount.mts"], check=True, capture_output=True)
+
+    def test_concurrent_new_or_changed_consumer_rolls_back_published_files(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        target = Path("model.py")
+        target.write_text("def total(): return 7\n")
+        first = Path("consumer.py")
+        first.write_text("from model import total\nassert total() == 7\n")
+        late = Path("late.py")
+        for creating in (False, True):
+            with self.subTest(creating=creating):
+                if not creating:
+                    late.write_text("# No references yet.\n")
+                called = []
+                def concurrent(_configuration):
+                    called.append(True)
+                    if len(called) == 2:  # The edited sources already carry their replacement inodes.
+                        self.assertIn("def amount()", target.read_text())
+                        late.write_text("from model import total\nassert total() == 7\n")
+                args = mock.Mock(location=(target.name, 1, 5), to="amount", apply=True)
+                with mock.patch.object(cmd_symbols, "verify_configuration", side_effect=concurrent):
+                    with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "sources changed"):
+                        cmd_symbols.analyze("rename", args)
+                self.assertEqual(target.read_text(), "def total(): return 7\n")
+                self.assertIn("from model import total", first.read_text())
+                subprocess.run([sys.executable, "-B", late.name], check=True, capture_output=True)
+                late.unlink()

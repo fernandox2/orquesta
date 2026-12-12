@@ -175,11 +175,13 @@ def compare(root, current, data, brief, previous, report, time_left):
             continue
         observed = checks.get(name, {})
         executed = None
+        reported_name = None
         if observed.get("status") != "pass":
             witnesses[name] = observed.get("status", "not-selected")
         elif not observed.get("cached"):
             witnesses[name] = "passed"
             executed = observed.get("executed_test_file")
+            reported_name = observed.get("executed_test_name")
         else:
             target = policy.explicit_test_file(configured[name])
             code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left(),
@@ -191,15 +193,21 @@ def compare(root, current, data, brief, previous, report, time_left):
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"
-            if policy.passed_single_test(target, detail):
+            reported_name = policy.node_test_name(root, target)
+            if policy.passed_single_test(target, detail, reported_name):
                 executed = target
-        if executed and executed.endswith(".py"):
-            source = read_source(root, executed, MAX_TEST_BYTES)
-            if not source or python_test_shape(source) is None:
-                unverified_tests[name] = executed
-                continue
-        if executed:
+        if not isinstance(executed, str) or not executed:
+            continue
+        source = read_source(root, executed, MAX_TEST_BYTES)
+        if executed.endswith(".py"):
+            verified = source and python_test_shape(source) is not None
+        else:
+            verified = (source and reported_name and reported_name == policy.node_test_name(root, executed)
+                        and typescript_test_shape(source) is not None)
+        if verified:
             executed_tests[name] = executed
+        else:
+            unverified_tests[name] = executed
     return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
             "previous_provider": previous["provider"],
             "changed_paths": sorted(delta), "unavailable_paths": unknown,
@@ -469,7 +477,7 @@ def typescript_test_shape(source):
                 assert_import = True
             elif helper and (helper[2] or helper[1]) not in ("test", "assert"):
                 helpers.add(helper[2] or helper[1])
-            elif test_import and assert_import and re.fullmatch(rf"test\({TS_STRING},[ \t]*\(\)[ \t]*=>[ \t]*\{{", line):
+            elif test_import and assert_import and policy.NODE_TEST_DECLARATION.fullmatch(line):
                 phase = "body"
             else:
                 return None

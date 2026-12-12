@@ -1038,6 +1038,103 @@ class WorkflowTests(OrquestaTestCase):
         write_file(path, event(10, expired, now.timestamp() + 300))
         self.assertEqual(self.payload("quota", "--json")["state"], "unknown")
 
+    def measured_candidate(self):
+        value = Path(self.tmp) / "timing"
+        calls = Path(self.tmp) / "measurements"
+        write_file(value, "10")
+        command = ("import code; from pathlib import Path\n"
+                   f"if code.ANSWER: open({str(calls)!r},'a').write('x')\n"
+                   f"print(Path({str(value)!r}).read_text() if code.ANSWER else 10)")
+        self.policy["benchmarks"] = [{"id": "cpu", "paths": ["code.py"], "max_ratio": 1,
+                                      "command": ["python", "-c", command]}]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        return base, value, calls
+
+    def test_new_performance_regression_blocks_prepared_review_before_native_dispatch(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+        import orquesta_workflow as workflow
+        base, value, calls = self.measured_candidate()
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Measure the candidate")
+        args = cli.parser_for("review").parse_args(["--brief", str(brief), "--risk", "logic"])
+        run_checks = policy.check_change
+        def concurrent_regression(*params, **options):
+            prepared = run_checks(*params, **options)
+            self.assertEqual(prepared["status"], "pass")
+            write_file(value, "20")
+            later = run_checks(*params, **{**options, "cache": False})
+            self.assertEqual(next(i["status"] for i in later["checks"] if i["id"] == "cpu"), "fail")
+            return prepared
+        with patch.dict(os.environ, self.env), patch.object(policy, "check_change", side_effect=concurrent_regression), \
+             patch.object(workflow.provider, "run") as native, self.assertRaisesRegex(WorkflowError, "benchmark:cpu"):
+            cli.review_command(args, self.root, workflow.identity(self.root), base, self.policy, None)
+        native.assert_not_called()
+        self.assertEqual(calls.read_text(), "xx")
+
+    def test_ci_benchmark_revokes_stop_proof_and_warm_cache_still_measures(self):
+        base, value, calls = self.measured_candidate()
+        self.git("add", "-A", cwd=self.root)
+        self.git("commit", "-qm", "measured candidate", cwd=self.root)
+        event = json.dumps({"cwd": str(self.root), "session_id": "measuring"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--base", base, "--json")
+        self.call("review", "--task", task, "--base", base, "--brief", "-", input="Measure")
+        verified = self.payload("verify", "--task", task, "--base", base, "--json")
+        self.assertEqual(verified["status"], "pass")
+        self.assertTrue(next(i for i in verified["checks"] if i["id"] == "unit")["cached"])
+        self.assertEqual(calls.read_text(), "xx")
+        # On upgrade, an open native turn can retain a proof written before benchmarks had generations.
+        with sqlite3.connect(str(Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3")) as db:
+            db.execute("UPDATE task_verifications SET generations=? WHERE task=?",
+                       (json.dumps({"unit": verified["check_generations"]["unit"]}), task))
+        write_file(value, "15")
+        failed = self.payload("verify", "--ci", "--base", base, "--json", status=1)
+        self.assertEqual(next(i["status"] for i in failed["checks"] if i["id"] == "cpu"), "fail")
+        write_file(value, "10")
+        self.call("track", "stop", input=event)
+        tasks = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual(next(row["status"] for row in tasks if row["id"] == task), "unverified")
+        self.assertEqual(self.payload("verify", "--base", base, "--json")["status"], "pass")
+        self.assertEqual(calls.read_text(), "xxxx")
+
+    def test_new_blocking_review_revokes_only_its_own_task_and_content(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        tasks = {}
+        old_receipt = Path(self.tmp) / "earlier-receipt"
+        for session in ("first", "other"):
+            event = json.dumps({"cwd": str(self.root), "session_id": session})
+            context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+            task = context.split()[6].strip(".")
+            self.payload("route", "--task", task, "--json")
+            output = ["--output", str(old_receipt)] if session == "first" else []
+            self.call("review", "--task", task, "--brief", "-", *output, input=session)
+            self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+            tasks[session] = (task, event)
+        first = tasks["first"][0]
+        self.call("review", "--task", first, "--brief", "-", input="first", env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        for _, event in tasks.values():
+            self.call("track", "stop", input=event)
+        states = {r["id"]: r["status"] for r in self.payload("metrics", "report", "--json")["tasks"]}
+        self.assertEqual([states[tasks[key][0]] for key in ("first", "other")], ["unverified", "accepted"])
+        stale = self.payload("verify", "--review-receipt", str(old_receipt), "--json", status=1)
+        self.assertEqual(next(i["status"] for i in stale["checks"] if i["id"] == "independent-review"), "pending")
+
+    def test_observed_git_whitespace_failure_revokes_an_existing_check_generation(self):
+        import orquesta_policy as policy
+        self.git("config", "core.whitespace", "-trailing-space", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42  \n")
+        current = policy.snapshot(self.root, self.start, self.policy)
+        passed = policy.check_change(self.root, current, self.policy, "logic", require_review=False)
+        self.assertEqual(passed["status"], "pass")
+        self.git("config", "core.whitespace", "trailing-space", cwd=self.root)
+        failed = policy.check_change(self.root, current, self.policy, "logic", require_review=False)
+        self.assertEqual(next(i["status"] for i in failed["checks"] if i["id"] == "git-diff"), "fail")
+        self.assertEqual(policy.invalidated_checks(self.root, passed["check_generations"]), ["gate:git-diff"])
+
     def test_performance_gate_runs_the_same_benchmark_against_base(self):
         self.policy["performance_paths"] = ["code.py"]
         self.policy["benchmarks"] = [{
