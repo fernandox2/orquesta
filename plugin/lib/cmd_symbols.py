@@ -30,6 +30,36 @@ import orquesta_policy as policy
 from orquesta_workflow import guard_worktree
 
 JS_EXTENSIONS = {".ts", ".tsx", ".cts", ".mts", ".js", ".jsx", ".mjs", ".cjs"}
+# Rope covers .py; notebooks, compiled modules, templates and alternate script
+# formats can call the same API without producing locations in the language service.
+OTHER_PYTHON_EXTENSIONS = {".pyw", ".pyc", ".pyo", ".pyz", ".pyzw", ".pyx", ".pxi", ".pxd",
+                           ".pyd", ".so", ".pth", ".ipy", ".ipynb"}
+
+
+def unverified_python_source(root, relative, executable):
+    path = root / relative
+    if (path.suffix.lower() in OTHER_PYTHON_EXTENSIONS
+            or path.suffix.lower() in {".py", ".pyi"} and path.suffix != path.suffix.lower()
+            or re.search(r"\.pyw?\.(?:in|j2|jinja2?|tmpl)$", path.name, re.I)):
+        return True
+    if path.suffix and not executable:
+        return False
+    # Python scripts can be extensionless or executable with a custom suffix.
+    # A symlink or unreadable script cannot establish an independent runtime.
+    try:
+        if path.is_symlink() or path.resolve() != path:
+            return True
+        if not path.is_file():
+            return executable
+        with path.open("rb") as stream:
+            script = stream.read(65537)
+    except OSError:
+        return True
+    if len(script) > 65536:
+        return True  # A bounded prefix cannot establish what the rest of a launcher executes.
+    if script.startswith(b"#!"):
+        return bool(re.search(rb"\b(?:pythonw?|pypy)[0-9.]*\b", script, re.I))
+    return bool(re.search(rb"\b(?:from\s+[.\w]+\s+import\s|import\s+[.\w]+|__import__\s*\()", script))
 
 
 def location(value):
@@ -57,6 +87,8 @@ def source_inventory(root, suffixes):
     flags = ("--sparse",) if sparse else ()
     records = policy.git(root, "ls-files", "--cached", "--stage", "-t", *flags, "-z")
     tracked = set()
+    python = ".py" in suffixes
+    ignored = {"node_modules", ".venv", "__pycache__"}
     for entry in policy.split_paths(records):
         header, relative = entry.split("\t", 1)
         status, mode, _, stage = header.split()
@@ -66,6 +98,8 @@ def source_inventory(root, suffixes):
             # The superproject index cannot enumerate consumers in the submodule.
             note("tracked submodule outside the verified source graph", relative)
         if Path(relative).suffix not in suffixes:
+            if python and mode != "160000" and unverified_python_source(root, relative, mode == "100755"):
+                note("Python source outside Rope's verified formats", relative)
             continue
         if stage != "0":
             note("unmerged tracked source", relative)
@@ -75,14 +109,18 @@ def source_inventory(root, suffixes):
     # the HEAD-to-index diff, including gitlinks which have no source suffix.
     deleted = policy.split_paths(policy.git(root, "diff", "--cached", "--raw", "--no-renames", "--diff-filter=D", "-z", "--"))
     for header, relative in zip(deleted[::2], deleted[1::2]):
-        if Path(relative).suffix in suffixes or header.startswith(":160000 "):
+        if (Path(relative).suffix in suffixes or header.startswith(":160000 ")
+                or python and Path(relative).suffix.lower() in OTHER_PYTHON_EXTENSIONS):
             note("staged deletion from the tracked source graph", relative)
     others = policy.split_paths(policy.git(root, "ls-files", "--others", "--exclude-standard", "-z"))
     for relative in sorted(tracked.union(others)):
         file = root / relative
         if file.suffix not in suffixes:
+            if (python and not ignored.intersection(Path(relative).parts)
+                    and unverified_python_source(root, relative, os.access(file, os.X_OK))):
+                note("Python source outside Rope's verified formats", relative)
             continue
-        if {"node_modules", ".venv", "__pycache__"}.intersection(Path(relative).parts):
+        if ignored.intersection(Path(relative).parts):
             if relative in tracked:
                 note("tracked source excluded by the symbol engine", relative)
         elif file.resolve() != file or file.is_file():
@@ -280,7 +318,7 @@ def rope_report(root, request):
                 warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
         configuration, collection_context = {}, None
         if name:
-            policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]))
+            policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]), symbol, name)
             warnings.extend(policy_warnings)
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
                 "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations,
@@ -352,26 +390,37 @@ def ordinary_python_name(name):
 PYTEST_CONFIG = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "pytest.toml", ".pytest.toml")
 
 
-def pytest_options(path, data):
+def python_tool_settings(path, data):
+    """Read collection options and package entry points from the same stamped input."""
     if path.suffix != ".toml":
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(data.decode("utf-8-sig"))
         section = "tool:pytest" if path.name == "setup.cfg" else "pytest"
-        return dict(parser[section]) if parser.has_section(section) else {}
+        options = dict(parser[section]) if parser.has_section(section) else {}
+        entries = dict(parser["options.entry_points"]) if parser.has_section("options.entry_points") else {}
+        return options, entries, False
     try:
         import tomllib
     except ImportError:
         try:
             import tomli as tomllib
         except ImportError:
-            if b"pytest" not in data and b"\\u" not in data and b"\\U" not in data:
-                return {}
+            if not any(word in data for word in (b"pytest", b"scripts", b"entry", b"plugins", b"\\u", b"\\U")):
+                return {}, {}, False
             raise ValueError("TOML parser unavailable")
     config = tomllib.loads(data.decode("utf-8-sig"))
+    entry_points, dynamic = [], False
     if path.name == "pyproject.toml":
+        project = config.get("project", {})
         config = config.get("tool", {})
+        groups = {"scripts", "gui-scripts", "entry-points"}
+        entry_points.extend(project.get(group, {}) for group in groups)
+        dynamic = bool(groups.intersection(project.get("dynamic", [])))
+        for backend in ("poetry", "flit"):
+            options = config.get(backend, {})
+            entry_points.extend((options.get("scripts", {}), options.get("plugins", {}), options.get("entrypoints", {})))
     table = config.get("pytest", {})
-    return {**table, **table.get("ini_options", {})}
+    return {**table, **table.get("ini_options", {})}, entry_points, dynamic
 
 
 def pytest_context(root):
@@ -403,38 +452,65 @@ def plain_pytest_args(args, cwd=None, root=None):
             continue
         if cwd is None or arg.startswith(("-", "@")):
             return False
-        target = (cwd / arg.split("::", 1)[0]).resolve()
+        if "::" in arg:
+            return False  # A pytest node ID selects a named object outside the source graph.
+        target = (cwd / arg).resolve()
         if (target != root and root not in target.parents) or not (target.is_dir() or target.suffix == ".py" and target.is_file()):
+            return False
+    return True
+
+
+def plain_unittest_args(args, cwd, root):
+    # Dotted names can resolve to module-level suite factories. A whole test
+    # file or ordinary directory discovery does not encode a Python object name.
+    args = [arg for arg in args if arg not in ("-q", "-v", "-b", "-f")]
+    if args[:1] != ["discover"]:
+        return all(not arg.startswith("-") and Path(arg).suffix == ".py"
+                   and (cwd / arg).is_file() and root in (cwd / arg).resolve().parents for arg in args)
+    options = iter(args[1:])
+    for flag in options:
+        value = next(options, "")
+        if flag == "-p" and value.endswith(".py") and not any(separator in value for separator in ("/", "\\")):
+            continue
+        directory = (cwd / value).resolve()
+        if flag not in ("-s", "-t") or not value or not directory.is_dir() or (directory != root and root not in directory.parents):
             return False
     return True
 
 
 def verified_collection_command(root, entry):
     command = entry["command"]
+    cwd = (root / entry.get("cwd", ".")).resolve()
+    if cwd != root and root not in cwd.parents:
+        return False
     if command[0] == "pytest":
         args = command[1:]
     elif command[:2] in (["python", "-m"], ["python3", "-m"]) and len(command) > 2:
         if command[2] == "unittest":
-            return True
+            return plain_unittest_args(command[3:], cwd, root)
         if command[2] != "pytest":
             return False
         args = command[3:]
     else:
         return False
-    cwd = (root / entry.get("cwd", ".")).resolve()
-    return (cwd == root or root in cwd.parents) and plain_pytest_args(args, cwd, root)
+    return plain_pytest_args(args, cwd, root)
 
 
-def pytest_rename_configuration(root, changed, sources):
+def pytest_rename_configuration(root, changed, sources, symbol, new_name):
     warnings, inputs = [], {}
+    names = re.compile(r"(?<!\w)(?:" + re.escape(symbol) + "|" + re.escape(new_name) + r")(?!\w)")
     try:
         candidates, policies, context = pytest_context(root)
         if os.environ.get("PYTEST_PLUGINS") or not plain_pytest_args(shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))):
             warnings.append("Environment overrides may customize pytest collection; inspect the preview.")
         for configured in policies:
-            for check in policy.selected(configured.get("checks", []) + configured.get("benchmarks", []), changed, "critical"):
-                if not verified_collection_command(root, check):
-                    warnings.append(f"Cannot verify pytest collection from policy command {check['id']}; inspect the preview.")
+            checks = configured.get("checks", []) + configured.get("benchmarks", [])
+            selected = policy.selected(checks, changed, "critical")
+            for check in checks:
+                # A named entry point is a consumer even if today's edits do not select that check.
+                if check in selected or any(names.search(arg) for arg in check["command"]):
+                    if not verified_collection_command(root, check):
+                        warnings.append(f"Cannot verify pytest collection or named entry points in policy command {check['id']}; inspect the preview.")
     except (OSError, ValueError, policy.WorkflowError) as error:
         return [f"Cannot verify project pytest collection settings: {error}"], {}, None
     directories = {folder for p in changed for folder in Path(p).parents}
@@ -452,7 +528,9 @@ def pytest_rename_configuration(root, changed, sources):
             inputs[str(path)] = hashlib.sha256(data).hexdigest()
             if name == "conftest.py":
                 raise ValueError("plugin outside the verified sources")
-            options = pytest_options(path, data)
+            options, entry_points, dynamic = python_tool_settings(path, data)
+            if dynamic or names.search(json.dumps(entry_points, ensure_ascii=False)):
+                warnings.append(f"Python package entry points in {relative} need manual review.")
             flags = options.get("addopts", [])
             if isinstance(flags, str):
                 flags = shlex.split(flags)

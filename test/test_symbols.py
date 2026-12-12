@@ -1093,3 +1093,76 @@ class SymbolTests(OrquestaTestCase):
         self.assertIn("def price(", source.read_text())
         self.assertTrue(hidden.is_file())
         self.assertIn("skip-worktree", self.invoke("rename", "pricing.py:1:5", "--to", "subtotal", "--apply").stderr)
+
+    def test_python_gui_and_nonstandard_sources_cannot_be_left_with_stale_imports(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("def price(): return 7\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for name in ("viewer.pyw", "viewer.PYW", "extension.pyx", "notebook.ipynb", "run-pricing", "run-delayed"):
+            with self.subTest(name=name):
+                caller = Path(name)
+                program = "from pricing import price\nassert price() == 7\n"
+                if caller.suffix == ".ipynb":
+                    caller.write_text(json.dumps({"nbformat": 4, "nbformat_minor": 0, "metadata": {}, "cells": [{
+                        "cell_type": "code", "metadata": {}, "source": [program], "execution_count": None, "outputs": []}]}))
+                elif name == "run-delayed":
+                    caller.write_text(("# introductory comment\n" * 300) + program)
+                else:
+                    caller.write_text("#!/usr/bin/env python3\n" + program)
+                self.git("add", "--", name, cwd=self.repo)
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"])
+                self.assertIn("def subtotal", preview["patch"])
+                self.assertIn(name, self.invoke(*args, "--apply").stderr)
+                if name in ("viewer.pyw", "run-pricing"):
+                    subprocess.run([sys.executable, "-B", name], check=True, capture_output=True)
+                self.git("rm", "-f", "--", name, cwd=self.repo)
+        self.payload(*args, "--apply")
+        self.assertIn("def subtotal()", source.read_text())
+
+    def test_runner_selectors_cannot_leave_python_entrypoints_unresolvable(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("import unittest\n\ndef cases(): return unittest.TestSuite()\n")
+        checks = Path(cmd_symbols.policy.POLICY_FILE)
+        def command(args, paths=None):
+            checks.write_text(json.dumps({"version": 1, "checks": [
+                {"id": "python", "command": args, "paths": paths or ["**"]}]}))
+        args = ["rename", "pricing.py:3:5", "--to", "suiteFactory"]
+        command(["python", "-m", "unittest", "pricing.cases"])
+        subprocess.run([sys.executable, "-B", "-m", "unittest", "pricing.cases"], check=True, capture_output=True)
+        preview = self.payload(*args)
+        self.assertIn("def suiteFactory", preview["patch"])
+        self.assertTrue(preview["incomplete"])
+        self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
+        command(["python", "-m", "unittest", "pricing.cases"], paths=["other/**"])
+        self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
+        command(["python", "-m", "pytest", "pricing.py::cases"])
+        self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
+        Path("test_price.py").write_text("from pricing import cases\n\ndef test_value(): assert cases().countTestCases() == 0\n")
+        command(["python", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"])
+        self.payload(*args, "--apply")
+        self.assertIn("from pricing import suiteFactory", Path("test_price.py").read_text())
+
+    def test_declared_python_package_entry_points_survive_rename_preview(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("pricing.py").write_text("def price(): return 7\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for filename, declaration in [
+            ("pyproject.toml", '[project.scripts]\nprice-cli = "pricing:price"\n'),
+            ("setup.cfg", "[options.entry_points]\nconsole_scripts =\n  price-cli = pricing:price\n"),
+            ("pyproject.toml", '[project]\ndynamic = ["entry-points"]\n'),
+        ]:
+            with self.subTest(filename=filename, declaration=declaration):
+                config = Path(filename)
+                config.write_text(declaration)
+                self.assertIn("package entry points", self.invoke(*args, "--apply").stderr)
+                config.unlink()
+        subprocess.run([sys.executable, "-B", "-c", "from importlib.metadata import EntryPoint; "
+                        "assert EntryPoint('price-cli','pricing:price','console_scripts').load()() == 7"],
+                       check=True, capture_output=True)
+        self.payload(*args, "--apply")
