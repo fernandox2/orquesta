@@ -1,4 +1,5 @@
 import io
+import subprocess
 import sys
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -108,6 +109,16 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual(stale.returncode, 1)
         self.assertNotIn("Run tests", stale.stdout)
         self.assertEqual(sum(call["argv"][0] == "run" for call in self.fake_calls("gh")), 1)
+
+    def test_long_unrelated_log_tokens_leave_the_next_diagnostic_readable(self):
+        script = (
+            "from cmd_wait_ci import LOG_EVIDENCE; "
+            "log = 'a' * (256 * 1024) + ' src/main.ts(1,2): error TS2322'; "
+            "print([hit.group() for hit in LOG_EVIDENCE.finditer(log)])"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], cwd=Path(cmd_wait_ci.__file__).parent,
+                              capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(proc.stdout.strip(), "['src/main.ts(1,2): error TS2322']")
 
     def test_readable_pr_does_not_mask_repeated_check_api_errors(self):
         self.fake("gh", """

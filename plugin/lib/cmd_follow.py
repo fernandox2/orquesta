@@ -172,6 +172,33 @@ def select(db, ref):
     return row
 
 
+def current_observation(db, ref, allow_cached):
+    """Return a GitHub observation and its current row inside a write transaction."""
+    # GitHub does not supply an ordering token for reads. When overlapping
+    # reads disagree, reread after the competing observation has committed.
+    where = "number=?" if ref.isdigit() else "lower(url)=lower(?)"
+    while True:
+        before = {r["url"]: (r["observed"], r["snapshot"]) for r in db.execute(
+            "SELECT url, observed, snapshot FROM follows WHERE " + where, (ref.rstrip("/"),))}
+        problem = None
+        try:
+            snap = observe(ref)
+            url = snap["url"]
+        except WorkflowError as exc:
+            if not allow_cached:
+                raise
+            snap, url, problem = None, ref, str(exc)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM follows WHERE lower(url)=lower(?)", (url.rstrip("/"),)).fetchone()
+        if row and problem:
+            snap = json.loads(row["snapshot"])
+        if not row or problem or before.get(row["url"]) == (row["observed"], row["snapshot"]):
+            return snap, row, problem
+        if json.loads(row["snapshot"]) == snap:
+            return snap, row, problem
+        db.rollback()
+
+
 def worker(path, url, owner):
     process_owner = f"{os.getpid()}:{owner}"
     with closing(connect(path)) as db:
@@ -185,22 +212,12 @@ def worker(path, url, owner):
             if row["owner"] != owner or not row["monitor"]:
                 return
             interval = row["interval"]
-            started = time.time()
-            try:
-                snap = observe(url)
-            except WorkflowError:
-                snap = None
-                interval = max(interval, 30)
-            db.execute("BEGIN IMMEDIATE")
-            latest = select(db, url)
-            # A foreground reader that started earlier may have seen its goal met
-            # and released this lease while the worker was already reading a newer head.
+            snap, latest, problem = current_observation(db, url, allow_cached=True)
             if not latest["monitor"] or latest["owner"] not in (None, owner):
                 return
-            newer = snap and started >= latest["observed"]
-            if not latest["owner"] and not newer:
-                return
-            if newer:
+            if problem:
+                interval = max(interval, 30)
+            else:
                 payload = json.dumps(snap)
                 done = decision(snap, latest["goal"], json.loads(latest["required"]))[2]
                 if payload != latest["snapshot"]:
@@ -208,11 +225,11 @@ def worker(path, url, owner):
                     db.execute("""DELETE FROM transitions WHERE url=? AND id NOT IN
                                 (SELECT id FROM transitions WHERE url=? ORDER BY id DESC LIMIT 30)""", (url, url))
                 db.execute("UPDATE follows SET snapshot=?, observed=?,owner=? WHERE url=?",
-                           (payload, started, None if done else owner, url))
+                           (payload, time.time(), None if done else owner, url))
                 if done:
                     db.commit()
                     return
-            db.execute("UPDATE follows SET expires=? WHERE url=?", (time.time() + interval + 45, url))
+            db.execute("UPDATE follows SET owner=?, expires=? WHERE url=?", (owner, time.time() + interval + 45, url))
             db.commit()
         time.sleep(interval)
 
@@ -237,19 +254,8 @@ def run(command, args):
         db.execute("""CREATE TABLE IF NOT EXISTS transitions(
                    id INTEGER PRIMARY KEY, url TEXT NOT NULL, observation TEXT NOT NULL)""")
         ref = args.pr if command == "follow" else select(db, args.pr)["url"]
-        started = time.time()
-        try:
-            snap = observe(ref)
-            url = snap["url"]
-        except WorkflowError as exc:
-            if command == "follow":
-                raise
-            url, problem = ref, str(exc)
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM follows WHERE url=?", (url,)).fetchone()
-        use_stored = row and (problem or row["observed"] > started)
-        if use_stored:
-            snap = json.loads(row["snapshot"])
+        snap, row, problem = current_observation(db, ref, allow_cached=command == "resume")
+        url = snap["url"]
         seen = row["seen"] if row else None
         current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)
         if command == "follow":
@@ -273,7 +279,7 @@ def run(command, args):
         if not watching:
             current_owner, expires = None, 0
         payload = json.dumps(snap)
-        observed = row["observed"] if use_stored else started
+        observed = row["observed"] if problem else now
         history = [json.loads(e[0]) for e in db.execute(
             "SELECT observation FROM transitions WHERE url=? ORDER BY id", (url,))]
         if not problem:

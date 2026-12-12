@@ -193,7 +193,7 @@ def evaluar(opciones):
 LOG_EVIDENCE = re.compile(
     r"(?:FAILED\s+[\w./\\:-]+\.py(?:::[\w.-]+)*|(?:FAIL|ERROR): test\w* \([\w.]+\)"
     r"|(?:FAIL|Error:)\s+[\w./\\:-]+\.(?:test|spec)\.[cm]?[jt]sx?"
-    r"|[\w./\\:-]+\.[cm]?tsx?(?:\(\d+,\d+\)|:\d+(?::\d+)?)[ :-]+(?:error )?TS\d+"
+    r"|(?<![\w./\\:-])[\w./\\:-]+\.[cm]?tsx?(?:\(\d+,\d+\)|:\d+(?::\d+)?)[ :-]+(?:error )?TS\d+"
     r"|(?:Assertion|Type|Import|ModuleNotFound)Error\b)"
 )
 

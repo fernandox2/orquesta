@@ -194,6 +194,41 @@ class FollowTests(OrquestaTestCase):
         with closing(cmd_follow.connect(dbfile)) as db:
             self.assertEqual(json.loads(cmd_follow.select(db, URL)["snapshot"])["sha"], TWO)
 
+    def test_earlier_worker_confirms_conflicting_head_after_resume_releases_lease(self):
+        self.set_state(observation(status="IN_PROGRESS"))
+        self.cli("follow", "7", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET owner='worker', monitor=1")
+        with self.patched_environ():
+            self.set_state(observation())
+            completed = cmd_follow.observe(URL)
+            self.set_state(observation(TWO, status="IN_PROGRESS"))
+            pending = cmd_follow.observe(URL)
+        requests = []
+
+        def observe(_):
+            requests.append(None)
+            if len(requests) == 1:
+                result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+                self.assertEqual(result["decision"], "goal-met")
+                return pending
+            return completed if len(requests) == 2 else pending
+
+        def stop(_):
+            with closing(cmd_follow.connect(dbfile)) as db:
+                row = cmd_follow.select(db, URL)
+                self.assertTrue(row["owner"])
+                self.assertEqual(json.loads(row["snapshot"])["sha"], TWO)
+                db.execute("UPDATE follows SET monitor=0")
+
+        with mock.patch.object(cmd_follow, "observe", side_effect=observe), \
+                mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow.time, "sleep", side_effect=stop) as sleep:
+            cmd_follow.worker(dbfile, URL, "worker")
+        sleep.assert_called_once()
+        self.assertEqual(len(requests), 3)
+
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [
             ("approval", observation(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"), "blocked"),
