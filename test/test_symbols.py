@@ -1419,3 +1419,76 @@ class SymbolTests(OrquestaTestCase):
                 self.assertFalse(preview["incomplete"], preview["warnings"])
         self.payload(*args, "--apply")
         subprocess.run(["node", "--test", "pricing.test.mts"], check=True, capture_output=True)
+
+    def test_compiler_offsets_edit_only_the_binding_with_mixed_physical_lines(self):
+        self.require_typescript()
+        model, consumer = Path("pricing.mts"), Path("pricing.test.mts")
+        program = "// header\rexport function price() { return 7; }\n//              price is historical\r\n"
+        use = '/* 🚀 */ import { price } from "./pricing.mts";\u2028if (price() !== 7) throw Error();\r//  price historical\n'
+        # A stable declaration used to produce a successful patch that renamed
+        # a later same-column comment instead of the caller after CR.
+        model.write_text("export function price() { return 7; }\n")
+        consumer.write_bytes(b'import { price } from "./pricing.mts";\n// heading\r  price();\n//price is historical\n')
+        preview = self.payload("rename", "pricing.mts:1:17", "--to", "subtotal")
+        self.assertIn("\r  subtotal();", preview["patch"])
+        self.assertNotIn("//subtotal is historical", preview["patch"])
+        model.write_bytes(program.encode("utf-8-sig"))
+        consumer.write_bytes(use.encode("utf-8"))
+        subprocess.run(["node", "--test", consumer.name], check=True, capture_output=True)
+        col = use.split("}")[0].index("price") + 1
+        self.assertEqual(self.payload("impact", f"pricing.test.mts:1:{col}")["symbol"], "price")
+        args = ["rename", "pricing.mts:2:17", "--to", "subtotal"]
+        patch = self.payload(*args)["patch"].encode("utf-8")
+        subprocess.run(["git", "apply", "--check", "-"], input=patch, capture_output=True, check=True)
+        self.payload(*args, "--apply")
+        self.assertEqual(model.read_bytes(), program.replace("function price", "function subtotal").encode("utf-8-sig"))
+        self.assertEqual(consumer.read_bytes(), use.replace("{ price }", "{ subtotal }").replace("(price()", "(subtotal()").encode("utf-8"))
+        subprocess.run(["node", "--test", consumer.name], check=True, capture_output=True)
+
+    def test_plain_text_programs_and_doctest_membership_are_symbol_consumers(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        Path("pricing.py").write_text("def price(): return 7\n")
+        args = ["rename", "pricing.py:1:5", "--to", "subtotal"]
+        for filename in ("fixture.txt", "example.md", "diagram.png"):
+            with self.subTest(filename=filename):
+                launcher = Path(filename)
+                launcher.write_text("from pricing import price\nassert price() == 7\n")
+                self.git("add", filename, cwd=self.repo)
+                subprocess.run([sys.executable, "-B", filename], check=True, capture_output=True)
+                preview = self.payload(*args)
+                self.assertTrue(preview["incomplete"])
+                self.assertIn(filename, self.invoke(*args, "--apply").stderr)
+                self.git("rm", "-f", "--", filename, cwd=self.repo)
+        doc = Path("test_pricing.txt")
+        doc.write_text(">>> import pricing\n>>> 'price' in dir(pricing)\nTrue\n")
+        pytest = shutil.which("pytest")
+        if pytest:
+            subprocess.run([pytest, "-q"], check=True, capture_output=True,
+                           env={**os.environ, "PYTHONPATH": str(self.repo), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+        self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+        doc.unlink()
+        source = Path("README.md")
+        source.write_text("Guide to price.\n\n>>> getattr(1, 'real')\n1\n>>> eval('2 + 2')\n4\n")
+        self.assertFalse(self.payload(*args)["incomplete"])
+        source.write_text("Guide.\n\n>>> import pricing as p\n>>> getattr(p, 'pr' + 'ice')()\n7\n")
+        self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
+        source.write_text("Guide to price.\n\n>>> getattr(1, 'real')\n1\n>>> eval('2 + 2')\n4\n")
+        self.payload(*args, "--apply")
+
+    def test_typescript_preview_rejects_another_snapshot_even_with_identical_spans(self):
+        self.require_typescript()
+        source = Path("pricing.mts")
+        program = "export function price() { return 7; } // first\n"
+        source.write_text(program)
+        engine = cmd_symbols.engine_report
+
+        def edit_comment(root, request, python):
+            result = engine(root, request, python)
+            source.write_text(program.replace("first", "later"))
+            return result
+
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=edit_comment):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "changed since language analysis"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 17), to="subtotal", apply=False))
+        self.assertEqual(source.read_text(), program.replace("first", "later"))

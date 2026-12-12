@@ -94,10 +94,13 @@ function analyze(input) {
     const program = service.getProgram();
     const source = program.getSourceFile(target);
     if (!source) throw Error("The TypeScript language service could not open this file.");
-    const lines = source.text.split(/\r?\n/);
-    const line = lines[input.line - 1];
-    if (line === undefined || input.column > [...line].length) throw Error("Position is outside the file.");
-    const offset = source.getPositionOfLineAndCharacter(input.line - 1, [...line].slice(0, input.column - 1).join("").length);
+    const starts = source.getLineStarts();
+    const beginning = starts[input.line - 1];
+    if (beginning === undefined) throw Error("Position is outside the file.");
+    const line = source.text.slice(beginning, starts[input.line]).replace(/[\r\n\u2028\u2029]+$/u, "");
+    const characters = [...line];
+    if (input.column > characters.length) throw Error("Position is outside the file.");
+    const offset = beginning + characters.slice(0, input.column - 1).join("").length;
     const info = service.getRenameInfo(target, offset);
     if (!info.canRename || info.fileToRename) throw Error(info.localizedErrorMessage || "This is not a renameable symbol.");
     const span = info.triggerSpan;
@@ -114,6 +117,7 @@ function analyze(input) {
     const locations = service.findRenameLocations(target, offset, false, false, true) || [];
     const definitions = service.getDefinitionAtPosition(target, offset) || [];
     const references = [];
+    const editSnapshots = new Map();
     if (input.to && [...definitions, ...locations].some(loc => program.getSourceFile(loc.fileName)?.isDeclarationFile)) {
       incomplete = true;
       warnings.push("A TypeScript declaration file may describe a separate runtime export; update both contracts manually.");
@@ -139,6 +143,13 @@ function analyze(input) {
         throw Error("The language service returned a reference that could not be validated.");
       }
       const ref = describe(file, start, {prefix: loc.prefixText || "", suffix: loc.suffixText || ""});
+      if (input.to) {
+        ref.start_utf16 = start;
+        ref.length_utf16 = loc.textSpan.length;
+        if (!editSnapshots.has(ref.path)) {
+          editSnapshots.set(ref.path, crypto.createHash("sha256").update(file.text, "utf16le").digest("hex"));
+        }
+      }
       editStarts.set(spanKey(file.fileName, start), ref);
       references.push(ref);
     }
@@ -446,7 +457,7 @@ function analyze(input) {
     }
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
       warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration),
-      parsed_configs: projectConfig ? {[config]: configuration.get(config)} : {}, incomplete };
+      parsed_configs: projectConfig ? {[config]: configuration.get(config)} : {}, edit_snapshots: Object.fromEntries(editSnapshots), incomplete };
   } finally {
     service.dispose();
   }

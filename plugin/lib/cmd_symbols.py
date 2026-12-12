@@ -32,6 +32,8 @@ from orquesta_workflow import guard_worktree
 
 JS_EXTENSIONS = {".ts", ".tsx", ".cts", ".mts", ".js", ".jsx", ".mjs", ".cjs"}
 TEXT_EXAMPLES = {".md", ".rst", ".txt"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
+PLAIN_INPUT_NAMES = {".gitignore", ".editorconfig", "LICENSE", "NOTICE"}
 NODE_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
 # Rope covers .py; notebooks, compiled modules, templates and alternate script
 # formats can call the same API without producing locations in the language service.
@@ -102,42 +104,93 @@ def decoded_examples(raw):
     return raw.decode("utf-8-sig")
 
 
-def doctest_uses_names(text, names):
+def module_names(paths):
+    return {part for path in paths for part in Path(path).with_suffix("").parts if part.isidentifier()}
+
+
+def python_examples_use_names(trees, names, modules, collected, script=False):
+    # Examples in one document share globals; an import in an earlier example
+    # makes a later alias, a computed attribute or a namespace query relevant.
+    namespace = collected
+    dynamic = False
+    name_literal = False
+    loader = False
+    reflection = {"dir", "getattr", "setattr", "delattr", "hasattr", "vars", "globals", "locals",
+                  "attrgetter", "methodcaller", "itemgetter"}
+    loaders = {"eval", "exec", "compile", "__import__", "import_module", "run_module", "run_path",
+               "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                callee = getattr(node.func, "id", getattr(node.func, "attr", None))
+                if callee in loaders and (not node.args or not isinstance(node.args[0], ast.Constant)):
+                    return True  # The executable source or import target is computed at runtime.
+                continue
+            if isinstance(node, ast.alias):
+                spellings = node.name.split(".") + ([node.asname] if node.asname else [])
+                dynamic |= node.name == "*"
+            elif isinstance(node, ast.ImportFrom):
+                spellings = (node.module or "").split(".")
+            elif isinstance(node, (ast.Name, ast.Attribute)):
+                spellings = [node.id if isinstance(node, ast.Name) else node.attr]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                name_literal |= bool(names.search(node.value))
+                namespace |= not modules.isdisjoint(re.findall(r"\w+", node.value))
+                continue
+            elif isinstance(node, ast.Subscript):
+                key = node.slice.value if isinstance(node.slice, ast.Index) else node.slice
+                dynamic |= not isinstance(node.value, (ast.Constant, ast.Dict, ast.List, ast.Tuple)) and not isinstance(key, ast.Constant)
+                continue
+            else:
+                continue
+            if any(names.fullmatch(part) for part in spellings):
+                return True
+            namespace |= not modules.isdisjoint(spellings)
+            loader |= not loaders.isdisjoint(spellings)
+            dynamic |= any(part in reflection or part.startswith("__") for part in spellings)
+    return (loader and (script or namespace or name_literal)) or (namespace and (dynamic or name_literal))
+
+
+def doctest_uses_names(text, names, modules, collected=False):
     if ">>>" not in text:
         return False
-    # doctest reads text with universal newlines and executes only Example.source.
-    # Prose, comments, expected output and explicitly skipped examples are not callers.
+    # The standard parser removes prose, comments outside prompts and expected output.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    dynamic = {"eval", "exec", "compile", "getattr", "setattr", "delattr", "hasattr", "vars", "globals",
-               "locals", "__import__", "import_module", "attrgetter", "methodcaller", "itemgetter", "run_module", "run_path",
-               "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
     try:
-        for example in doctest.DocTestParser().get_examples(text):
-            if example.options.get(doctest.SKIP):
-                continue
-            for node in ast.walk(ast.parse(example.source)):
-                if isinstance(node, ast.alias):
-                    if (node.name == "*" or dynamic.intersection(node.name.split(".")) or names.search(node.name)
-                            or node.asname and names.fullmatch(node.asname)):
-                        return True
-                if isinstance(node, ast.ImportFrom) and (names.search(node.module or "")
-                        or dynamic.intersection((node.module or "").split("."))):
-                    return True
-                if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in {"print", "len", "repr"}):
-                    if any(isinstance(arg, ast.Constant) and isinstance(arg.value, str) and names.search(arg.value)
-                           for arg in ast.walk(node)):
-                        return True
-                if isinstance(node, (ast.Name, ast.Attribute)):
-                    spelling = node.id if isinstance(node, ast.Name) else node.attr
-                    if names.fullmatch(spelling) or spelling in dynamic or spelling.startswith("__"):
-                        return True
-                if isinstance(node, ast.Subscript) and not isinstance(node.value, (ast.List, ast.Tuple, ast.Dict, ast.Constant)):
-                    key = node.slice.value if isinstance(node.slice, ast.Index) else node.slice
-                    if not isinstance(key, ast.Constant) or isinstance(key.value, str) and names.search(key.value):
-                        return True
+        examples = doctest.DocTestParser().get_examples(text)
+        trees = [ast.parse(item.source) for item in examples if not item.options.get(doctest.SKIP)]
     except (ValueError, SyntaxError, RecursionError):
-        return True
-    return False
+        prompts = "\n".join(line for line in text.splitlines() if line.lstrip().startswith((">>>", "...")))
+        return collected or bool(names.search(prompts)) or not modules.isdisjoint(re.findall(r"\w+", prompts))
+    return python_examples_use_names(trees, names, modules, collected)
+
+
+def plain_python_caller(raw, names, modules):
+    # The Python executable accepts arbitrary extensions and encoding cookies.
+    # Parse the bytes as a script; ordinary prose and binary assets have no AST.
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, ValueError, UnicodeError):
+        # An older host grammar can still recognize an import in a newer script.
+        # Doctest documents use a separate grammar for prompts and expected output.
+        if b">>>" in raw or b"\x00" in raw:
+            return False
+        try:
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+            lines = raw.decode(encoding).splitlines()
+        except (LookupError, SyntaxError, UnicodeError):
+            return False
+        for line in lines:
+            if re.match(r"^\s*(?:from|import)\s+\w", line) and (names.search(line) or not modules.isdisjoint(re.findall(r"\w+", line))):
+                return True
+        return False
+    except RecursionError as error:
+        raise ValueError("Python program exceeds the analysis depth") from error
+    return python_examples_use_names([tree], names, modules, False, script=True)
+
+
+def text_input(path):
+    return path.name in PLAIN_INPUT_NAMES or path.suffix.lower() in TEXT_EXAMPLES | IMAGE_SUFFIXES
 
 
 def source_inventory(root, suffixes):
@@ -163,15 +216,14 @@ def source_inventory(root, suffixes):
         if python and unverified_python_source(root, relative, executable):
             note("Python source outside Rope's verified formats", relative)
             return
-        if not executable and (file.name in NODE_LOCKFILES or python and file.suffix.lower() in TEXT_EXAMPLES):
+        if not executable and (file.name in NODE_LOCKFILES or python and text_input(file)):
             settings.add(relative)
             return
         if file.name == "package.json" or (file.name == "tsconfig.json" and not python) or file.name == policy.POLICY_FILE or (
                 python and file.name in PYTEST_CONFIG):
             settings.add(relative)
             return
-        if not executable and (file.name in {".gitignore", ".editorconfig", "LICENSE", "NOTICE"}
-                or file.suffix.lower() in {".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}):
+        if not executable and text_input(file):
             return
         note("runtime input outside the verified source and configuration formats", relative)
 
@@ -444,20 +496,45 @@ def engine_report(root, request, python):
 
 
 def replace_refs(before, references, symbol, new_name):
-    lines = before.split("\n")
+    # Rope reports universal-newline positions; keep the physical separators.
+    lines = re.split(r"(\r\n|[\r\n])", before)
     for ref in sorted(references, key=lambda item: (item["line"], item["column"]), reverse=True):
-        row, start = ref["line"] - 1, ref["column"] - 1
+        row, start = 2 * (ref["line"] - 1), ref["column"] - 1
         if not 0 <= row < len(lines) or start < 0 or lines[row][start:start + len(symbol)] != symbol:
             raise policy.WorkflowError("A reference changed during analysis. Run the command again.")
         replacement = ref.get("prefix", "") + new_name + ref.get("suffix", "")
         lines[row] = lines[row][:start] + replacement + lines[row][start + len(symbol):]
-    return "\n".join(lines)
+    return "".join(lines)
+
+
+def replace_typescript_refs(before, references, symbol, new_name, expected):
+    # The compiler's spans count UTF-16 code units in this exact SourceFile.
+    raw = before.encode("utf-16-le")
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise policy.WorkflowError("TypeScript source changed since language analysis. Run the command again.")
+    spelling = symbol.encode("utf-16-le")
+    chunks, previous = [], 0
+    for ref in sorted(references, key=lambda item: item["start_utf16"]):
+        start = ref["start_utf16"] * 2
+        end = start + ref["length_utf16"] * 2
+        if start < previous or end > len(raw) or raw[start:end] != spelling:
+            raise policy.WorkflowError("TypeScript returned overlapping or invalid source spans.")
+        replacement = ref.get("prefix", "") + new_name + ref.get("suffix", "")
+        chunks.extend((raw[previous:start], replacement.encode("utf-16-le")))
+        previous = end
+    chunks.append(raw[previous:])
+    return b"".join(chunks).decode("utf-16-le")
 
 
 def unified(path, before, after):
     old_path = json.dumps("a/" + path, ensure_ascii=False)
     new_path = json.dumps("b/" + path, ensure_ascii=False)
-    parts = difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+    # Git patches delimit physical lines with LF. A lone CR or Unicode line
+    # separator belongs to the content, even when the compiler sees another line.
+    def patch_lines(text):
+        lines = text.split("\n")
+        return [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+    parts = difflib.unified_diff(patch_lines(before), patch_lines(after),
                                  fromfile=old_path, tofile=new_path)
     return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in parts)
 
@@ -611,6 +688,7 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
                     warnings.append(f"Cannot verify pytest collection or named entry points in policy command {check['id']}; inspect the preview.")
     except (OSError, ValueError, policy.WorkflowError) as error:
         return [f"Cannot verify project pytest collection settings: {error}"], {}, None
+    modules = module_names(changed)
     directories = {folder for p in changed for folder in Path(p).parents}
     paths = {directory / name for directory in directories for name in (*PYTEST_CONFIG, "conftest.py")}
     paths.update(Path(candidate) for candidate in candidates)
@@ -628,7 +706,7 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
             data = path.read_bytes()
             inputs[str(path)] = hashlib.sha256(data).hexdigest()
             if relative.suffix.lower() == ".txt":
-                if doctest_uses_names(decoded_examples(data), names):
+                if doctest_uses_names(decoded_examples(data), names, modules, collected=True):
                     warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             if name == "conftest.py":
@@ -684,13 +762,21 @@ def dependency_lock(name, data):
             or re.search(r"(?m)^__metadata:\s*\n[ \t]+version:[ \t]+\d+", data[:2048]) is not None))
 
 
-def runtime_settings(root, settings, files, names, python, configuration, parsed_configs):
+def runtime_settings(root, settings, files, names, python, configuration, parsed_configs, modules):
     warnings, scripts = [], {}
     for relative in settings:
         path = root / relative
         try:
             size_limit = (32 if path.name in NODE_LOCKFILES else 1) * 1024 * 1024
-            if path.resolve() != path or not path.is_file() or path.stat().st_size > size_limit:
+            if path.resolve() != path or not path.is_file():
+                raise ValueError
+            if python and path.suffix.lower() in IMAGE_SUFFIXES:
+                # Python rejects NUL bytes in executable input, regardless of its suffix.
+                # The full source stamp is still checked around publication.
+                with path.open("rb") as stream:
+                    if b"\x00" in stream.read(4096):
+                        continue
+            if path.stat().st_size > size_limit:
                 raise ValueError
             raw = path.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
@@ -703,8 +789,10 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
                 if parsed_configs.get(str(path)) != digest:
                     raise ValueError("configuration outside the verified TypeScript project")
                 continue
-            if python and path.suffix.lower() in TEXT_EXAMPLES:
-                if doctest_uses_names(decoded_examples(raw), names):
+            if python and text_input(path):
+                if plain_python_caller(raw, names, modules):
+                    warnings.append(f"Python program in {relative} may use the renamed symbol outside Rope's verified references.")
+                if path.suffix.lower() in TEXT_EXAMPLES and doctest_uses_names(decoded_examples(raw), names, modules):
                     warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             data = raw.decode("utf-8-sig")
@@ -771,7 +859,7 @@ def python_apply_boundary(tree, symbol, new_name):
             return "Custom pytest collection hook or plugin"
         if ((isinstance(node, ast.ImportFrom) and node.module == "doctest")
                 or isinstance(node, ast.Import) and any(alias.name == "doctest" for alias in node.names)
-                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_uses_names(node.value, example_names)):
+                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_uses_names(node.value, example_names, set(), collected=True)):
             return "Python doctest loading or executable examples"
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
             return "The symbol is also present in runtime string data"
@@ -1196,6 +1284,7 @@ def analyze(command, args):
         report["incomplete"] = True
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
+    edit_snapshots = report.pop("edit_snapshots", {})
     parsed_configs = {str(Path(path)): digest for path, digest in report.pop("parsed_configs", {}).items()}
     collection_context = report.pop("pytest_collection_context", None)
     symbol = report["symbol"]
@@ -1223,7 +1312,7 @@ def analyze(command, args):
                 and "node_modules" not in path.relative_to(root).parts):
             settings.add(path.relative_to(root).as_posix())
     try:
-        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs)
+        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs, module_names(by_file))
     except (OSError, ValueError, policy.WorkflowError) as error:
         runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
     if runtime_warnings:
@@ -1272,13 +1361,17 @@ def analyze(command, args):
             report["incomplete"] = True
             report["warnings"].append(f"The new name already occurs in {p}. Check for scope collisions.")
         if p in by_file:
-            after = replace_refs(text, by_file[p], symbol, new_name)
-            bom = "\ufeff" if data.startswith(b"\xef\xbb\xbf") else ""
+            if report["engine"] == "typescript":
+                after = replace_typescript_refs(text, by_file[p], symbol, new_name, edit_snapshots.get(p))
+            else:
+                after = replace_refs(text, by_file[p], symbol, new_name)
+            bom = "\ufeff" if data.startswith(codecs.BOM_UTF8) else ""
             patches.append(unified(p, bom + text, bom + after))
             if apply:
                 edits.append((p, data, (bom + after).encode("utf-8"), stamps[p][3] & 0o7777))
         resolved = {(ref["line"], ref["column"]) for ref in by_file.get(p, [])}
-        for i, source in enumerate(text.splitlines(), 1):
+        line_break = r"\r\n|[\r\n]" if python else r"\r\n|[\r\n\u2028\u2029]"
+        for i, source in enumerate(re.split(line_break, text), 1):
             for match in old_word.finditer(source):
                 if (i, match.start() + 1) not in resolved:
                     other_mentions.append({"path": p, "line": i, "column": match.start() + 1})
