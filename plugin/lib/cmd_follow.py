@@ -146,6 +146,8 @@ def check_history(raw, head, url):
         state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
         checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
                        "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
+        if item.get("attempt_unconfirmed"):
+            checks[-1]["attempt_unconfirmed"] = True
         if "uncertainty" in item:
             checks[-1]["uncertainty"] = item["uncertainty"]
             checks[-1]["resolution"] = item["resolution"]
@@ -320,6 +322,24 @@ def current_observation(db, ref, allow_cached, goal=None):
         db.rollback()
 
 
+def confirmed_check_results(snapshot):
+    states = FAILED | PENDING
+    if snapshot.get("checks_complete", True):
+        states.update(("SUCCESS", "SKIPPED", "NEUTRAL"))
+    return {(c["name"], c.get("workflow"), c.get("link"), c["state"]) for c in snapshot["checks"]
+            if c["state"] in states and not c.get("resolution") and not c.get("attempt_unconfirmed")}
+
+
+def supersedes_finished(saved, current):
+    if saved["state"] == "MERGED":
+        return False
+    if current["sha"] != saved["sha"]:
+        return True  # Check evidence belongs exclusively to its own head.
+    if current["state"] != saved["state"]:
+        return current["state"] in TERMINAL
+    return current["state"] == "OPEN" and bool(confirmed_check_results(current) - confirmed_check_results(saved))
+
+
 def worker(path, url, owner):
     process_owner = f"{os.getpid()}:{owner}"
     with closing(connect(path)) as db:
@@ -338,14 +358,9 @@ def worker(path, url, owner):
             if not latest["monitor"] or latest["lease_epoch"] != epoch or latest["owner"] not in (None, owner):
                 return
             if latest["owner"] is None:
-                # Reconciliation runs under the write lock after current_observation
-                # has re-read any conflicting result. GitHub's terminal PR state is
-                # authoritative even when its check history cannot be read.
-                saved = json.loads(latest["snapshot"])
-                changed_head = snap["sha"] != saved["sha"]
-                terminal_change = snap["state"] in TERMINAL and (changed_head or snap["state"] != saved["state"])
-                complete_new_head = changed_head and snap.get("checks_complete", True)
-                if problem or saved["state"] == "MERGED" or not (terminal_change or complete_new_head):
+                # Under the write lock, reconcile the post-commit GitHub read
+                # only within the lease generation that actually made that read.
+                if problem or not supersedes_finished(json.loads(latest["snapshot"]), snap):
                     return
             if not problem:
                 payload = json.dumps(snap)

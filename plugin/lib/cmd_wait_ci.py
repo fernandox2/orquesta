@@ -201,7 +201,6 @@ def actions_attempts(items, job_ids, url, head, run):
     parsed = urlsplit(url)
     repo = "/".join(parsed.path.split("/")[1:3])
     observed = {(item["name"], job_ids[item["detailsUrl"]]): item for item in items}
-    unresolved = [item for item in items if rollup_check(item)["bucket"] == "pending"]
     reason = "Actions has not published the current jobs for this head"
     resolution = "unconfirmed"
     active = None
@@ -222,25 +221,33 @@ def actions_attempts(items, job_ids, url, head, run):
         reason = str(error)
         resolution = "unreadable"
         unavailable = isinstance(error, JobsUnavailable)
-    # Evaluate each known failure against its own job history. An unpublished or
-    # unreadable sibling prevents green but cannot erase independently confirmed failures.
+    # A sibling with missing history prevents green. Per-name evidence can still
+    # establish a failure or a current pending job on this head.
+    unresolved = []
     active_names = jobs_by_name(active or {})
     observed_names = jobs_by_name(observed)
     historical_names = jobs_by_name(history or {})
-    for key, item in observed.items():
-        if rollup_check(item)["bucket"] != "fail":
+    for item in items:
+        bucket = rollup_check(item)["bucket"]
+        if bucket not in ("fail", "pending"):
             continue
-        name = key[0]
-        if active is None:
-            confirmed = unavailable and names[name] == 1
+        name = item["name"]
+        key = name, job_ids[item["detailsUrl"]]
+        if names[name] != len(observed_names[name]):
+            confirmed = False
+        elif active is None:
+            confirmed = bucket == "fail" and unavailable and names[name] == 1
         elif key not in active:
             confirmed = False
         elif history is None:
-            confirmed = names[name] == 1 and len(active_names[name]) == 1
+            confirmed = bucket == "fail" and names[name] == 1 and len(active_names[name]) == 1
         else:
             confirmed = retired_jobs_confirmed(active_names[name], observed_names[name], historical_names.get(name, {}))
         if confirmed:
             unresolved.append(item)
+        elif bucket == "pending":
+            # Wait for this job, but do not use it as proof of a rerun.
+            unresolved.append({**item, "attempt_unconfirmed": True})
     marker = {"name": f"Actions run {run}", "status": "PENDING" if resolution == "unconfirmed" else "UNKNOWN",
               "uncertainty": reason, "resolution": resolution,
               "detailsUrl": f"https://{parsed.netloc}/{repo}/actions/runs/{run}"}

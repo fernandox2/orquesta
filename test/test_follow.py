@@ -6,7 +6,7 @@ import time
 import threading
 from unittest import mock
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from support import OrquestaTestCase, ROOT, write_file
 
@@ -16,6 +16,14 @@ import cmd_follow
 URL = "https://github.com/example/project/pull/7"
 ONE = "a" * 40
 TWO = "b" * 40
+
+
+@contextmanager
+def worker_sleep(side_effect):
+    # Only intercept the monitor interval. Subprocess polling uses the real time module.
+    with mock.patch.object(cmd_follow, "time", wraps=time) as clock:
+        clock.sleep.side_effect = side_effect
+        yield clock.sleep
 
 
 def review(review_id, user="alice", state="APPROVED", sha=ONE, second=1, kind="User", writer=True):
@@ -200,7 +208,7 @@ class FollowTests(OrquestaTestCase):
 
         with mock.patch.object(cmd_follow, "observe", side_effect=observe), \
                 mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
-                mock.patch.object(cmd_follow.time, "sleep", side_effect=stop_after_observation):
+                worker_sleep(stop_after_observation):
             reader.start()
             self.assertTrue(resume_started.wait(5))
             cmd_follow.worker(dbfile, URL, "worker")
@@ -240,7 +248,7 @@ class FollowTests(OrquestaTestCase):
 
         with mock.patch.object(cmd_follow, "observe", side_effect=observe), \
                 mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
-                mock.patch.object(cmd_follow.time, "sleep", side_effect=stop) as sleep:
+                worker_sleep(stop) as sleep:
             cmd_follow.worker(dbfile, URL, "worker")
         sleep.assert_called_once()
         self.assertEqual(len(requests), 3)
@@ -294,7 +302,7 @@ class FollowTests(OrquestaTestCase):
                 with mock.patch.object(cmd_follow, "observe", side_effect=poll), \
                         mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
                         mock.patch.object(cmd_follow, "start_worker") as start, \
-                        mock.patch.object(cmd_follow.time, "sleep", side_effect=AssertionError("finished lease renewed")):
+                        worker_sleep(AssertionError("finished lease renewed")):
                     cmd_follow.worker(dbfile, URL, "restricted")
                 self.assertEqual(start.call_count, int(replaced))
                 row = cmd_follow.select(db, URL)
@@ -346,7 +354,7 @@ class FollowTests(OrquestaTestCase):
                 with self.patched_environ(), mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
                         mock.patch.object(cmd_follow, "observe", side_effect=poll), \
                         mock.patch.object(cmd_follow, "start_worker"), \
-                        mock.patch.object(cmd_follow.time, "sleep", side_effect=AssertionError("finished lease renewed")):
+                        worker_sleep(AssertionError("finished lease renewed")):
                     cmd_follow.worker(dbfile, URL, "worker")
                 self.assertEqual(reads, [(first, state), (confirmed, final_state)])
                 self.set_state("offline")
@@ -357,6 +365,78 @@ class FollowTests(OrquestaTestCase):
                     self.assertEqual(cached["checks"], [])
                     self.assertIn("403", cached["checks_error"])
                 self.assertFalse(cached["monitoring"])
+
+    def test_finished_lease_rechecks_current_head_and_new_check_evidence(self):
+        self.install_actions_feed()
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        link = "https://github.com/example/project/actions/runs/42/job/100"
+        job = {"name": "unit", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": link}
+        running = {**job, "conclusion": None, "status": "IN_PROGRESS"}
+        external = {"context": "integration", "state": "FAILURE", "targetUrl": "https://ci.example/job/2"}
+        cases = [
+            # Worker head, rollup, permissions, replace lease, expected cached result.
+            (TWO, [job, external], "forbidden", False, TWO, "failed"),
+            (TWO, [job], "forbidden", False, TWO, "unknown-checks"),
+            (ONE, [job, external], "forbidden", False, ONE, "failed"),
+            (ONE, [{**job, "conclusion": "FAILURE"}], "complete", False, ONE, "failed"),
+            (ONE, [running], "complete", False, ONE, "waiting-checks"),
+            (ONE, [job], "complete", False, ONE, "goal-met"),
+            (ONE, [job, {**external, "state": "PENDING"}], "forbidden", False, ONE, "waiting-checks"),
+            (ONE, [running, {**job, "name": "lint", "detailsUrl": link.rsplit("/", 1)[0] + "/101"}],
+             "missing-sibling", False, ONE, "waiting-checks"),
+            (ONE, [running], "ambiguous-history", False, ONE, "goal-met"),
+            (ONE, [running], "forbidden", False, ONE, "goal-met"),
+            (ONE, [job], "forbidden", False, ONE, "goal-met"),
+            (TWO, [external], "complete", True, ONE, "goal-met"),
+        ]
+        for head, checks, history_access, replaced, expected_sha, expected in cases:
+            with self.subTest(head=head, checks=checks, history_access=history_access, replaced=replaced):
+                self.set_state(observation(status="IN_PROGRESS"))
+                self.cli("follow", "7", "--once")
+                with closing(cmd_follow.connect(dbfile)) as db:
+                    db.execute("UPDATE follows SET monitor=1,owner='worker',expires=0")
+                listing = [{"id": 100, "run_id": 42, "name": "unit", "head_sha": head}] if history_access != "forbidden" else "forbidden"
+                history = listing
+                if history_access == "ambiguous-history":
+                    history = listing + [{**listing[0], "id": 103}]
+                with self.patched_environ():
+                    self.set_state(observation(head, statusCheckRollup=checks, latest_jobs=listing, all_jobs=history))
+                    worker_result = cmd_follow.observe(URL)
+                    self.set_state(observation())
+                    green = cmd_follow.observe(URL)
+                    self.set_state(observation(status="IN_PROGRESS"))
+                    pending = cmd_follow.observe(URL)
+                polls = []
+
+                def read(_):
+                    if not polls:
+                        results = [pending, green] if replaced else [green]
+                        with mock.patch.object(cmd_follow, "observe", side_effect=results):
+                            opts = cmd_follow.parse("resume", ["7"])
+                            if replaced:
+                                self.assertTrue(cmd_follow.run("resume", opts)["monitoring"])
+                            self.assertEqual(cmd_follow.run("resume", opts)["decision"], "goal-met")
+                    polls.append(None)
+                    return worker_result
+
+                def end_watch(_):
+                    with closing(cmd_follow.connect(dbfile)) as db:
+                        db.execute("UPDATE follows SET monitor=0")
+
+                with mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                        mock.patch.object(cmd_follow, "observe", side_effect=read), mock.patch.object(cmd_follow, "start_worker"), \
+                        worker_sleep(end_watch) as sleeping:
+                    cmd_follow.worker(dbfile, URL, "worker")
+                self.assertEqual(len(polls), 2)
+                self.assertEqual(sleeping.call_count, int(expected != "goal-met"))
+                self.set_state("offline")
+                cached = self.cli("resume", "7", code=3)
+                self.assertEqual((cached["sha"], cached["decision"], cached["fresh"]), (expected_sha, expected, False))
+                if expected == "failed":
+                    self.assertIn("FAILURE", {check["state"] for check in cached["checks"]})
+                if expected == "goal-met" and history_access == "complete" and not replaced:
+                    self.assertIn(link, {check["link"] for check in cached["checks"]})
+                self.assertEqual(cached["checks_complete"], expected == "goal-met" or history_access == "complete")
 
     def test_session_with_working_credentials_replaces_the_failed_worker(self):
         self.set_state(observation(status="IN_PROGRESS"))
@@ -376,7 +456,7 @@ class FollowTests(OrquestaTestCase):
         with mock.patch.object(cmd_follow, "observe", side_effect=[cmd_follow.WorkflowError("expired"), pending]), \
                 mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
                 mock.patch.object(cmd_follow, "start_worker") as new_worker, \
-                mock.patch.object(cmd_follow.time, "sleep", side_effect=resume_from_another_session):
+                worker_sleep(resume_from_another_session):
             cmd_follow.worker(dbfile, URL, "worker")
         new_worker.assert_called_once()
         with closing(cmd_follow.connect(dbfile)) as db:
@@ -411,7 +491,7 @@ class FollowTests(OrquestaTestCase):
             self.assertEqual(result["decision"], "waiting-checks")
 
         with self.patched_environ(), mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
-                mock.patch.object(cmd_follow, "start_worker") as replacement, mock.patch.object(cmd_follow.time, "sleep", side_effect=handover):
+                mock.patch.object(cmd_follow, "start_worker") as replacement, worker_sleep(handover):
             cmd_follow.worker(dbfile, URL, "restricted")
         replacement.assert_called_once()
         with closing(cmd_follow.connect(dbfile)) as db:
@@ -751,7 +831,7 @@ class FollowTests(OrquestaTestCase):
 
     def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
-        self.cli("follow", "7", "--until", "approval", "--once")
+        original = self.cli("follow", "7", "--until", "approval", "--once")
         self.fake("gh", """
             needed = {"number", "url", "headRefOid", "state", "isDraft"}
             if ARGV[:2] == ["pr", "view"] and set(ARGV[-1].split(",")) == needed:
@@ -764,7 +844,8 @@ class FollowTests(OrquestaTestCase):
         self.set_state(observation(TWO))
         pending = self.cli("resume", code=3)
         self.assertFalse(pending["fresh"])
-        self.assertEqual(pending["sha"], ONE)
+        self.assertEqual((pending["sha"], pending["observed_at"]), (ONE, original["observed_at"]))
+        self.assertIn("403", pending["error"])
         self.set_state(observation(TWO, state="MERGED"))
         terminal = self.cli("resume")
         self.assertEqual((terminal["decision"], terminal["sha"], terminal["fresh"]), ("merged", TWO, True))
