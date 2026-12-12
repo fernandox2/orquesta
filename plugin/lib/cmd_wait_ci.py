@@ -160,8 +160,13 @@ def jobs_for_run(host, repo, run, head, scope):
 
 
 def retired_jobs_confirmed(active, observed, history):
-    if (not observed.keys() <= history.keys() or not all(history.values())
-            or any(attempt not in (None, history[key]) for key, attempt in active.items())):
+    if (not (observed.keys() | active.keys()) <= history.keys()
+            or any(attempt is not None and history[key] is not None and attempt != history[key]
+                   for key, attempt in active.items())):
+        return False
+    if active.keys() == history.keys():
+        return True
+    if not all(history.values()):
         return False
     newest = max(history.values())
     earliest_active = {}
@@ -173,6 +178,13 @@ def retired_jobs_confirmed(active, observed, history):
     return all(key in active or attempt < earliest_active.get(key[0], newest) for key, attempt in history.items())
 
 
+def jobs_by_name(jobs):
+    groups = {}
+    for key, value in jobs.items():
+        groups.setdefault(key[0], {})[key] = value
+    return groups
+
+
 def actions_attempts(items, job_ids, url, head, run):
     parsed = urlsplit(url)
     repo = "/".join(parsed.path.split("/")[1:3])
@@ -181,27 +193,47 @@ def actions_attempts(items, job_ids, url, head, run):
     reason = "Actions has not published the current jobs for this head"
     resolution = "unconfirmed"
     active = None
+    history = None
+    unavailable = False
+    names = Counter(item["name"] for item in items)
     try:
         active = jobs_for_run(parsed.hostname, repo, run, head, "latest")
-        if active and active.keys() == observed.keys() and len(observed) == len(items):
+        # The documented latest list suffices for an ordinary run with no rerun signal.
+        # A retained job can be obsolete even when both short views list exactly the same IDs.
+        ordinary = set(active.values()) in ({1}, {None}) and len({name for name, _ in active}) == len(active)
+        if ordinary and active.keys() == observed.keys() and len(observed) == len(items):
             return items
-        if active and active.keys() < observed.keys() and len(observed) == len(items):
+        if active.keys() & observed.keys() and (not ordinary or active.keys() <= observed.keys()):
             # Job IDs and timestamps do not establish attempt order. Confirm omitted jobs
             # were retired and that no newer attempt exists before trusting a partial match.
             history = jobs_for_run(parsed.hostname, repo, run, head, "all")
-            if retired_jobs_confirmed(active, observed, history):
+            if active.keys() <= observed.keys() and len(observed) == len(items) and retired_jobs_confirmed(active, observed, history):
                 return [item for key, item in observed.items() if key in active]
         if active:
             reason = "The PR rollup and Actions disagree about the current attempt"
     except GhFalla as error:
         reason = str(error)
         resolution = "unreadable"
-        if isinstance(error, JobsUnavailable):
-            # Keep the link of a failed check when no other attempt of its name competes
-            # with it on this head. An available latest list must include the job.
-            counts = Counter(item["name"] for item in items)
-            unresolved.extend(item for key, item in observed.items() if counts[key[0]] == 1
-                              and (active is None or key in active) and rollup_check(item)["bucket"] == "fail")
+        unavailable = isinstance(error, JobsUnavailable)
+    # Evaluate each known failure against its own job history. An unpublished or
+    # unreadable sibling prevents green but cannot erase independently confirmed failures.
+    active_names = jobs_by_name(active or {})
+    observed_names = jobs_by_name(observed)
+    historical_names = jobs_by_name(history or {})
+    for key, item in observed.items():
+        if rollup_check(item)["bucket"] != "fail":
+            continue
+        name = key[0]
+        if active is None:
+            confirmed = unavailable and names[name] == 1
+        elif key not in active:
+            confirmed = False
+        elif history is None:
+            confirmed = names[name] == 1 and len(active_names[name]) == 1
+        else:
+            confirmed = retired_jobs_confirmed(active_names[name], observed_names[name], historical_names.get(name, {}))
+        if confirmed:
+            unresolved.append(item)
     marker = {"name": f"Actions run {run}", "status": "PENDING" if resolution == "unconfirmed" else "UNKNOWN",
               "uncertainty": reason, "resolution": resolution,
               "detailsUrl": f"https://{parsed.netloc}/{repo}/actions/runs/{run}"}

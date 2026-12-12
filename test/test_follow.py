@@ -271,6 +271,41 @@ class FollowTests(OrquestaTestCase):
             self.assertEqual(row["owner"], new_worker.call_args[0][2])
             self.assertGreater(row["expires"], time.time())
 
+    def test_partially_unreadable_worker_persists_head_and_yields_lease_to_readable_session(self):
+        self.install_actions_feed()
+        self.cli("follow", "7", "--once", "--interval", "1")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET owner='restricted', monitor=1")
+        job = {"id": 100, "name": "unit", "run_id": 42, "run_attempt": 1, "head_sha": TWO}
+        check = {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "detailsUrl": "https://github.com/example/project/actions/runs/42/job/100"}
+        self.set_state(observation(TWO, statusCheckRollup=[check], latest_jobs="forbidden"))
+
+        def handover(interval):
+            self.assertGreaterEqual(interval, 30)
+            with closing(cmd_follow.connect(dbfile)) as db:
+                row = cmd_follow.select(db, URL)
+                snapshot = json.loads(row["snapshot"])
+                self.assertEqual((row["expires"], snapshot["sha"], snapshot["checks_complete"]), (0, TWO, False))
+                self.assertEqual(snapshot["checks"][-1]["resolution"], "unreadable")
+            # An equally restricted client leaves the backing-off worker in place.
+            cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+            replacement.assert_not_called()
+            self.set_state(observation(TWO, statusCheckRollup=[{**check, "status": "IN_PROGRESS", "conclusion": ""}], latest_jobs=[job]))
+            result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+            self.assertTrue(result["fresh"] and result["monitoring"])
+            self.assertEqual(result["decision"], "waiting-checks")
+
+        with self.patched_environ(), mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow, "start_worker") as replacement, mock.patch.object(cmd_follow.time, "sleep", side_effect=handover):
+            cmd_follow.worker(dbfile, URL, "restricted")
+        replacement.assert_called_once()
+        with closing(cmd_follow.connect(dbfile)) as db:
+            row = cmd_follow.select(db, URL)
+            self.assertEqual(row["owner"], replacement.call_args[0][2])
+            self.assertGreater(row["expires"], time.time())
+
     def test_goal_can_be_met_while_another_action_remains(self):
         cases = [
             ("approval", observation(reviewDecision="APPROVED", review_rows=[review("r")], mergeStateStatus="BLOCKED"), "blocked"),
@@ -488,11 +523,12 @@ class FollowTests(OrquestaTestCase):
 
         before = len(self.fake_calls("gh"))
         latest_queries = sum(any("filter=latest" in a for a in c["argv"]) for c in self.fake_calls("gh"))
-        self.set_state(observation(statusCheckRollup=[item(new, "SUCCESS")], latest_jobs=[new], publish_after=latest_queries + 4))
+        self.set_state(observation(statusCheckRollup=[item(new, "SUCCESS")], latest_jobs=[new], all_jobs=[old, new],
+                                   publish_after=latest_queries + 4))
         self.assertEqual(wait("1").returncode, 0)
         polls = [c["argv"] for c in self.fake_calls("gh")[before:]]
         self.assertEqual(sum(any("filter=latest" in a for a in call) for call in polls), 5)
-        self.assertFalse(any("filter=all" in arg for call in polls for arg in call))
+        self.assertEqual(sum(any("filter=all" in arg for arg in call) for call in polls), 1)
 
     def test_three_attempts_and_unreadable_run_membership(self):
         self.install_actions_feed()
@@ -507,6 +543,31 @@ class FollowTests(OrquestaTestCase):
             return self.run_orquesta("wait-ci", "7", "--interval", "0", "--max-minutes", limit, cwd=self.repo)
 
         first, second, third = job("unit", 10, 1), job("unit", 20, 2), job("lint", 30, 3)
+        for attempt in (None, 1):
+            ordinary = {**first, "run_attempt": attempt}
+            self.set_state(observation(statusCheckRollup=[check(first, "SUCCESS")], latest_jobs=[ordinary]))
+            before = len(self.fake_calls("gh"))
+            self.assertEqual(wait("0").returncode, 0)
+            self.assertFalse(any("filter=all" in arg for call in self.fake_calls("gh")[before:] for arg in call["argv"]))
+        for attempt in (None, 1, 2):
+            with self.subTest(hidden_attempt=attempt):
+                retained = first if attempt != 2 else second
+                rows = [check(retained, "SUCCESS"), check(third, "SUCCESS")]
+                self.set_state(observation(statusCheckRollup=rows, latest_jobs=[{**retained, "run_attempt": attempt}, third],
+                                           all_jobs=[first, second, third]))
+                result = self.cli("follow", "7", "--once")
+                self.assertEqual(result["decision"], "goal-met" if attempt == 2 else "waiting-checks")
+                self.assertEqual(wait("0").returncode, 0 if attempt == 2 else 2)
+        # A job current in both APIs still has a definite result when a different job hasn't reached the rollup.
+        for sibling in (job("lint", 30, 1), third):
+            with self.subTest(unpublished_sibling=sibling["run_attempt"]):
+                row = check(first, "FAILURE")
+                self.set_state(observation(statusCheckRollup=[row], latest_jobs=[first, sibling], all_jobs=[first, sibling]))
+                result = self.cli("resume")
+                self.assertEqual((result["decision"], result["checks_complete"]), ("failed", False))
+                failure = wait("1")
+                self.assertEqual(failure.returncode, 1, failure.stderr)
+                self.assertIn(row["detailsUrl"], failure.stdout)
         for older, newer, settled in (("SUCCESS", "FAILURE", "failed"), ("FAILURE", "SUCCESS", "goal-met")):
             for selected, outcome in ((first, "waiting-checks"), (second, settled)):
                 with self.subTest(older=older, selected=selected["id"]):

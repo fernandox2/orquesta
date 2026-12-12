@@ -256,6 +256,10 @@ def differences(previous, current):
     return changes
 
 
+def unreadable_checks(snapshot):
+    return any(check.get("resolution") == "unreadable" for check in snapshot["checks"])
+
+
 def connect(path):
     db = sqlite3.connect(str(path), timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
@@ -321,9 +325,7 @@ def worker(path, url, owner):
             snap, latest, problem = current_observation(db, url, allow_cached=True)
             if not latest["monitor"] or latest["owner"] not in (None, owner):
                 return
-            if problem:
-                interval = max(interval, 30)
-            else:
+            if not problem:
                 payload = json.dumps(snap)
                 done = decision(snap, latest["goal"], json.loads(latest["required"]))[2]
                 if payload != latest["snapshot"]:
@@ -337,7 +339,11 @@ def worker(path, url, owner):
                     return
             # A failed worker retries, but a foreground session with a working
             # GitHub credential can immediately take over its lease.
-            expires = 0 if problem else time.time() + interval + 45
+            if problem or unreadable_checks(snap):
+                interval = max(interval, 30)
+                expires = 0
+            else:
+                expires = time.time() + interval + 45
             db.execute("UPDATE follows SET owner=?, expires=? WHERE url=?", (owner, expires, url))
             db.commit()
         time.sleep(interval)
@@ -383,7 +389,7 @@ def run(command, args):
         now = time.time()
         state, action, done = decision(snap, goal, required)
         watching = monitor and (not done or problem is not None)
-        if watching and not problem and (not current_owner or expires <= now):
+        if watching and not problem and (not current_owner or (expires <= now and not unreadable_checks(snap))):
             owner = current_owner = uuid.uuid4().hex
             expires = now + interval + 45
         if not watching:
