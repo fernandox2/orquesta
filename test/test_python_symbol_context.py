@@ -86,3 +86,84 @@ class PythonSymbolContextTests(OrquestaTestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("pricing.py", result.stderr)
             self.assertEqual(self.execute("-c", probe).returncode, 0)
+
+    def test_markdown_containers_and_indented_examples_cover_static_imports(self):
+        args = "from pricing import price\nassert price() == 7\n"
+        variants = [
+            "> Here's the example.\n>\n> ~~~python\n> from pricing import price\n> assert price() == 7\n> ~~~\n",
+            "1. Here's how.\n\n   > > ```py\n   > > from pricing import (\n   > >     price,\n   > > )\n"
+            "   > > assert price() == 7\n   > > ```\n",
+            "### Here's how\n\n    from pricing import price\n    assert price() == 7\n",
+        ]
+        for text in variants:
+            with self.subTest(text=text):
+                self.guide.write_text(text)
+                self.assertEqual(self.execute("-c", args).returncode, 0)
+                result = self.rename("--apply")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(self.guide.name, result.stderr)
+                self.assertEqual(self.execute("-c", args).returncode, 0)
+        self.guide.write_text("A price guide.\n\n> - ~~~python\n>   from pricing import currency\n"
+                             ">   print(currency)\n>   ~~~\n\n> >>> print('from pricing import ' + 'pr' + 'ice')\n"
+                             "> from pricing import price\n")
+        self.assertEqual(self.rename("--apply").returncode, 0)
+
+    def test_defining_helper_and_deferred_doctest_output_observe_module_names(self):
+        import cmd_symbols
+        import re
+        doc = self.repo / "test_api.txt"
+        text = (">>> from pricing import api_names\n>>> names = api_names()\n>>> answer = tuple(names)\n"
+                ">>> list(answer)\n['api_names', 'price']\n")
+        pattern = re.compile(r"\b(price|subtotal)\b")
+        scope = cmd_symbols.PythonRenameScope(["pricing.py"])
+        self.assertTrue(cmd_symbols.doctest_uses_names(text, pattern, scope, collected=True))
+        independent = text.replace(">>> list(answer)", ">>> answer = ['pr' + 'ice']\n>>> list(answer)")
+        self.assertFalse(cmd_symbols.doctest_uses_names(independent, pattern, scope, collected=True))
+        doc.write_text(text)
+        for get_frame in ("inspect.currentframe()", "sys._getframe()"):
+            self.model.write_text("import inspect, sys\n"
+                                  "def price(): return 7\n"
+                                  "def api_names():\n"
+                                  f"    frame = {get_frame}\n"
+                                  "    return sorted(k for k, v in frame.f_globals.items() if callable(v))\n")
+            self.assertEqual(self.execute("-m", "doctest", doc.name).returncode, 0)
+            result = self.run_orquesta("rename", "pricing.py:2:5", "--to", "subtotal", "--apply", cwd=self.repo,
+                                       env_extra={"ORQUESTA_PYTHON": sys.executable})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pricing.py", result.stderr)
+            self.assertIn(doc.name, result.stderr)
+
+    def test_pytest_nested_ini_and_native_toml_preserve_ordinary_collection(self):
+        config = self.repo / "pyproject.toml"
+        testcase = self.repo / "test_values.py"
+        testcase.write_text("from pricing import price\ndef test_value(): assert price() == 7\n")
+        runner = shutil.which("pytest")
+        native_supported = runner and int(subprocess.check_output([runner, "--version"], text=True).split()[1].split(".")[0]) >= 9
+        for name, content, supported in (("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '-q'\n", True),
+                                         ("pyproject.toml", "[tool.pytest]\naddopts = ['-q']\n", native_supported),
+                                         ("pytest.toml", "[pytest]\naddopts = ['-q']\n", native_supported)):
+            with self.subTest(name=name, content=content):
+                config.unlink(missing_ok=True)
+                config = self.repo / name
+                config.write_text(content)
+                if runner and supported:
+                    checked = subprocess.run([runner, "-c", name, "test_values.py"], cwd=self.repo, capture_output=True,
+                                             text=True, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+                    self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+                preview = self.rename("--json")
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertFalse(json.loads(preview.stdout)["incomplete"], preview.stdout)
+        config.unlink()
+        config = self.repo / "pyproject.toml"
+        for text in ("[tool.pytest]\naddopts=['-q']\n[tool.pytest.ini_options]\naddopts='-x'\n",
+                     "[tool.pytest]\naddopts='-q'\n", "[tool.pytest]\ntestpaths='tests'\n"):
+            config.write_text(text)
+            self.assertNotEqual(self.rename("--apply").returncode, 0)
+            if native_supported:
+                invalid = subprocess.run([runner, "-c", config.name, testcase.name], cwd=self.repo, capture_output=True,
+                                         env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+                self.assertNotEqual(invalid.returncode, 0)
+        config.write_text("[tool.pytest.ini_options]\npython_functions='check*'\n")
+        self.assertNotEqual(self.rename("--apply").returncode, 0)
+        config.write_text("[tool.pytest.ini_options]\naddopts='-q'\n")
+        self.assertEqual(self.rename("--apply").returncode, 0)

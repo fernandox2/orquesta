@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tokenize
 import unicodedata
 from contextlib import contextmanager
@@ -182,6 +183,65 @@ def static_module_declarations(tree):
             if not node.msg or static_expression(node.msg, values, functions):
                 continue
         return False
+    return True
+
+
+def static_function_bodies(tree, paths):
+    """Allow direct local/builtin computations; opaque namespace sources need preview."""
+    functions = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    literals = {target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Constant)
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if isinstance(target, ast.Name)}
+    builtins = {"abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len", "list", "max", "min",
+                "range", "reversed", "round", "set", "sorted", "str", "sum", "tuple", "zip"}
+    imports = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".")[0]
+                builtins.discard(local)
+                imports[local] = (alias.name if isinstance(stmt, ast.Import) else
+                                  None if stmt.level else ".".join(filter(None, (stmt.module, alias.name))))
+    builtins -= functions | literals
+    # Keep the existing public unittest factory workflow with its standard empty
+    # constructor. A project implementation of that import has an unknown body.
+    factory = "unittest.TestSuite"
+    factory_available = not any(Path(p).name == "unittest.py" or Path(p).parts[-2:] == ("unittest", "__init__.py") for p in paths)
+    syntax = (ast.Return, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.If, ast.For, ast.Pass, ast.Break,
+              ast.Continue, ast.Assert, ast.Name, ast.Constant, ast.Call, ast.keyword, ast.Attribute, ast.Subscript,
+              ast.Slice, ast.Index, ast.Compare, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, ast.List, ast.Tuple,
+              ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension,
+              ast.JoinedStr, ast.FormattedValue, ast.expr_context, ast.cmpop, ast.operator, ast.unaryop, ast.boolop)
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        nodes = [node for stmt in fn.body for node in ast.walk(stmt)]
+        args = fn.args
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+        local = {arg.arg for arg in params if arg} | {node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+        reads = set()
+        for node in nodes:
+            if not isinstance(node, syntax):
+                return False
+            if not isinstance(node, ast.Call):
+                continue
+            target = node.func
+            if isinstance(target, ast.Name) and target.id in (functions | builtins) - local:
+                reads.add(target)
+            elif factory_available and not node.args and not node.keywords:
+                if isinstance(target, ast.Name) and target.id not in local and imports.get(target.id) == factory:
+                    reads.add(target)
+                elif (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                      and target.value.id not in local and imports.get(target.value.id) == "unittest" and target.attr == "TestSuite"):
+                    reads.update((target, target.value))
+                else:
+                    return False
+            else:
+                return False
+        for node in nodes:
+            if isinstance(node, ast.Attribute) and node not in reads:
+                return False
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local | literals and node not in reads:
+                return False
     return True
 
 
@@ -378,6 +438,42 @@ def python_namespace_use(nodes, scope, implicit=False, defining=False):
     return related, False
 
 
+def named_example_depends(tree, scope, output_lines):
+    """Track which displayed values originate in an affected module, in prompt order."""
+    reachable = set(scope.names)
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            parent = isinstance(stmt, ast.ImportFrom) and not scope.names.isdisjoint((stmt.module or "").split("."))
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if (not scope.names.isdisjoint(alias.name.split(".")) or
+                        parent and (stmt.level or alias.name not in scope.primitives.get(stmt.module, ()))):
+                    reachable.add(local)
+                else:
+                    reachable.discard(local)
+            continue
+
+        def depends(expr):
+            return expr is not None and any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                                            and node.id in reachable for node in ast.walk(expr))
+
+        if stmt.lineno in output_lines and depends(stmt):
+            return True
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            tainted = depends(stmt.value)
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                if not tainted and isinstance(target, ast.Name):
+                    reachable.discard(target.id)  # A later independent value replaces the previous result.
+                elif tainted:
+                    reachable.update(node.id for node in ast.walk(target) if isinstance(node, ast.Name))
+        elif depends(stmt):
+            # Branches and calls may write through an existing object. Preserve
+            # the possible dependency until a subsequent unconditional rebind.
+            reachable.update(node.id for node in ast.walk(stmt) if isinstance(node, ast.Name))
+    return False
+
+
 def python_examples_use_names(tree, names, scope, collected=False, script=False, named_output=False):
     modules = scope.names
     # Aliases and globals survive across prompts in the same document.
@@ -385,18 +481,8 @@ def python_examples_use_names(tree, names, scope, collected=False, script=False,
     related, escaped = python_namespace_use(nodes, scope, implicit=True)
     if escaped:
         return True
-    if related and named_output:
-        bindings = set(modules)
-        for node in nodes:
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                parent = isinstance(node, ast.ImportFrom) and not modules.isdisjoint((node.module or "").split("."))
-                bindings.update(alias.asname or alias.name.split(".")[0] for alias in node.names
-                                if parent or not modules.isdisjoint(alias.name.split(".")))
-        safe = harmless_value_calls(nodes)
-        for call in nodes:
-            if isinstance(call, ast.Call) and call not in safe and call.lineno in named_output:
-                if any(isinstance(name, ast.Name) and name.id in bindings for name in ast.walk(call)):
-                    return True
+    if related and named_output and named_example_depends(tree, scope, named_output):
+        return True
     loaders = {"eval", "exec", "compile", "__import__", "import_module", "run_module", "run_path",
                "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
     identifier = literal = loader = literal_module = False
@@ -426,31 +512,104 @@ def python_examples_use_names(tree, names, scope, collected=False, script=False,
     return loader and (script or related or literal or literal_module)
 
 
+def markdown_content(line, quote_limit=None):
+    """Remove Markdown containers, keeping indentation inside quoted code."""
+    quotes = 0
+    while quote_limit is None or quotes < quote_limit:
+        marker = re.match(r"^[ \t]*(?:(>(?!>>(?:\s|$)))[ \t]?|(?:[-+*]|\d{1,9}[.)])[ \t]+)", line)
+        if not marker:
+            break
+        if marker.group(1):
+            quotes += 1
+        line = line[marker.end():]
+    return line, quotes
+
+
+def markdown_imports(lines):
+    # Be independent of prose tokenization and fence recognition. Ask Python
+    # for exactly one logical import statement, including continued imports.
+    result, expected = [], set()
+    if any(line.lstrip().startswith(">>>") for line in lines):
+        try:
+            for example in doctest.DocTestParser().get_examples("\n".join(lines)):
+                first = example.lineno + len(example.source.splitlines())
+                expected.update(range(first, first + len(example.want.splitlines())))
+        except ValueError:
+            pass  # Still inspect isolated imports in a malformed document.
+    for start, line in enumerate(lines):
+        if start in expected or not re.match(r"^\s*(?:from|import)\b", line):
+            continue
+        end = start
+
+        def readline():
+            nonlocal end
+            if end >= len(lines) or end - start >= 256:
+                return ""
+            end += 1
+            return lines[end - 1].lstrip() + "\n"
+
+        try:
+            for token in tokenize.generate_tokens(readline):
+                if token.type == tokenize.NEWLINE:
+                    break
+            logical = "\n".join(item.lstrip() for item in lines[start:end])
+            parsed = ast.parse(logical)
+        except (SyntaxError, tokenize.TokenError):
+            if end - start == 256:
+                raise ValueError("Markdown import exceeds the verified statement limit")
+            continue
+        if parsed.body and isinstance(parsed.body[0], (ast.Import, ast.ImportFrom)):
+            result.append(logical)
+    return result
+
+
+def fenced_python_source(lines):
+    block = textwrap.dedent("\n".join(lines))
+    if any(line.lstrip().startswith(">>>") for line in lines):
+        try:
+            ast.parse(block)
+        except SyntaxError:
+            try:
+                examples = doctest.DocTestParser().get_examples(block)
+            except ValueError:
+                return block
+            if examples:
+                return "\n".join(item.source for item in examples if not item.options.get(doctest.SKIP))
+    return block
+
+
 def markdown_python_examples(source, markers):
-    # Raw Markdown and the script tokenizer are independent inputs. All
-    # Python fences share one namespace so setup in an earlier block counts.
-    code, delimiter, python, fenced, prompts = [], None, False, False, False
+    # Keep the entire document out of Python's tokenizer: a valid Markdown
+    # apostrophe or unfinished quotation can terminate lexing before a code block.
+    blocks, outside, body = [], [], []
+    delimiter, python, quotes, fenced, prompts = None, False, 0, False, False
     for row, line in enumerate(source.split("\n"), 1):
-        marker = re.match(r"^\s*(`{3,}|~{3,})[ \t]*(.*)$", line) if markers is None or row in markers else None
+        content, depth = markdown_content(line, quotes if delimiter else None)
+        marker = re.match(r"^\s*(`{3,}|~{3,})[ \t]*(.*)$", content) if markers is None or row in markers else None
         if marker:
             fence, language = marker.groups()
             if delimiter is None:
-                delimiter, fenced = fence, True
+                delimiter, quotes, fenced = fence, depth, True
                 label = language.strip().split(None, 1)[0].strip("{.}").casefold() if language.strip() else ""
                 python = label in ("", "py", "python", "python3", "pycon")
                 continue
             if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language.strip():
-                delimiter = None
+                if python:
+                    blocks.append(fenced_python_source(body))
+                delimiter, body = None, []
                 continue
         if delimiter is not None:
             if python:
-                code.append(line)
+                body.append(content)
         else:
-            prompts |= markers is not None and row in markers and re.match(r"^\s*>>>(?:\s|$)", line) is not None
-            if re.match(r"^\s*(?:from|import)\s+[.\w]", line):
-                code.append(line)
-    if fenced:
-        return "\n".join(code)
+            prompts |= markers is not None and row in markers and re.match(r"^\s*>>>(?:\s|$)", content) is not None
+            outside.append(content)
+    if body:
+        blocks.append(fenced_python_source(body))
+    if markers is None:
+        blocks.extend(markdown_imports(outside))
+    if fenced or blocks:
+        return "\n".join(blocks)
     if prompts:
         return ""  # The doctest parser separates genuine prompts from their expected output.
     return None
@@ -793,6 +952,8 @@ def rope_report(root, request):
                 if defined == path:
                     if not static_module_declarations(tree):
                         warnings.append(f"Module initialization in {path} can observe the renamed namespace; inspect the preview.")
+                    elif not static_function_bodies(tree, request["files"]):
+                        warnings.append(f"Cannot verify that function bodies in {path} are independent of the renamed namespace; inspect the preview.")
                     if is_test(path) or Path(path).name.startswith("test") or Path(path).name == "conftest.py":
                         warnings.append(f"Definitions in a test module ({path}) may be discovered as runner hooks.")
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -975,7 +1136,23 @@ def python_tool_settings(path, data):
     elif config.keys() - {"pytest"}:
         raise ValueError("unverified project tool configuration")
     table = config.get("pytest", {})
-    return {**table, **table.get("ini_options", {})}, entry_points, dynamic
+    if not isinstance(table, dict):
+        raise ValueError("invalid pytest table")
+    if path.name == "pyproject.toml" and "ini_options" in table:
+        ini = table["ini_options"]
+        native = {key: value for key, value in table.items() if key != "ini_options"}
+        if not isinstance(ini, dict) or native and ini:
+            raise ValueError("invalid or mixed native and INI pytest options")
+        if not native:
+            options = {key: value if isinstance(value, list) else str(value) for key, value in ini.items()}
+            return options, entry_points, dynamic
+        table = native
+    # Native pytest TOML preserves type information. Argument and path lists
+    # are arrays, unlike their string equivalents in ini_options.
+    for key in ("addopts", "testpaths"):
+        if key in table and (not isinstance(table[key], list) or not all(isinstance(item, str) for item in table[key])):
+            raise ValueError(f"invalid native pytest {key}")
+    return table, entry_points, dynamic
 
 
 def rename_policies(root):
@@ -1179,8 +1356,9 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
                     # independent of Python's tokenizer, cookies and string rules.
                     fenced = markdown_python_examples(text, None)
                     if fenced and python_code_uses_names(fenced, names, modules, declared=True):
-                        warnings.append(f"Python code fences in {relative} are outside Rope's verified references.")
-                    if doctest_uses_names(text, names, modules):
+                        warnings.append(f"Python code examples in {relative} are outside Rope's verified references.")
+                    prompts = "\n".join(markdown_content(line)[0] for line in text.split("\n"))
+                    if doctest_uses_names(prompts, names, modules):
                         warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             data = raw.decode("utf-8-sig")
@@ -1686,7 +1864,7 @@ def analyze(command, args):
     by_file = grouped(refs)
     scope = "Static references in Git-visible project sources. Test files are direct references only."
     if command == "rename":
-        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Module initialization must be static. Package exports, test definitions and runner hooks require manual review." if python else
+        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Module initialization and helper bodies must use verified static operations. Package exports, test definitions and runner hooks require manual review." if python else
                   " Apply covers ordinary module functions and primitive constants, with static named imports or reexports.")
         scope += " Automatic application requires verified test commands and project configurations. Generated files, external callers and runtime registrations require separate review."
     report.update(references=refs, tests=sorted(p for p in by_file if is_test(p)), scope=scope, status="analyzed")
