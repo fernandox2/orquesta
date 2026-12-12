@@ -287,6 +287,17 @@ function analyze(input) {
         def.fileName === d.getSourceFile().fileName && def.textSpan.start === d.name.getStart()));
     };
     const renamedFiles = new Set(locations.map(loc => key(loc.fileName)));
+    const renamedExports = new Set();
+    if (input.to) {
+      for (const file of program.getSourceFiles()) {
+        const id = key(file.fileName);
+        if (!renamedFiles.has(id)) continue;
+        const module = checker.getSymbolAtLocation(file);
+        if (module && checker.getExportsOfModule(module).some(symbol => symbol.getName() === name)) {
+          renamedExports.add(id);
+        }
+      }
+    }
     function exposesModuleNamespace(node) {
       // A star can put the entire module object behind any exported name. An
       // import-equals reference can hand out the same object through CommonJS.
@@ -302,11 +313,64 @@ function analyze(input) {
 
       // In Node, an ES default import from CommonJS can receive module.exports
       // even when TypeScript resolves it to an explicitly declared default.
-      if (!clause && (node.propertyName || node.name).text !== "default") return false;
+      // Node also publishes the same object under the explicit "module.exports" marker.
+      if (!clause && !["default", "module.exports"].includes((node.propertyName || node.name).text)) return false;
       const declaration = ts.findAncestor(node, parent => ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent));
       if (!declaration?.moduleSpecifier) return false;
       return checker.getSymbolAtLocation(declaration.moduleSpecifier)?.declarations?.some(d =>
         ts.isSourceFile(d) && renamedFiles.has(key(d.fileName)) && d.impliedNodeFormat !== ts.ModuleKind.ESNext);
+    }
+    const processLoaders = new Set(["getBuiltinModule", "mainModule", "binding", "_linkedBinding", "dlopen"]);
+    function exposesProcessImport(declaration, aliases) {
+      const importing = ts.isImportDeclaration(declaration);
+      const bindings = importing ? declaration.importClause?.namedBindings : declaration.exportClause;
+      const remember = id => aliases.set(id.text, checker.getSymbolAtLocation(id));
+      if (declaration.importClause?.name) remember(declaration.importClause.name);
+      if (!bindings) return ts.isExportDeclaration(declaration);
+      if (!ts.isNamedImports(bindings) && !ts.isNamedExports(bindings)) return true;
+      return bindings.elements.some(spec => {
+        const origin = (spec.propertyName || spec.name).text;
+        if (importing && origin === "default") {
+          remember(spec.name);
+          return false;
+        }
+        return origin === "default" || processLoaders.has(origin);
+      });
+    }
+    function readsRuntimeNamespace(node, commonJs, ownsRenamedExport, aliases) {
+      const wrapperThis = node.kind === ts.SyntaxKind.ThisKeyword;
+      if (!wrapperThis) {
+        if (!ts.isIdentifier(node)) return false;
+        const alias = aliases.get(node.text);
+        if (!alias && !["exports", "module", "arguments", "process"].includes(node.text)) return false;
+        const parent = node.parent;
+        const shorthand = ts.isShorthandPropertyAssignment(parent) && parent.name === node;
+        if ((!shorthand && parent.name === node) || parent.propertyName === node || ts.isPartOfTypeNode(node)) return false;
+        const binding = shorthand ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+        // Local parameters and ordinary runtime bindings can shadow these names.
+        // An ambient declaration only describes the host-provided wrapper value.
+        const processAlias = alias && alias === binding;
+        if (!processAlias && binding?.declarations?.some(d => !ts.isSourceFile(d) && !d.getSourceFile().isDeclarationFile &&
+            !(ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Ambient))) return false;
+        if (processAlias || node.text === "process") {
+          // Node exposes its module registry through the process object even in ESM.
+          // A fixed data property such as process.env does not expose the loader.
+          if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return processLoaders.has(parent.name.text);
+          if (ts.isElementAccessExpression(parent) && parent.expression === node && ts.isStringLiteralLike(parent.argumentExpression)) {
+            return processLoaders.has(parent.argumentExpression.text);
+          }
+          return true;
+        }
+        if (!commonJs) return false;
+        if (node.text === "exports") return ownsRenamedExport;
+        // A child module can inspect the exports of a parent or a loaded sibling.
+        if (node.text === "module") return true;
+      }
+      if (wrapperThis && (!commonJs || !ownsRenamedExport)) return false;
+      // An arrow inherits the wrapper's receiver and arguments. A normal function
+      // has its own. The compiler also handles class fields and computed names.
+      const container = ts.getThisContainer?.(node, false, false);
+      return !container || ts.isSourceFile(container);
     }
     const uncertainReferences = [];
     // c["get" + "Item"] is a runtime consumer even when findRenameLocations only sees the declaration.
@@ -314,6 +378,19 @@ function analyze(input) {
       if (!editable.has(key(file.fileName)) ||
           (!input.to && !file.text.includes(name) && !file.text.includes("[") && !file.text.includes("Reflect"))) continue;
       const mayHaveEscapes = file.text.includes("\\u");
+      const hasPublicEdits = renamedExports.size > 0 && !file.isDeclarationFile;
+      const commonJs = file.impliedNodeFormat !== ts.ModuleKind.ESNext;
+      const ownsRenamedExport = renamedExports.has(key(file.fileName));
+      const processAliases = new Map();
+      if (hasPublicEdits) {
+        for (const statement of file.statements) {
+          if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) &&
+              ["node:process", "process"].includes(statement.moduleSpecifier?.text) &&
+              exposesProcessImport(statement, processAliases)) {
+            applyWarnings.add("A Node process import can expose the runtime module namespace; inspect its consumers before applying.");
+          }
+        }
+      }
       function visit(node) {
         if (input.to && ts.isStringLiteralLike(node)) {
           if (node.parent.moduleSpecifier === node) {
@@ -370,7 +447,7 @@ function analyze(input) {
             }
           }
         }
-        if (input.to && exposesModuleNamespace(node)) {
+        if (input.to && (exposesModuleNamespace(node) || hasPublicEdits && readsRuntimeNamespace(node, commonJs, ownsRenamedExport, processAliases))) {
           applyWarnings.add("A module namespace can expose renamed keys at runtime; inspect its consumers before applying.");
         }
         if (input.to && (ts.isWithStatement(node) || node.kind === ts.SyntaxKind.ImportKeyword)) {

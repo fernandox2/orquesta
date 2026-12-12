@@ -20,7 +20,7 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
     def run_consumer(self):
         output = Path(self.tmp, "built")
         subprocess.run(["node", str(self.compiler), "--module", "NodeNext", "--target", "ES2022",
-                        "--skipLibCheck", "--outDir", str(output), "consumer.mts"],
+                        "--skipLibCheck", "--allowJs", "--outDir", str(output), "consumer.mts"],
                        cwd=self.repo, check=True, capture_output=True, text=True)
         return subprocess.run(["node", str(output / "consumer.mjs")], cwd=self.repo,
                               capture_output=True, text=True)
@@ -79,3 +79,114 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
     def test_named_commonjs_primitive_import_stays_supported(self):
         self.exercise("pricing.cts", 'export { price as display } from "./pricing.cjs";\n',
                       'import { display as observed } from "./barrel.mjs";', exposes_namespace=False, primitive=True)
+
+    def test_commonjs_runtime_namespace_in_owner_and_child_modules(self):
+        original = "export function price() { return 7; }\n"
+        # Native Node supplies the runtime handles. These ambient declarations
+        # describe them for tsc without adding @types/node to the fixture.
+        globals_ts = "declare const exports: object, module: { exports: object, parent: { exports: object } };\n"
+        cases = {
+            "exports": "export const snapshot = Object.keys(exports);",
+            "module-alias": "const handle = module; export const snapshot = Object.keys(handle.exports);",
+            "nested-callback": "const handles = { exports }; const list = Object.keys;\n"
+                               "export const snapshot = (() => list(handles.exports))();",
+            "lexical-this": "export const snapshot = (() => Object.keys(this as unknown as object))();",
+            "wrapper-arguments": "// @ts-ignore Node executes CommonJS in a five-argument wrapper\n"
+                                 "export const snapshot = (() => Object.keys(arguments[0]))();",
+            "typescript-child": 'import { read } from "./nested/reader.cjs"; export const snapshot = read();',
+            "commonjs-child": 'import { read } from "./nested/legacy.cjs"; export const snapshot = read();',
+        }
+        has_native_loader = subprocess.check_output(
+            ["node", "-p", "typeof process.getBuiltinModule"], text=True).strip() == "function"
+        if has_native_loader:
+            module_type = "{createRequire(p: string): {cache: Record<string, {exports: object}>}}"
+            cached = ("declare const __filename: string;\n"
+                      "export const snapshot = Object.keys(loader.cache[__filename].exports);")
+            cases["native-registry"] = ("declare const process: {getBuiltinModule(s: string): " + module_type + "};\n"
+                                        "const loader = process.getBuiltinModule('node:module').createRequire(__filename);\n" + cached)
+            cases["named-native-loader"] = ("// @ts-ignore Node supplies the built-in runtime import\n"
+                                            "import { getBuiltinModule as load } from 'node:process';\n"
+                                            "const loader = (load('node:module') as " + module_type + ").createRequire(__filename);\n" + cached)
+        (self.repo / "nested").mkdir()
+        for case, code in cases.items():
+            with self.subTest(case=case):
+                child = None
+                if case == "typescript-child":
+                    child = self.repo / "nested/reader.cts"
+                    child.write_text(globals_ts + "export function read() { return Object.keys(module.parent.exports); }\n")
+                if case == "commonjs-child":
+                    child = self.repo / "nested/legacy.cjs"
+                    child.write_text(
+                        "exports.read = () => Object.keys(module.parent.exports);\n")
+                source = self.repo / "pricing.cts"
+                source.write_text(original + globals_ts + code + "\n")
+                (self.repo / "consumer.mts").write_text(
+                    'import { snapshot } from "./pricing.cjs";\n'
+                    "if (!snapshot.some(k => k.length === 5)) throw Error('changed');\n"
+                )
+                self.assertEqual(self.run_consumer().returncode, 0)
+                source.write_text(source.read_text().replace("function price(", "function subtotal("))
+                changed = self.run_consumer()
+                self.assertNotEqual(changed.returncode, 0)
+                self.assertIn("changed", changed.stderr)
+                source.write_text(original + globals_ts + code + "\n")
+                result = self.run_orquesta("rename", "pricing.cts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("namespace", result.stderr.lower())
+                self.assertTrue(source.read_text().startswith(original))
+                if child:
+                    child.unlink()
+
+    def test_local_commonjs_names_and_own_function_arguments_stay_supported(self):
+        self.exercise("pricing.cts", 'export { price as display } from "./pricing.cjs";\n',
+                      'import { display as observed } from "./barrel.mjs";', exposes_namespace=False,
+                      additional_export="function names(exports: object, module: {exports: object}) {\n"
+                                        "  const box = { exports }; return Object.keys(box.exports).length + "
+                                        "Object.keys(module.exports).length + arguments.length;\n"
+                                        "}\nif (names({}, {exports:{}}) !== 2) throw Error('local');\n")
+
+    def test_native_commonjs_marker_forwarded_under_named_alias(self):
+        # Node added the explicit marker for CommonJS imports in v23.
+        version = subprocess.check_output(["node", "-p", "process.versions.node"], text=True)
+        if int(version.split(".")[0]) < 23:
+            self.skipTest("Node's module.exports namespace marker requires Node 23+")
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/entry.mts").write_text(
+            '// @ts-ignore Node supplies this named export from CommonJS\n'
+            'export { "module.exports" as inventory } from "../pricing.cjs";\n'
+        )
+        self.exercise("pricing.cts", 'export { inventory as prices } from "./nested/entry.mjs";\n',
+                      'import { prices as observed } from "./barrel.mjs";', exposes_namespace=True)
+
+    def test_private_binding_in_a_module_that_lists_its_exports(self):
+        source = self.repo / "pricing.cts"
+        source.write_text("function price() { return 7; }\n"
+                          "declare const exports: object;\n"
+                          "export const value = price();\n"
+                          "export const snapshot = Object.keys(exports);\n")
+        (self.repo / "consumer.mts").write_text(
+            'import { value, snapshot } from "./pricing.cjs";\n'
+            'if (value !== 7 || !snapshot.includes("value")) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        report = self.run_orquesta("rename", "pricing.cts:1:10", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("const value = subtotal();", source.read_text())
+        self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_private_scalar_used_by_a_statically_defined_commonjs_function(self):
+        source = self.repo / "pricing.cjs"
+        source.write_text("// @ts-check\nconst price = 7;\nfunction read() { return price + 1; }\nexports.read = read;\n")
+        (self.repo / "consumer.mts").write_text(
+            'import { read } from "./pricing.cjs";\nif (read() !== 8) throw Error("changed");\n')
+        self.assertEqual(self.run_consumer().returncode, 0)
+        report = self.run_orquesta("rename", "pricing.cjs:2:7", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("function read() { return subtotal + 1;", source.read_text())
+        self.assertEqual(self.run_consumer().returncode, 0)
+
+    def test_node_process_data_imports_keep_static_commonjs_renames_available(self):
+        self.exercise("pricing.cts", 'export { price as display } from "./pricing.cjs";\n',
+                      'import { display as observed } from "./barrel.mjs";', exposes_namespace=False,
+                      additional_export="// @ts-ignore Node supplies the built-in runtime imports\n"
+                                        'import runtime, { env } from "node:process";\n'
+                                        'if (env !== runtime.env) throw Error("changed");\n')
