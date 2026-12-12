@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ class ReviewAdjudicationTests(unittest.TestCase):
                     review = bench.score_round("claude", "base", str(i), oracle,
                                                {"receipt": receipt, "exit_code": int(blocked), "model_verified": True,
                                                 "attempts": [{"status": "passed"}],
-                                                "tokens": 100 if arm == "full-pr" else 60})
+                                                "tokens": 100 if arm == "full-pr" else 60}, "fp")
                     if blocked:
                         self.assertEqual(review["defect_detection"], "pending")
                         review["defect_detection"] = "detected"
@@ -42,8 +43,10 @@ class ReviewAdjudicationTests(unittest.TestCase):
                               "delta_applied": True}})
         args = SimpleNamespace(offline=False, runs=1)
 
+        package = bench.review_runtime.identify(ROOT / "plugin", "claude")
+        package["verification"] = "recorded-at-collection"
         def summary():
-            return bench.make_report(args, ["claude"], pairs, {"cases": list(cases)})["summary"]["claude"]
+            return bench.make_report(args, ["claude"], pairs, {"cases": list(cases), "runtime_package": package})["summary"]["claude"]
 
         result = summary()
         self.assertEqual(result["qualification"], {"complete": True, "reduction_percent": 40, "blockers": [],
@@ -72,6 +75,47 @@ class ReviewAdjudicationTests(unittest.TestCase):
         self.assertIsNone(result["qualification"]["meets_target"])
         self.assertIsNone(result["qualification"]["reduction_percent"])
         self.assertEqual(result["all"]["latest-diff"]["rounds_without_attempts"], 1)
+
+    def test_nonempty_fingerprint_for_different_scope_cannot_earn_acceptance(self):
+        receipt = {"version": 1, "provider": "codex", "base": "b", "head": "h", "session": "s",
+                   "mode": "full", "blocking": [], "fingerprint": "wrong-fingerprint"}
+        review = bench.score_round("codex", "b", "h", "approve", {"receipt": receipt, "exit_code": 0}, "correct-scope")
+        self.assertEqual(review["verdict"], "approve")
+        self.assertFalse(review["receipt_current"])
+        self.assertFalse(review["accepted"])
+
+    def test_legacy_runtime_needs_matching_frozen_contents_and_revision_for_both_packages(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            repo = root / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            files = {".gitattributes": "*.cmd text eol=crlf\n", "plugin/bin/orquesta": "entry", "plugin/bin/orquesta.cmd": "entry-cmd\n",
+                     "plugin/lib/orquesta_main.py": "main", "plugin/lib/common.cjs": "helper",
+                     "plugin/lib/orquesta_provider.py": "claude",
+                     "plugin/.claude-plugin/plugin.json": '{"name":"orquesta","version":"1"}',
+                     "codex-plugin/lib/orquesta_provider.py": "codex",
+                     "codex-plugin/.codex-plugin/plugin.json": '{"name":"orquesta-codex","version":"2"}',
+                     "scripts/build_codex.py": 'COMMON_LIBRARIES = ("orquesta_main.py", "common.cjs")'}
+            revision = bench.commit(repo, bench.git_environment(), files, "archive")
+            for provider in bench.PROVIDERS:
+                package = root / provider
+                shutil.copytree(repo / ("plugin" if provider == "claude" else "codex-plugin"), package)
+                if provider == "codex":
+                    shutil.copytree(repo / "plugin" / "bin", package / "bin")
+                    for shared in ("orquesta_main.py", "common.cjs"):
+                        shutil.copyfile(repo / "plugin" / "lib" / shared, package / "lib" / shared)
+                (package / "bin" / "orquesta.cmd").write_bytes(b"entry-cmd\r\n")
+                manifest = bench.review_runtime.identify(package, provider)
+                baseline = {"revision": revision, "launcher_sha256": manifest["files"]["bin/orquesta"]}
+                self.assertFalse(bench.review_runtime.verified(baseline, provider))
+                verified = dict(baseline)
+                bench.review_runtime.bind_archive(verified, package, provider, repo)
+                self.assertTrue(bench.review_runtime.verified(verified, provider), verified)
+                (package / "lib" / "common.cjs").write_text("different helper", encoding="utf-8")
+                leaked = dict(baseline)
+                bench.review_runtime.bind_archive(leaked, package, provider, repo)
+                self.assertFalse(bench.review_runtime.verified(leaked, provider))
+                self.assertNotEqual(verified["runtime_package"]["sha256"], leaked["runtime_package"]["sha256"])
 
     def test_old_receipts_can_be_blinded_adjudicated_and_rescored_without_models(self):
         cli = [sys.executable, "-B", str(ROOT / "scripts" / "benchmark_review_rounds.py")]

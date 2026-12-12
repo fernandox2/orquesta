@@ -456,7 +456,8 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                               "status": "fail", "checks": [{**check, "scope": "focused"}], "full_checks_run": False}
                 else:
                     report = policy.check_change(root, current, data, risk, deadline=deadline,
-                                                 require_review=not baseline, cache=cache, failures=failures)
+                                                 require_review=not baseline, cache=cache, failures=failures,
+                                                 force_checks=bool(fast_feedback))
                 if fast_feedback:
                     report["fast_feedback"] = list(feedback_history)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]

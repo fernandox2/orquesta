@@ -502,12 +502,23 @@ class WorkflowTests(OrquestaTestCase):
         self.git("add", "-A", cwd=self.root)
         self.git("commit", "-qm", "Add environment-sensitive test", cwd=self.root)
         self.payload("run", "--json", input="Set the answer")
+        cache = self.root / ".git/orquesta/checks.json"
+        concurrent_verifier = cache.read_bytes()
         broken = {"BROKEN_DEPENDENCY": "yes"}
         self.payload("run", "--fast-feedback", "--json", input="Set the answer", env_extra=broken, status=1)
         calls = len(self.fake_calls("claude"))
+        cache.write_bytes(concurrent_verifier)
         failed = self.call("review", "--brief", "-", input="Set the answer", env_extra=broken, status=1)
         self.assertIn("Checks failed before review", failed.stderr)
         self.assertEqual(len(self.fake_calls("claude")), calls)
+
+    def test_focused_success_reexecutes_full_suite_with_a_warm_cache(self):
+        counter = self.feedback_suite()
+        self.payload("run", "--json", input="Set the answer")
+        self.assertEqual(counter.read_text(), "x")
+        result = self.payload("run", "--fast-feedback", "--json", input="Set the answer")
+        self.assertEqual(result["verification"]["fast_feedback"][0]["status"], "pass")
+        self.assertEqual(counter.read_text(), "xx")
 
     def test_passing_focused_test_cannot_accept_an_unrelated_regression(self):
         self.feedback_suite(unrelated_fails=True)

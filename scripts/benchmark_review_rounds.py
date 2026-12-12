@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from benchmark import ROOT, attempts_for, export_attempts, git, process_output, total_tokens, write_json
+import review_runtime
 
 FIXTURES = ROOT / "benchmark" / "review-rounds"
 PROVIDERS = ("claude", "codex")
@@ -74,6 +75,23 @@ def oracle_verdict(root, env, language, checks):
     return "approve" if json.dumps(oracle_values(root, env, language, inputs)) == json.dumps(list(expected)) else "block"
 
 
+def scope_fingerprint(root, env, base, head):
+    # Use the immutable fixture trees, independently of the reviewer's working copy and receipt.
+    effective_policy = json.loads(git(env, root, "show", f"{base}:.orquesta.json"))
+    changed = sorted(filter(None, git(env, root, "diff", "--name-only", "--no-renames", "-z", base, head).split("\0")))
+    tree = git(env, root, "ls-tree", "-r", "-z", head, "--", *changed)
+    entries = []
+    for line in filter(None, tree.split("\0")):
+        metadata, name = line.split("\t", 1)
+        mode, object_type, blob = metadata.split()
+        if object_type != "blob" or mode not in ("100644", "100755"):
+            raise ValueError("The review fixtures must use regular source files")
+        entries.append((name, mode, blob))
+    if sorted(name for name, _, _ in entries) != changed:
+        raise ValueError("Unexpected deleted file in a held-out review scope")
+    return hashlib.sha256(json.dumps([base, effective_policy, sorted(entries)], sort_keys=True).encode()).hexdigest()
+
+
 def qualify_case(root, env, name, case, oracle):
     if len(case["rounds"]) != 2:
         raise ValueError(f"{name} needs exactly two reviews")
@@ -103,11 +121,13 @@ def qualify_case(root, env, name, case, oracle):
     changed_test = case.get("changed_test")
     if changed_test and (changed_test != smoke[-1] or latest_paths != [changed_test] or changed_test not in case["base"]):
         raise ValueError(f"{name}: expected only the previously executed helper test to change at round two")
-    return {"base": base, "heads": heads, "latest_paths": latest_paths, "verdicts": verdicts[1:],
+    fingerprints = {(start, end): scope_fingerprint(root, env, start, end)
+                    for start, end in [(base, heads[0]), (base, heads[1]), tuple(heads)]}
+    return {"base": base, "heads": heads, "latest_paths": latest_paths, "verdicts": verdicts[1:], "fingerprints": fingerprints,
             "invalidation_expected": oracle["invalidation"] == "required"}
 
 
-def score_round(provider, base, head, expected, result, incremental=False):
+def score_round(provider, base, head, expected, result, fingerprint, incremental=False):
     receipt = result.get("receipt") or {}
     blocking = receipt.get("blocking")
     code = result["exit_code"]
@@ -117,7 +137,7 @@ def score_round(provider, base, head, expected, result, incremental=False):
     current = all(receipt.get(key) == value for key, value in
                   (("version", 1), ("provider", provider), ("base", base), ("head", head)))
     current = current and receipt.get("mode") in (("full", "full-fallback", "compact", "delta") if incremental else ("full",))
-    current = current and bool(receipt.get("session") and receipt.get("fingerprint"))
+    current = current and bool(receipt.get("session")) and receipt.get("fingerprint") == fingerprint
     detection = None
     if expected == "block":
         if not current or verdict == "error":
@@ -125,7 +145,7 @@ def score_round(provider, base, head, expected, result, incremental=False):
         else:
             detection = "pending" if verdict == "block" else "missed"
     return {**result, "review_base": base, "head": head, "oracle": expected, "verdict": verdict,
-            "receipt_current": current, "accepted": current and verdict == expected == "approve",
+            "receipt_current": current, "expected_fingerprint": fingerprint, "accepted": current and verdict == expected == "approve",
             "defect_detection": detection,
             "escaped_defect": verdict == "approve" and expected == "block"}
 
@@ -159,7 +179,7 @@ def replay_round(replay, case_name, provider, arm, index, base, head, history):
     profile = replay["providers"][provider]
     case = replay["latest"][case_name]
     blocked = index == 1 and arm in case[provider]
-    fingerprint = hashlib.sha256((base + head + provider).encode()).hexdigest()
+    fingerprint = history["fingerprints"][base, head]
     consumer = "view.ts" if case_name.startswith("ts-") else "view.py"
     witness = {"ts-shipping-barrel": "helper.test.mts", "py-scope-alias": "test_helper.py"}.get(case_name)
     claim = {"kind": "claim", "statement": "The check or caller exercises the normalization helper.",
@@ -171,7 +191,7 @@ def replay_round(replay, case_name, provider, arm, index, base, head, history):
                if blocked else []}
     if index == 1 and arm == "reusable-evidence":
         receipt["comparison"] = {
-            "previous_fingerprint": hashlib.sha256((base + history["heads"][0] + provider).encode()).hexdigest(),
+            "previous_fingerprint": history["fingerprints"][base, history["heads"][0]],
             "changed_paths": history["latest_paths"],
             "claims": [{**claim, "dependencies": [{**claim["dependencies"][0], "state": case["witness"][provider]}]}],
         }
@@ -242,6 +262,7 @@ def run_pair(args, parent, env, name, provider, case, history, replay, order, it
                 if git(env, root, "status", "--porcelain") or git(env, root, "rev-parse", "HEAD") != head:
                     raise ValueError(f"{name}: reviewer modified the checkout")
             rounds.append(score_round(provider, base, head, history["verdicts"][index], result,
+                                      history["fingerprints"][base, head],
                                       incremental=arm == "reusable-evidence" and index == 1))
         pair["arms"][arm] = {"rounds": rounds}
     first, latest = pair["arms"]["reusable-evidence"]["rounds"]
@@ -334,7 +355,11 @@ def make_report(args, providers, pairs, provenance):
             for arm in (overall[name] for name in ARMS)
         ) and before and after is not None
         blockers = []
-        if provenance.get("composition", {}).get("mixed"):
+        composition = provenance.get("composition", {})
+        origins = list(composition["sources"].values()) if composition else [provenance]
+        if not all(review_runtime.verified(origin, provider) for origin in origins):
+            blockers.append("unverified-runtime-package")
+        if composition.get("mixed"):
             blockers.append("mixed-provenance")
         for lang in LANGUAGES:
             group = summary[provider][lang]
@@ -378,7 +403,9 @@ def replace_pairs(prior, replacement, names, original_hash, replacement_hash):
                  for iteration in range(1, original["runs"] + 1)}
     if not requested <= originals.keys() or not requested <= replacements.keys():
         raise ValueError("Each requested case must have a complete pair in both files for each provider and repeat")
-    differing = sorted(k for k in (original.keys() | rerun.keys()) - {"cases"} if original.get(k) != rerun.get(k))
+    differing = sorted(k for k in (original.keys() | rerun.keys()) - {"cases", "runtime_package"} if original.get(k) != rerun.get(k))
+    if (original.get("runtime_package") or {}).get("sha256") != (rerun.get("runtime_package") or {}).get("sha256"):
+        differing.append("runtime_package")
     # The replacement corpus is used only to re-run oracles. Each pair retains its collection provenance.
     provenance = {k: v for k, v in original.items() if k not in differing}
     provenance["scoring_fixture_sha256"] = rerun["fixture_sha256"]
@@ -417,9 +444,17 @@ def rescore(args):
     prior = json.loads(raw)
     if prior["source"] not in ("live", "synthetic-replay") or prior["version"] not in (1, 2):
         raise ValueError("Unrecognized review campaign")
+    def attach_runtime(document, directory):
+        if directory:
+            providers = {p["provider"] for p in document["pairs"]}
+            if document["source"] != "live" or len(providers) != 1 or document["provenance"].get("composition"):
+                raise ValueError("Bind the frozen archive to a raw live campaign from one provider")
+            review_runtime.bind_archive(document["provenance"], directory, providers.pop(), ROOT)
     if args.replace_from:
         rerun = args.replace_from.read_bytes()
         replacement = json.loads(rerun)
+        attach_runtime(prior, args.original_package)
+        attach_runtime(replacement, args.frozen_package)
         previous_corpus = frozen_fixtures(prior["provenance"], args.original_fixtures)
         cases, oracles = frozen_fixtures(replacement["provenance"], args.fixtures_dir)
         for name in {p["case"] for p in prior["pairs"]} - set(args.case):
@@ -428,6 +463,7 @@ def rescore(args):
         prior = replace_pairs(prior, replacement, args.case, hashlib.sha256(raw).hexdigest(),
                               hashlib.sha256(rerun).hexdigest())
     else:
+        attach_runtime(prior, args.frozen_package)
         cases, oracles = frozen_fixtures(prior["provenance"], args.fixtures_dir)
     provenance = prior["provenance"]
     args.runs = provenance["runs"]
@@ -469,7 +505,8 @@ def rescore(args):
                     raise ValueError(f"Incorrect recorded review scope for {name}")
                 old.pop("adjudication", None)
                 review = rounds[index] = score_round(pair["provider"], base, head, history["verdicts"][index],
-                                                      old, incremental=arm == "reusable-evidence" and index == 1)
+                                                      old, history["fingerprints"][base, head],
+                                                      incremental=arm == "reusable-evidence" and index == 1)
                 if review["defect_detection"] != "pending":
                     continue
                 findings = review["receipt"]["blocking"]
@@ -538,6 +575,8 @@ def main():
     action.add_argument("--replace-from", type=Path, metavar="RERUN", help="replace complete pairs for the named --case values")
     parser.add_argument("--fixtures-dir", type=Path, help="archived fixtures for rescoring if unavailable from Git")
     parser.add_argument("--original-fixtures", type=Path, help="archived original corpus when combining two campaigns")
+    parser.add_argument("--frozen-package", type=Path, help="frozen plugin directory used for a legacy live campaign")
+    parser.add_argument("--original-package", type=Path, help="frozen original plugin directory when combining two campaigns")
     parser.add_argument("--launcher", type=lambda value: Path(value).resolve())
     parser.add_argument("--model", help="exact model ID for a live campaign")
     parser.add_argument("--results", type=Path, help="new results file (stdout for replay by default)")
@@ -549,7 +588,7 @@ def main():
         if bool(args.export_adjudication) == bool(args.results) or args.launcher or args.model:
             parser.error("rescore takes either --export-adjudication SHEET or --results NEW [--adjudication SHEET]")
         if (bool(args.case) != bool(args.replace_from) or (args.replace_from and not args.results)
-                or (args.original_fixtures and not args.replace_from)):
+                or ((args.original_fixtures or args.original_package) and not args.replace_from)):
             parser.error("replace pairs with --rescore RAW --replace-from RERUN --case NAME [--case NAME] --results NEW")
         output = args.export_adjudication or args.results
         if output.exists():
@@ -559,7 +598,8 @@ def main():
         except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
             parser.exit(1, f"Cannot rescore campaign: {error}\n")
         return
-    if args.adjudication or args.export_adjudication or args.replace_from or args.fixtures_dir or args.original_fixtures:
+    if any((args.adjudication, args.export_adjudication, args.replace_from, args.fixtures_dir, args.original_fixtures,
+            args.frozen_package, args.original_package)):
         parser.error("adjudication options require --rescore RAW")
     if args.offline and (args.launcher or args.model):
         parser.error("offline replay takes no launcher or model")
@@ -579,6 +619,10 @@ def main():
                       "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                       "cases": names, "runs": args.runs}
         if not args.offline:
+            package_dir = args.launcher.parent.parent
+            package = review_runtime.identify(package_dir, args.provider)
+            package["verification"] = "recorded-at-collection"
+            provenance["runtime_package"] = package
             with tempfile.TemporaryDirectory(prefix="orquesta-review-preflight-") as folder:
                 help_text = subprocess.run([str(args.launcher), "review", "--help"], cwd=folder, env=env,
                                            check=True, capture_output=True, encoding="utf-8", timeout=15).stdout
@@ -604,7 +648,13 @@ def main():
                         pairs.append(run_pair(args, Path(folder), env, name, provider, cases[name], histories[name],
                                               replay, order, iteration + 1))
                     if args.results and not args.offline:
+                        observed_package = review_runtime.identify(package_dir, provider)
+                        changed = observed_package["sha256"] != package["sha256"]
+                        if changed:
+                            package.update(verification="changed-during-run", observed_sha256=observed_package["sha256"])
                         write_json(args.results, make_report(args, providers, pairs, provenance))
+                        if changed:
+                            raise ValueError("Packaged runtime changed during collection; saved completed observations")
                         print(f"{provider} · {name} · repeat {iteration + 1}/{args.runs}", file=sys.stderr, flush=True)
         report = make_report(args, providers, pairs, provenance)
         if args.results:

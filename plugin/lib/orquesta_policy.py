@@ -363,6 +363,35 @@ def run_check(root, entry, deadline=None, include_stderr=False):
         return None, str(error), round(time.monotonic() - start, 3)
 
 
+def explicit_test_file(entry):
+    """A single named file, with no discovery, filters, custom loaders, or wrappers."""
+    program, *args = entry["command"]
+    if program in ("python", "python3", sys.executable):
+        if args[:1] == ["-B"]:
+            args = args[1:]
+        if len(args) != 3 or args[:2] != ["-m", "unittest"] or not args[-1].endswith(".py"):
+            return None
+    elif program == "node":
+        if len(args) != 2 or args[0] != "--test" or not args[-1].endswith((".ts", ".mts", ".cts", ".tsx")):
+            return None
+    else:
+        return None
+    target = Path(args[-1])
+    if target.is_absolute() or ".." in target.parts or args[-1].startswith("-") or re.search(r"[?*\[\]{}]", args[-1]):
+        return None
+    return (Path(entry.get("cwd", ".")) / target).as_posix()
+
+
+def passed_single_test(path, output):
+    if not path:
+        return False
+    if path.endswith(".py"):
+        return bool(re.search(r"(?m)^Ran 1 test in ", output) and re.search(r"(?m)^OK\s*\Z", output))
+    # Both the native TAP and spec reporters include these summary counts.
+    counts = dict(re.findall(r"(?m)^(?:#|ℹ) (tests|pass|fail|skipped) (\d+)[ \t]*$", output))
+    return counts == {"tests": "1", "pass": "1", "fail": "0", "skipped": "0"}
+
+
 def metric(root, entry, deadline):
     code, output, _ = run_check(root, entry, deadline)
     if code == 0:
@@ -418,8 +447,26 @@ def load_checks_cache(path):
             and isinstance(item.get("fingerprint"), str) and number(item.get("passed_at"))}
 
 
-def cached_pass(item, fingerprint, now):
-    return bool(item) and item["fingerprint"] == fingerprint and 0 <= now - item["passed_at"] < CACHE_SECONDS
+def generation_file(cache_file, name):
+    key = hashlib.sha256(name.encode()).hexdigest()
+    return cache_file.parent / "check-generations" / key
+
+
+def check_generation(cache_file, name):
+    try:
+        token = json.loads(generation_file(cache_file, name).read_bytes())
+    except FileNotFoundError:
+        return None  # Matches entries created before generations were introduced.
+    except (OSError, ValueError) as exc:
+        raise WorkflowError(f"Cannot read cache generation for {name}: {exc}") from exc
+    if not isinstance(token, str):
+        raise WorkflowError(f"Invalid cache generation for {name}")
+    return token
+
+
+def cached_pass(item, fingerprint, now, generation):
+    return (bool(item) and item["fingerprint"] == fingerprint and item.get("generation") == generation
+            and 0 <= now - item["passed_at"] < CACHE_SECONDS)
 
 
 def save_checks_cache(path, stored):
@@ -434,6 +481,8 @@ def save_checks_cache(path, stored):
 def invalidate_cached_check(root, name, fingerprint):
     path = checks_cache_file(root)
     if path:
+        # A concurrent verifier may still have the old cache in memory when it publishes another pass.
+        write_json(generation_file(path, name), os.urandom(16).hex())
         stored = load_checks_cache(path)
         if stored.get(name, {}).get("fingerprint") == fingerprint:
             del stored[name]
@@ -441,7 +490,7 @@ def invalidate_cached_check(root, name, fingerprint):
 
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
-                 cache=False, failures=None):
+                 cache=False, failures=None, force_checks=False):
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
     benchmarks = selected(policy.get("benchmarks", []), paths, risk)
@@ -460,13 +509,21 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
     cache_file = checks_cache_file(root) if cache else None
     stored = load_checks_cache(cache_file) if cache_file else {}
     passed = {}
+    generations = {}
     for entry in planned:
-        if cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time()):
+        generation = check_generation(cache_file, entry["id"]) if cache_file else None
+        generations[entry["id"]] = generation
+        if not force_checks and cached_pass(stored.get(entry["id"]), current["fingerprint"], time.time(), generation):
             results.append({"id": entry["id"], "exit_code": 0, "seconds": 0, "status": "pass", "cached": True})
             continue
-        code, output, seconds = run_check(root, entry, deadline)
+        test_file = explicit_test_file(entry)
+        code, output, seconds = run_check(root, entry, deadline, include_stderr=bool(test_file))
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
+        if code == 0 and passed_single_test(test_file, output):
+            result["executed_test_file"] = test_file
+        if cache_file and code != 0 and force_checks:
+            invalidate_cached_check(root, entry["id"], current["fingerprint"])
         if code is None:
             result["detail"] = output
         if code != 0 and output.strip():
@@ -475,11 +532,16 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
             failures[entry["id"]] = output.rstrip()[-FAILURE_TAIL:]
         if (cache_file and code == 0
                 and snapshot(root, current["base"], policy)["fingerprint"] == current["fingerprint"]):
-            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time()}
+            passed[entry["id"]] = {"fingerprint": current["fingerprint"], "passed_at": time.time(), "generation": generation}
         results.append(result)
     if passed:
         save_checks_cache(cache_file, {**stored, **passed})
     results.extend(run_benchmarks(root, current["base"], benchmarks, deadline))
+    if cache_file:
+        for item in results:
+            name = item["id"]
+            if name in generations and item["status"] == "pass" and check_generation(cache_file, name) != generations[name]:
+                item.update(status="pending", detail="a newer failure invalidated the check during verification")
     if snapshot(root, current["base"], policy)["fingerprint"] != current["fingerprint"]:
         results.append({"id": "snapshot", "status": "pending", "detail": "change was modified during verification"})
     report = {"version": 1, "risk": risk, "head": git_text(root, "rev-parse", "HEAD"),

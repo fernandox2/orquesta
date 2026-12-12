@@ -304,3 +304,120 @@ class SymbolTests(OrquestaTestCase):
         self.payload("rename", "calc.py:2:5", "--to", "value", "--apply")
         self.assertEqual(file.read_bytes(), src.replace("total", "value").encode("utf-8"))
         subprocess.run([sys.executable, "-B", str(file)], capture_output=True, check=True)
+
+    def test_rope_external_definition_override_and_compiler_validation(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("example.py")
+        source.write_text('from pathlib import Path\nassert Path(".").is_dir()\n')
+        args = ["rename", "example.py:1:21", "--to", "NewPath"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("outside editable", self.invoke(*args, "--apply").stderr)
+        subprocess.run([sys.executable, "-B", str(source)], check=True, capture_output=True)
+        source.write_text("value = 5\nassert value == 5\n")
+        args = ["rename", "example.py:1:1", "--to", "__debug__"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("does not compile", self.invoke(*args, "--apply").stderr)
+        self.assertTrue(source.read_text().startswith("value ="))
+        source.write_text("class Base:\n    def total(self): return 1\n"
+                          "class Child(Base):\n    def total(self): return 2\n"
+                          "assert Base().total() == 1 and Child().total() == 2\n")
+        args = ["rename", "example.py:2:9", "--to", "count"]
+        preview = self.payload(*args)
+        self.assertEqual({ref["line"] for ref in preview["references"]}, {2, 4, 5})
+        self.assertEqual(self.payload(*args, "--apply")["status"], "applied")
+        subprocess.run([sys.executable, "-B", str(source)], check=True, capture_output=True)
+
+    def test_rope_source_reads_are_bounded_by_file_count(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        from rope.base.fscommands import FileSystemCommands
+        actual = FileSystemCommands.read
+        counts = []
+        for n in (4, 80):
+            file = self.repo / "counter.py"
+            file.write_text("value = 5\n" + "assert value == 5\n" * n)
+            reads = []
+            def count_reads(instance, path):
+                if path == str(file):
+                    reads.append(path)
+                return actual(instance, path)
+            with mock.patch.object(FileSystemCommands, "read", count_reads):
+                report = cmd_symbols.rope_report(self.repo, dict(file=file.name, line=1, column=1,
+                                                                 files=[file.name], to="renamed"))
+            self.assertEqual(len(report["references"]), n + 1)
+            counts.append(len(reads))
+        self.assertGreater(counts[0], 0)
+        self.assertLessEqual(counts[1], counts[0] + 1)
+
+    def test_computed_key_on_any_typed_consumer_needs_manual_review(self):
+        self.require_typescript()
+        model = Path("model.ts")
+        model.write_text("export class Item { getValue() {return 42;} }")
+        Path("run.mts").write_text('import {Item} from "./model.ts";\nconst x: any = new Item();\n'
+                                   'if (x["get" + "Value"]() !== 42) throw Error();')
+        args = ["rename", "model.ts:1:21", "--to", "readValue"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("Runtime property lookup", self.invoke(*args, "--apply").stderr)
+        subprocess.run(["node", "run.mts"], check=True, capture_output=True)
+
+    def test_typescript_configuration_changed_after_engine_aborts_publication(self):
+        self.require_typescript()
+        config = Path("tsconfig.json")
+        config.write_text('{"compilerOptions":{"noEmit":true,"module":"NodeNext"}}')
+        package = Path("package.json")
+        package.write_text('{"type":"module"}')
+        source = Path("model.ts")
+        source.write_text("export const total = 5;")
+        original = cmd_symbols.engine_report
+        for file in (config, package):
+            def change_after_read(*args):
+                report = original(*args)
+                self.assertIn(str(file.resolve()), report["configuration_inputs"])
+                file.write_text(file.read_text() + "\n")
+                return report
+            with mock.patch.object(cmd_symbols, "engine_report", side_effect=change_after_read):
+                with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "TypeScript configuration changed"):
+                    cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 14), to="newTotal", apply=True))
+            self.assertEqual(source.read_text(), "export const total = 5;")
+
+    def test_public_apply_recovers_before_checking_selected_source_exists(self):
+        self.require_typescript()
+        file = self.repo / "model.ts"
+        file.write_bytes(b"export const total = 5;")
+        def crash_in_gap(target, original, *args):
+            os.rename(target, original)
+            raise KeyboardInterrupt()
+        journal = self.repo / ".git/orquesta/rename-transaction.json"
+        edits = [(file.name, file.read_bytes(), b"export const interim = 5;", stat.S_IMODE(file.stat().st_mode))]
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=crash_in_gap), \
+                mock.patch.object(cmd_symbols, "recover"), self.assertRaises(KeyboardInterrupt):
+            cmd_symbols.write_changes(self.repo, edits, journal)
+        self.assertFalse(file.exists())
+        self.payload("rename", "model.ts:1:14", "--to", "recovered", "--apply")
+        self.assertEqual(file.read_bytes(), b"export const recovered = 5;")
+
+    def test_extended_attributes_and_acl_survive_publication_and_later_edits(self):
+        self.require_typescript()
+        source = self.repo / "model.ts"
+        source.write_text("export const total = 5;")
+        if sys.platform == "darwin":
+            subprocess.run(["chmod", "+a", "everyone allow readattr", str(source)], check=True)
+            def write_attr(path, value):
+                subprocess.run(["xattr", "-w", "test.orquesta", value, str(path)], check=True)
+        elif sys.platform.startswith("linux") and hasattr(os, "setxattr"):
+            def write_attr(path, value):
+                os.setxattr(path, "user.test.orquesta", value.encode())
+        else:
+            self.skipTest("requires a platform with POSIX xattr or native macOS ACL")
+        write_attr(source, "before")
+        before = cmd_symbols.metadata_state(source)
+        self.payload("rename", "model.ts:1:14", "--to", "newTotal", "--apply")
+        self.assertEqual(before, cmd_symbols.metadata_state(source))
+        first, _, journal = self.interrupted()
+        write_attr(first, "user change")
+        after = cmd_symbols.metadata_state(first)
+        with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "Concurrent edits preserved"):
+            cmd_symbols.recover(self.repo, journal)
+        self.assertEqual(first.read_bytes(), b"newA")
+        self.assertEqual(after, cmd_symbols.metadata_state(first))

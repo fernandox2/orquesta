@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -10,7 +12,7 @@ import test_workflow as fixtures
 
 
 class SuccessiveReviewTests(unittest.TestCase):
-    def checkout(self, provider):
+    def checkout(self, provider, command=None):
         fixture = fixtures.WorkflowTests("test_standalone_packages_execute_and_use_only_their_own_provider")
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -20,28 +22,41 @@ class SuccessiveReviewTests(unittest.TestCase):
         source = "quantity.py" if python else "quantity.ts"
         caller = "invoice.py" if python else "invoice.ts"
         test = "test_invoice.py" if python else "invoice.test.ts"
-        original = "def quantity(): return 1\n" if python else "export function quantity() { return 1 }\n"
+        counter = Path(fixture.tmp) / "check.log"
+        if python:
+            original = (
+                "def quantity(): return 1\nfrom pathlib import Path\nimport os\n"
+                f"with Path({str(counter)!r}).open('a') as stream: stream.write('x')\n"
+                "assert not os.environ.get('FAIL_WITNESS')\n"
+                "if os.environ.get('MUTATE_WITNESS'): Path('invoice.py').write_text('value = 3\\n')\n"
+            )
+        else:
+            node = shutil.which("node")
+            if not node or tuple(map(int, subprocess.check_output([node, "--version"], text=True).strip()[1:].split("."))) < (22, 18):
+                self.skipTest("TypeScript test witnesses require Node.js 22.18+")
+            original = (
+                'export function quantity() { return 1 }\nimport { appendFileSync } from "node:fs";\n'
+                f'appendFileSync({json.dumps(str(counter))}, "x");\n'
+            )
         usage = "from quantity import quantity\nvalue = quantity()\n" if python else (
-            'import { quantity } from "./quantity";\nexport const value = quantity();\n'
+            'import { quantity } from "./quantity.ts";\nexport const value = quantity();\n'
         )
         test_code = (
             "import unittest\nfrom quantity import quantity\n\n"
             "class InvoiceTests(unittest.TestCase):\n"
             "    def test_quantity(self):\n        self.assertEqual(quantity(), 0x2)\n"
         ) if python else (
-            'import assert from "node:assert/strict";\nimport { quantity } from "./quantity";\n'
+            'import assert from "node:assert/strict";\nimport { quantity } from "./quantity.ts";\n'
             'import { test } from "node:test";\ntest("quantity", () => {\n  assert.equal(quantity(), 2);\n});\n'
         )
         for name, content in ((source, original), (caller, usage), (test, test_code)):
             write_file(fixture.root / name, content)
-        counter = Path(fixture.tmp) / "check.log"
-        fixture.policy["checks"][0]["command"] = ["python", "-c",
-            f"from pathlib import Path; p = Path({str(counter)!r}); "
-            "p.write_text((p.read_text() if p.exists() else '') + 'x'); "
-            "import os; assert not os.environ.get('FAIL_WITNESS')"]
+        fixture.policy["checks"][0]["command"] = command or (
+            ["python", "-B", "-m", "unittest", test] if python else ["node", "--test", test]
+        )
         fixture.commit_policy()
         fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
-        write_file(fixture.root / source, original.replace("1", "2"))
+        write_file(fixture.root / source, original.replace("return 1", "return 2"))
         claim = {
             "statement": "The invoice obtains its value from quantity.",
             "dependencies": [{"role": role, "path": name, "symbol": "quantity", "line": 1 if role == "source" else 2}
@@ -74,7 +89,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.assertNotIn("comparison", first)
                 self.assertEqual(len(first["claims"]), 1)
                 write_file(fixture.root / caller, (fixture.root / caller).read_text().replace("quantity()", "42"))
-                (fixture.root / test).unlink()
+                self.edit_test_example(fixture, test)
                 added = "new_" + caller
                 write_file(fixture.root / added, (fixture.root / caller).read_text())
                 second = self.review(fixture)
@@ -87,7 +102,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                 item, = prior["claims"]
                 self.assertEqual(item["input"], "quantity()")
                 self.assertEqual({ref["path"]: ref["state"] for ref in item["dependencies"]},
-                                 {source: "unchanged", caller: "changed", test: "unavailable"})
+                                 {source: "unchanged", caller: "changed", test: "changed"})
                 self.assertEqual(prior["witness_checks"], {"unit": "passed"})
                 self.assertEqual(counter.read_text(), "xx")
                 self.assertNotEqual(second["session"], first["session"])
@@ -98,6 +113,7 @@ class SuccessiveReviewTests(unittest.TestCase):
         first = self.review(fixture)
         second = self.review(fixture)
         self.assertEqual(second["comparison"]["witness_checks"], {"unit": "replayed"})
+        self.assertEqual(second["comparison"]["executed_test_files"], {"unit": "test_invoice.py"})
         self.assertEqual(counter.read_text(), "xx")
         self.assertNotEqual(first["session"], second["session"])
         failure = fixture.run_orquesta("review", "--incremental", "--brief", "-", cwd=fixture.root, input="Make quantity return two",
@@ -107,6 +123,64 @@ class SuccessiveReviewTests(unittest.TestCase):
         self.assertEqual(len(fixture.fake_calls("claude")), 2)
         failed = fixture.payload("verify", "--json", "--risk", "logic", status=1, env_extra={"FAIL_WITNESS": "yes"})
         self.assertEqual(next(row["status"] for row in failed["checks"] if row["id"] == "unit"), "fail")
+
+    def test_successful_replay_that_edits_the_tree_stops_before_the_provider(self):
+        fixture, _, caller, _, _ = self.checkout("claude")
+        previous = self.review(fixture)
+        history = fixture.root / ".git" / "orquesta" / "review-evidence.json"
+        saved = history.read_bytes()
+        result = fixture.run_orquesta("review", "--incremental", "--base", fixture.review_base, "--brief", "-",
+                                      cwd=fixture.root, input="Make quantity return two",
+                                      env_extra={"MUTATE_WITNESS": "yes"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("modified during replay", result.stderr)
+        self.assertEqual((fixture.root / caller).read_text(), "value = 3\n")
+        self.assertEqual(len(fixture.fake_calls("claude")), 1)
+        self.assertEqual(history.read_bytes(), saved)
+        self.assertEqual(json.loads(saved)["fingerprint"], previous["fingerprint"])
+
+    def test_green_check_must_run_the_linked_test_from_the_base_policy(self):
+        cases = {
+            "unrelated-command": ["python", "-c", "pass", "test_invoice.py"],
+            "different-file": ["python", "-B", "-m", "unittest", "test_other.py"],
+            "skipped-test": ["python", "-B", "-m", "unittest", "test_invoice.py"],
+        }
+        for kind, command in cases.items():
+            with self.subTest(check=kind):
+                fixture, _, _, test, _ = self.checkout("claude", command=command)
+                if kind == "different-file":
+                    write_file(fixture.root / "test_other.py",
+                               "import unittest\nclass OtherTest(unittest.TestCase):\n    def test_other(self): pass\n")
+                    fixture.git("add", "test_other.py", cwd=fixture.root)
+                    fixture.git("commit", "-qm", "Independent test", cwd=fixture.root)
+                    fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+                elif kind == "skipped-test":
+                    path = fixture.root / test
+                    write_file(path, path.read_text().replace("    def test_quantity",
+                               '    @unittest.skip("disabled")\n    def test_quantity'))
+                fixture.git("add", "-A", cwd=fixture.root)
+                fixture.git("commit", "-qm", "Reviewed first change", cwd=fixture.root)
+                self.review(fixture)
+                self.edit_test_example(fixture, test)
+                second = self.review(fixture)
+                self.assertEqual(second["comparison"]["witness_checks"], {"unit": "passed"})
+                self.assertEqual(second["comparison"]["reason"], "unverified-test-command")
+                self.assertEqual(second["mode"], "full")
+
+    def test_local_policy_test_is_observed_but_needs_full_review(self):
+        fixture, _, _, test, _ = self.checkout("claude")
+        fixture.git("rm", ".orquesta.json", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Use a local project check", cwd=fixture.root)
+        fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+        write_file(fixture.root / ".git" / "orquesta" / "policy.json", json.dumps(fixture.policy))
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed change", cwd=fixture.root)
+        self.review(fixture)
+        self.edit_test_example(fixture, test)
+        second = self.review(fixture)
+        self.assertEqual(second["comparison"]["executed_test_files"], {"unit": test})
+        self.assertEqual(second["comparison"]["reason"], "unverified-test-command")
+        self.assertEqual(second["mode"], "full")
 
     def test_distinct_requirements_and_critical_reviews_do_not_load_prior_claims(self):
         fixture, _, _, _, _ = self.checkout("claude")
@@ -142,6 +216,7 @@ class SuccessiveReviewTests(unittest.TestCase):
                 prompt = Path(fixture.tmp) / "last-prompt"
                 narrow_body = prompt.read_text()
                 self.assertEqual(narrowed["comparison"]["scope"], "delta")
+                self.assertEqual(narrowed["comparison"]["executed_test_files"], {"unit": test})
                 self.assertEqual(narrowed["mode"], "delta")
                 counts = fixture.payload("metrics", "report", "--json")["reviews"]
                 self.assertEqual((counts["delta"]["attempts"], counts["delta"]["tokens"]), (1, 110))
@@ -316,7 +391,8 @@ class SuccessiveReviewTests(unittest.TestCase):
         self.review(fixture)
         new_caller = "extra.ts"
         write_file(fixture.root / new_caller, (fixture.root / caller).read_text())
-        fixture.fake("node", """
+        real_node = shutil.which("node")
+        fixture.fake("node", f"if ARGV[:1] == ['--test']: os.execv({real_node!r}, [{real_node!r}, *ARGV])\n" + """
 request = json.load(sys.stdin)
 assert request["file"] == "quantity.ts" and request["to"] is None and "extra.ts" in request["files"]
 print(json.dumps({"engine": "typescript", "version": "fixture", "symbol": "quantity",

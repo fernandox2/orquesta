@@ -160,6 +160,7 @@ def compare(root, current, data, brief, previous, report, time_left):
     checks = {item["id"]: item for item in (report or {}).get("checks", [])}
     configured = {item["id"]: item for item in data.get("checks", [])}
     witnesses = {}
+    executed_tests = {}
     for item in claims:
         for link in item["dependencies"]:
             saved = link.pop("previous")
@@ -176,17 +177,28 @@ def compare(root, current, data, brief, previous, report, time_left):
             witnesses[name] = observed.get("status", "not-selected")
         elif not observed.get("cached"):
             witnesses[name] = "passed"
+            if observed.get("executed_test_file"):
+                executed_tests[name] = observed["executed_test_file"]
         else:
-            code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left())
+            target = policy.explicit_test_file(configured[name])
+            code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left(),
+                                               include_stderr=bool(target))
             if code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
+            effective = policy.read_policy(root, current["base"])
+            if (effective != data or policy.git_text(root, "rev-parse", "HEAD") != report["head"]
+                    or policy.snapshot(root, current["base"], effective) != current):
+                policy.invalidate_cached_check(root, name, current["fingerprint"])
+                raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"
+            if policy.passed_single_test(target, detail):
+                executed_tests[name] = target
     return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
             "previous_provider": previous["provider"],
             "changed_paths": sorted(delta), "unavailable_paths": unknown,
             "partial": bool(previous.get("files_truncated") or len(current["paths"]) > MAX_FILES),
-            "claims": claims, "witness_checks": witnesses}
+            "claims": claims, "witness_checks": witnesses, "executed_test_files": executed_tests}
 
 
 def prompt(comparison):
@@ -365,14 +377,17 @@ def python_test_shape(source):
             unittest_module |= any(name.name == "unittest" and not name.asname for name in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.update(name.asname or name.name for name in node.names)
-        elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_") and not node.decorator_list:
-            tests.append(node)
         elif (isinstance(node, ast.ClassDef) and unittest_module and not node.decorator_list
               and not node.keywords and len(node.bases) == 1
               and isinstance(node.bases[0], ast.Attribute) and node.bases[0].attr == "TestCase"
               and isinstance(node.bases[0].value, ast.Name) and node.bases[0].value.id == "unittest"):
-            tests.extend(fn for fn in node.body if isinstance(fn, ast.FunctionDef)
-                         and fn.name.startswith("test") and not fn.decorator_list)
+            # A custom run, setup, or loader can count a test without invoking its body.
+            if len(node.body) != 1:
+                return None
+            fn = node.body[0]
+            if not isinstance(fn, ast.FunctionDef) or not fn.name.startswith("test") or fn.decorator_list:
+                return None
+            tests.append(fn)
         else:
             return None
     if len(tests) != 1:
@@ -393,10 +408,10 @@ def python_test_shape(source):
               and not statement.value.keywords and len(statement.value.args) == 2):
             actual, expected = statement.value.args
         else:
-            continue
+            return None
         if (not isinstance(actual, ast.Call) or not isinstance(actual.func, ast.Name)
                 or actual.func.id not in imported or actual.keywords):
-            continue
+            return None
         for value in [*actual.args, expected]:
             if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub):
                 value = value.operand
@@ -532,6 +547,14 @@ def delta_context(root, current, data, previous, comparison, report):
         return None, "scope-expanded"
     if current["untracked"]:
         return None, "scope-expanded"
+    base_policy, policy_source = policy.load_policy(root, current["base"])
+    if policy_source != "base" or base_policy != data:
+        return None, "unverified-test-command"
+    executed = comparison["executed_test_files"]
+    for item in comparison["claims"]:
+        if any(link["role"] == "test" and executed.get(item["check"]) != link["path"]
+               for link in item["dependencies"]):
+            return None, "unverified-test-command"
     status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
     if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):
         return None, "scope-expanded"

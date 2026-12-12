@@ -3,6 +3,8 @@
 import argparse
 import ast
 import codecs
+import ctypes
+import errno
 import hashlib
 import io
 import difflib
@@ -18,6 +20,7 @@ import tempfile
 import tokenize
 import unicodedata
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import orquesta_policy as policy
@@ -46,7 +49,7 @@ def sources(root, suffixes):
 
 def file_stamp(path):
     info = path.stat()
-    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, info.st_ctime_ns
 
 
 def line_offset(text, row, column):
@@ -79,13 +82,19 @@ def rope_report(root, request):
 
     project = Project(str(root), ropefolder=None, fscommands=PythonSourceFiles())
     try:
+        text_cache = {}
+        def source_text(file):
+            if file.path not in text_cache:
+                text_cache[file.path] = file.read()
+            return text_cache[file.path]
+
         resource = project.get_file(request["file"])
-        source = resource.read()
+        source = source_text(resource)
         offset = line_offset(source, request["line"], request["column"])
         rename = Rename(project, resource, offset)
         symbol = rename.old_name
         allowed = [project.get_file(p) for p in request["files"]]
-        occurrences = find_occurrences(project, resource, offset, unsure=True, resources=allowed)
+        occurrences = find_occurrences(project, resource, offset, unsure=True, resources=allowed, in_hierarchy=rename.is_method())
         definition = find_definition(project, source, offset, resource=resource)
         references = []
         uncertain = False
@@ -95,7 +104,7 @@ def rope_report(root, request):
                 uncertain = True
                 continue
             start, end = item.region
-            text = item.resource.read()
+            text = source_text(item.resource)
             if text[start:end] != symbol:
                 raise policy.WorkflowError("Rope returned a reference that could not be validated.")
             if item.resource.path == request["file"] and start <= offset < end:
@@ -105,20 +114,26 @@ def rope_report(root, request):
                                "column": start - text.rfind("\n", 0, start)})
         if not selected:
             raise policy.WorkflowError("Place the cursor inside a resolved Python identifier.")
+        warnings = ["Rope found dynamically unresolved references."] if uncertain else []
+        if not definition or not definition.resource or definition.resource.path not in request["files"]:
+            warnings.append("The symbol definition is outside editable project sources or could not be located.")
         if name and name != symbol:
             expected = {}
             for path, edits in grouped(references).items():
-                expected[path] = replace_refs(project.get_file(path).read(), edits, symbol, name)
-            planned = rename.get_changes(name, resources=allowed)
+                expected[path] = replace_refs(source_text(project.get_file(path)), edits, symbol, name)
+                try:
+                    compile(expected[path], path, "exec", dont_inherit=True)
+                except (ValueError, SyntaxError) as exc:
+                    warnings.append(f"The renamed Python source does not compile in {path}: {exc}")
+            planned = rename.get_changes(name, resources=allowed, in_hierarchy=rename.is_method())
             if any(not hasattr(change, "new_contents") for change in planned.changes):
                 raise policy.WorkflowError("Module and resource renames are outside this command's scope.")
             if {change.resource.path: change.new_contents for change in planned.changes} != expected:
                 raise policy.WorkflowError("Rope requires edits beyond the validated references.")
-        warnings = ["Rope found dynamically unresolved references."] if uncertain else []
         affected = set(grouped(references))
         for path in request["files"]:
             try:
-                line = dynamic_python_access(project.get_file(path).read(), path, symbol, path in affected)
+                line = dynamic_python_access(source_text(project.get_file(path)), path, symbol, path in affected)
             except SyntaxError:
                 warnings.append(f"Cannot inspect runtime symbol lookups in {path}.")
                 continue
@@ -202,12 +217,122 @@ def dynamic_python_access(text, path, symbol, affected):
     return None
 
 
-def write_blob(path, content, mode):
-    with path.open("xb") as stream:
+@lru_cache(maxsize=1)
+def darwin_metadata_api():
+    c = ctypes
+    lib = c.CDLL(None, use_errno=True)
+    for name, result, args in (
+        ("listxattr", c.c_ssize_t, [c.c_char_p, c.c_void_p, c.c_size_t, c.c_int]),
+        ("getxattr", c.c_ssize_t, [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, c.c_uint32, c.c_int]),
+        ("acl_get_file", c.c_void_p, [c.c_char_p, c.c_int]),
+        ("acl_to_text", c.c_void_p, [c.c_void_p, c.POINTER(c.c_ssize_t)]),
+        ("acl_free", c.c_int, [c.c_void_p]),
+        ("copyfile", c.c_int, [c.c_char_p, c.c_char_p, c.c_void_p, c.c_uint32]),
+    ):
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = result, args
+    return lib
+
+
+def darwin_attributes(path):
+    lib, encoded = darwin_metadata_api(), os.fsencode(path)
+    def read_attribute(name=None):
+        def read(buffer, size):
+            if name is None:
+                return lib.listxattr(encoded, buffer, size, 0)
+            return lib.getxattr(encoded, name, buffer, size, 0, 0)
+        size = read(None, 0)
+        if size < 0:
+            raise OSError(ctypes.get_errno(), "Cannot inspect extended attributes", str(path))
+        buffer = ctypes.create_string_buffer(size)
+        if read(buffer, size) != size:
+            raise policy.WorkflowError(f"Extended attributes changed while inspecting {path}.")
+        return buffer.raw
+
+    attrs = {key.hex(): hashlib.sha256(read_attribute(key)).hexdigest()
+             for key in read_attribute().split(b"\0") if key}
+    acl = lib.acl_get_file(encoded, 0x100)  # ACL_TYPE_EXTENDED
+    if acl:
+        try:
+            length = ctypes.c_ssize_t()
+            text = lib.acl_to_text(acl, ctypes.byref(length))
+            if not text:
+                raise OSError(ctypes.get_errno(), "Cannot read ACL", str(path))
+            try:
+                attrs["acl"] = hashlib.sha256(ctypes.string_at(text, length.value)).hexdigest()
+            finally:
+                lib.acl_free(text)
+        finally:
+            lib.acl_free(acl)
+    elif ctypes.get_errno() != errno.ENOENT:
+        raise OSError(ctypes.get_errno(), "Cannot inspect ACL", str(path))
+    return attrs
+
+
+def windows_security(path):
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    needed = wintypes.DWORD()
+    # Compare owner, group and DACL. Refuse named data streams, which callers might edit independently.
+    advapi.GetFileSecurityW(str(path), 7, None, 0, ctypes.byref(needed))
+    if not needed.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_string_buffer(needed.value)
+    if not advapi.GetFileSecurityW(str(path), 7, buffer, needed.value, ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    class Stream(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * 296)]
+    data = Stream()
+    kernel.FindFirstStreamW.restype = wintypes.HANDLE
+    handle = kernel.FindFirstStreamW(str(path), 0, ctypes.byref(data), 0)
+    if handle == ctypes.c_void_p(-1).value:
+        if ctypes.get_last_error() != 38:  # ERROR_HANDLE_EOF
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        try:
+            while True:
+                if data.name != "::$DATA":
+                    raise policy.WorkflowError(f"Rename needs manual review for named data streams on {path}.")
+                if not kernel.FindNextStreamW(wintypes.HANDLE(handle), ctypes.byref(data)):
+                    if ctypes.get_last_error() != 38:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    break
+        finally:
+            kernel.FindClose(wintypes.HANDLE(handle))
+    return hashlib.sha256(buffer.raw).hexdigest()
+
+
+def metadata_state(path):
+    info = path.stat()
+    if sys.platform == "darwin":
+        attrs = darwin_attributes(path)
+    elif os.name == "nt":
+        attrs = windows_security(path)
+    elif sys.platform.startswith("linux") and hasattr(os, "listxattr"):
+        attrs = {k: hashlib.sha256(os.getxattr(path, k)).hexdigest() for k in os.listxattr(path)}
+    else:
+        raise policy.WorkflowError("Rename needs manual review because source metadata cannot be verified on this platform.")
+    values = [info.st_uid, info.st_gid, getattr(info, "st_flags", 0), getattr(info, "st_file_attributes", 0), attrs]
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def write_blob(source, path, content, mode):
+    if os.name == "nt":
+        if not ctypes.windll.kernel32.CopyFileW(str(source), str(path), True):
+            raise ctypes.WinError()
+    with path.open("r+b" if os.name == "nt" else "xb") as stream:
         stream.write(content)
+        stream.truncate()
         stream.flush()
         os.fsync(stream.fileno())
     path.chmod(mode)
+    if sys.platform == "darwin":
+        if darwin_metadata_api().copyfile(os.fsencode(source), os.fsencode(path), None, 5):  # ACL | XATTR
+            raise OSError(ctypes.get_errno(), "Cannot copy source ACL or extended attributes", str(source))
+    elif sys.platform.startswith("linux") and hasattr(os, "listxattr"):
+        for attr in os.listxattr(source):
+            os.setxattr(path, attr, os.getxattr(source, attr))
 
 
 @contextmanager
@@ -236,9 +361,9 @@ def git_state(root):
     return {"head": head, "index": index}
 
 
-def matches(path, digest, mode):
+def matches(path, digest, mode, metadata=None):
     return (not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) == mode
-            and hashlib.sha256(path.read_bytes()).hexdigest() == digest)
+            and hashlib.sha256(path.read_bytes()).hexdigest() == digest and (metadata is None or metadata_state(path) == metadata))
 
 
 def present(path):
@@ -254,30 +379,31 @@ def link_exclusive(source, target):
         os.link(source, target)
 
 
-def publish_source(target, original, prepared, published, before, mode):
+def publish_source(target, original, prepared, published, before, mode, metadata):
     # Capture the *actual* inode atomically, then check its content and permissions.
     os.rename(target, original)
-    if not matches(original, hashlib.sha256(before).hexdigest(), mode):
+    if not matches(original, hashlib.sha256(before).hexdigest(), mode, metadata):
         raise policy.WorkflowError(f"A target changed before replacement: {target.name}")
     link_exclusive(prepared, target)
     published.touch()
 
 
-def recover_target(target, original, candidate, displaced, published, replacement, mode):
+def recover_target(target, original, candidate, displaced, published, replacement, mode, metadata):
     if not present(original):
         return True  # This target was never moved.
-    if present(displaced) and not matches(displaced, replacement, mode):
+    metadata = metadata or metadata_state(original)
+    if present(displaced) and not matches(displaced, replacement, mode, metadata):
         if not present(target):
             link_exclusive(displaced, target)
         return False
     if present(target) and not target.is_symlink() and not original.is_symlink() and target.samefile(original):
         return True  # A prior recovery completed this target.
     if present(target):
-        if present(displaced) or not matches(target, replacement, mode) or not target.samefile(candidate):
+        if present(displaced) or not matches(target, replacement, mode, metadata) or not target.samefile(candidate):
             return False
         # Recheck what we actually removed. A concurrent save at this point survives in Git.
         os.rename(target, displaced)
-        if not matches(displaced, replacement, mode):
+        if not matches(displaced, replacement, mode, metadata):
             if not present(target):
                 link_exclusive(displaced, target)
             return False
@@ -309,8 +435,8 @@ def recover(root, journal):
             continue
         try:
             restored = recover_target(path, storage / f"{i}.before", storage / f"{i}.new", storage / f"{i}.rollback",
-                                      storage / f"{i}.published", record["replacement"], record["mode"])
-        except OSError:
+                                      storage / f"{i}.published", record["replacement"], record["mode"], record.get("metadata"))
+        except (OSError, policy.WorkflowError):
             restored = False
         if not restored:
             preserved.append(record["path"])
@@ -321,7 +447,17 @@ def recover(root, journal):
     shutil.rmtree(storage)
 
 
-def write_changes(root, edits, journal):
+def verify_configuration(inputs):
+    for path, expected in inputs.items():
+        try:
+            actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except (FileNotFoundError, NotADirectoryError):
+            actual = None
+        if actual != expected:
+            raise policy.WorkflowError(f"TypeScript configuration changed during analysis: {path}. Run the command again.")
+
+
+def write_changes(root, edits, journal, configuration=None):
     journal.parent.mkdir(parents=True, exist_ok=True)
     storage = Path(tempfile.mkdtemp(prefix="rename-", dir=journal.parent))
     records = [{"path": path, "replacement": hashlib.sha256(after).hexdigest(), "mode": mode}
@@ -331,19 +467,26 @@ def write_changes(root, edits, journal):
         for i, (path, _, after, mode) in enumerate(edits):
             if (root / path).stat().st_dev != storage.stat().st_dev:
                 raise policy.WorkflowError("Rename requires project sources and their private Git recovery directory on the same filesystem.")
-            write_blob(storage / f"{i}.new", after, mode)
+            source, candidate = root / path, storage / f"{i}.new"
+            metadata = metadata_state(source)
+            write_blob(source, candidate, after, mode)
+            if metadata_state(candidate) != metadata:
+                raise policy.WorkflowError(f"Rename could not preserve source metadata (owner, attributes or ACL) of {path}.")
+            records[i]["metadata"] = metadata
+        verify_configuration(configuration or {})
         policy.write_json(journal, transaction)
         for i, (path, before, _, mode) in enumerate(edits):
             target = root / path
             if target.resolve() != target:
                 raise policy.WorkflowError(f"A target changed before publication: {path}")
             publish_source(target, storage / f"{i}.before", storage / f"{i}.new",
-                           storage / f"{i}.published", before, mode)
+                           storage / f"{i}.published", before, mode, records[i]["metadata"])
         # A pre-existing open descriptor may have changed the displaced inode during publication.
         for i, (path, before, after, mode) in enumerate(edits):
-            if (not matches(storage / f"{i}.before", hashlib.sha256(before).hexdigest(), mode) or
-                    not matches(root / path, hashlib.sha256(after).hexdigest(), mode)):
+            if (not matches(storage / f"{i}.before", hashlib.sha256(before).hexdigest(), mode, records[i]["metadata"]) or
+                    not matches(root / path, hashlib.sha256(after).hexdigest(), mode, records[i]["metadata"])):
                 raise policy.WorkflowError(f"A target changed during publication: {path}")
+        verify_configuration(configuration or {})
         if transaction["git"] != git_state(root):
             raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
         journal.unlink()
@@ -365,9 +508,6 @@ def analyze(command, args):
     file = target.relative_to(root).as_posix()
     python = target.suffix == ".py"
     suffixes = {".py"} if python else JS_EXTENSIONS
-    paths = sources(root, suffixes)
-    if file not in paths:
-        raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
     new_name = getattr(args, "to", None)
     if command == "rename" and not new_name:
         raise policy.WorkflowError("Choose a nonempty identifier.")
@@ -381,9 +521,13 @@ def analyze(command, args):
             with rename_lock(lock):
                 if journal.exists():
                     recover(root, journal)
+    paths = sources(root, suffixes)
+    if file not in paths:
+        raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
     stamps = {p: file_stamp(root / p) for p in paths} if apply else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
                                   "to": new_name, "files": paths, "impact": command == "impact"}, python)
+    configuration = report.pop("configuration_inputs", {})
     symbol = report["symbol"]
     refs = sorted(report["references"], key=lambda r: (r["path"], r["line"], r["column"]))
     if not refs or not set(r["path"] for r in refs) <= set(paths):
@@ -443,7 +587,7 @@ def analyze(command, args):
                 raise policy.WorkflowError("Repository sources changed during analysis. Run the command again.")
             if journal.exists():
                 raise policy.WorkflowError("A previous rename needs recovery. Run the command again.")
-            write_changes(root, edits, journal)
+            write_changes(root, edits, journal, configuration)
         report["status"] = "applied"
     return report
 

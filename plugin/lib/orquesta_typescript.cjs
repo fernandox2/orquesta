@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const crypto = require("node:crypto");
 const path = require("node:path");
 
 function analyze(input) {
@@ -28,12 +29,24 @@ function analyze(input) {
   let options = { allowJs: true, allowImportingTsExtensions: true, noEmit: true,
     module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext };
   let roots = files;
+  const configuration = new Map();
+  function observe(p) {
+    if (!p.toLowerCase().endsWith(".json") || configuration.has(p)) return;
+    try {
+      configuration.set(p, crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"));
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+      configuration.set(p, null);
+    }
+  }
+  const fileExists = p => { observe(p); return ts.sys.fileExists(p); };
+  const readFile = p => { observe(p); return ts.sys.readFile(p); };
   const config = ts.findConfigFile(path.dirname(target), p =>
-    (key(p) === key(root) || key(p).startsWith(key(root) + "/")) && fs.existsSync(p));
+    (key(p) === key(root) || key(p).startsWith(key(root) + "/")) && fileExists(p));
   if (config) {
-    const loaded = ts.readConfigFile(config, ts.sys.readFile);
+    const loaded = ts.readConfigFile(config, readFile);
     if (loaded.error) throw Error("Cannot read " + path.relative(root, config));
-    const parsed = ts.parseJsonConfigFileContent(loaded.config, ts.sys, path.dirname(config), {}, config);
+    const parsed = ts.parseJsonConfigFileContent(loaded.config, { ...ts.sys, readFile, fileExists }, path.dirname(config), {}, config);
     if (parsed.errors.length) throw Error(ts.flattenDiagnosticMessageText(parsed.errors[0].messageText, " "));
     roots = parsed.fileNames;
     options = parsed.options;
@@ -46,12 +59,12 @@ function analyze(input) {
     }
   }
   const host = {
-    ...ts.sys,
+    ...ts.sys, readFile, fileExists,
     getCompilationSettings: () => options,
     getScriptFileNames: () => roots,
     getScriptVersion: () => "0",
     getScriptSnapshot: p => {
-      const text = ts.sys.readFile(p);
+      const text = readFile(p);
       return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
     },
     getCurrentDirectory: () => root,
@@ -157,8 +170,11 @@ function analyze(input) {
         }
         if (receiver && key && !ts.isStringLiteralLike(key)) {
           const keyType = checker.getTypeAtLocation(key);
-          const property = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), name);
-          if (!(keyType.isStringLiteral() && keyType.value !== name) && isSelectedProperty(property)) {
+          const type = checker.getTypeAtLocation(receiver);
+          const property = checker.getPropertyOfType(type, name);
+          const unknownReceiver = (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+          const possibleString = (keyType.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+          if (!(keyType.isStringLiteral() && keyType.value !== name) && (isSelectedProperty(property) || (unknownReceiver && possibleString))) {
             incomplete = true;
             const row = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
             warnings.push(`Runtime property lookup at ${path.relative(root, file.fileName)}:${row} needs manual review.`);
@@ -173,7 +189,7 @@ function analyze(input) {
       return file && !ts.isExternalModule(file);
     });
     return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
-      warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, incomplete };
+      warnings: [...new Set(warnings)], uncertain_references: uncertainReferences, configuration_inputs: Object.fromEntries(configuration), incomplete };
   } finally {
     service.dispose();
   }

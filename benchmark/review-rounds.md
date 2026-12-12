@@ -40,7 +40,7 @@ python3 -m unittest discover -s test -p 'test_benchmark_review_rounds.py'
 Replay checks both languages and scores the same 20 provider-specific pairs
 on every run. The receipts, verdicts and token totals in replay are synthetic.
 The tests also exercise the public Claude and Codex launchers using fake native
-executables. Human measurements and paid model measurements are unperformed.
+executables. Offline replay measures the evaluator. Provider costs require live runs, and human timing requires participants.
 
 ## Live measurement protocol
 
@@ -73,6 +73,9 @@ uses the original base in the first round's repository so the public entrypoint
 can compare the prior receipt to the current change. It still performs an
 independent review in a fresh model session. The runner records the submitted
 base and head, the native attempt metadata, and the receipt for each round.
+It reconstructs the review fingerprint from the base policy, changed paths,
+Git modes, and blob IDs in the independent fixture repository. Each receipt
+must match that fingerprint for its exact review scope.
 
 Report the `summary` for each provider separately, overall and by language.
 Use the pair rows for a case-level audit. Compare both variants to full PR on
@@ -145,6 +148,15 @@ usage or lack of evidence coverage leaves `meets_target` null. Inspect
 `qualification.blockers` for the reason. Synthetic replay cannot qualify a
 live campaign.
 
+Live collection records a SHA-256 manifest of the package's `bin`, `lib`,
+and plugin manifest files, its provider, and its plugin version. Each completed
+pair rechecks the contents. For an older live run, supply the frozen plugin
+directory actually used with `--frozen-package DIRECTORY` when rescoring.
+The scorer checks the launcher hash and every runtime file against the recorded
+Git revision, including the shared libraries in the historical Codex build
+recipe. A missing or unverifiable archive keeps qualification open. Findings
+and case-level quality remain available.
+
 ### Combine explicitly repeated cases
 
 Use one pair of raw files per provider. This example keeps every original
@@ -153,7 +165,7 @@ all three arms and every repeat.
 
 ```sh
 python3 scripts/benchmark_review_rounds.py --rescore original.json \
-  --replace-from rerun.json --case ts-receipt-copy --case py-weight-display \
+  --replace-from rerun.json --case ts-shipping-barrel --case py-scope-alias \
   --results combined.json
 ```
 
@@ -163,6 +175,10 @@ two corpora. It recovers a frozen corpus from the recorded Git commit if the
 working copy has changed. For an independently archived corpus, pass
 `--original-fixtures DIRECTORY` or `--fixtures-dir DIRECTORY` for the
 replacement. Source files must match the recorded SHA-256 hashes.
+
+When attaching legacy runtimes to a combination, pass `--original-package DIRECTORY`
+for the original campaign and `--frozen-package DIRECTORY` for the rerun. The
+combined JSON preserves both manifests for subsequent scoring.
 
 Each selected pair records its raw file hash. `provenance.composition` maps
 those hashes back to collection revisions, fixture hashes, models, runner
