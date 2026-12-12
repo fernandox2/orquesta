@@ -31,24 +31,21 @@ class WaitCiTests(OrquestaTestCase):
         self.env["ORQUESTA_PYTHON"] = sys.executable
 
     def scenario(self, checks=(), heads=()):
+        snapshots = []
+        for index in range(max(len(heads), len(checks))):
+            head = heads[min(index, len(heads) - 1)] if heads else "a" * 40
+            sample = checks[min(index, len(checks) - 1)] if checks else []
+            outcomes = {"fail": "FAILURE", "pass": "SUCCESS", "skipping": "SKIPPED"}
+            rollup = [{"name": item["name"], "detailsUrl": item["link"], "conclusion": outcomes.get(item["bucket"]),
+                       "status": "IN_PROGRESS" if item["bucket"] == "pending" else "COMPLETED"} for item in sample]
+            snapshots.append({"headRefOid": head, "url": "https://github.com/test/repo/pull/7", "statusCheckRollup": rollup})
         self.fake("gh", f"""
-            options = {{"checks": {checks!r}, "view": {heads!r}}}
-            if ARGV[0] != "pr" or not options[ARGV[1]]:
+            snapshots = {snapshots!r}
+            if ARGV[:2] != ["pr", "view"] or not snapshots:
                 sys.exit(2)
             with open(LOG, encoding="utf-8") as handle:
-                seen = sum(json.loads(line)["argv"][1] == ARGV[1] for line in handle)
-            sequence = options[ARGV[1]]
-            item = sequence[min(seen, len(sequence)) - 1]
-            if ARGV[1] == "view":
-                sample = options["checks"][-1] if options["checks"] else []
-                rollup = [{{"name": c["name"], "detailsUrl": c["link"],
-                            "conclusion": {{"fail":"FAILURE","pass":"SUCCESS","pending":None}}.get(c["bucket"]),
-                            "status":"IN_PROGRESS" if c["bucket"]=="pending" else "COMPLETED"}} for c in sample]
-                print(json.dumps({{"headRefOid": item, "statusCheckRollup":rollup, "url":"https://github.com/test/repo/pull/7"}}))
-            else:
-                print(json.dumps(item))
-                buckets = {{check["bucket"] for check in item}}
-                sys.exit(1 if "fail" in buckets else 8 if "pending" in buckets else 0)
+                seen = sum(json.loads(line)["argv"][1] == "view" for line in handle)
+            print(json.dumps(snapshots[min(seen, len(snapshots)) - 1]))
             """)
 
     def wait_ci(self, *args, minutes="1"):
@@ -61,7 +58,7 @@ class WaitCiTests(OrquestaTestCase):
         self.scenario(checks=[PENDING, PENDING, GREEN])
         result = self.wait_ci()
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Green: 3 checks\n", ""))
-        self.assertEqual(self.queries(), ["checks"] * 3)
+        self.assertEqual(self.queries(), ["view"] * 3)
 
     def test_failed_check_includes_its_link(self):
         self.scenario(checks=[PENDING, FAILED])
@@ -72,7 +69,7 @@ class WaitCiTests(OrquestaTestCase):
     def test_waits_for_checks_to_appear(self):
         self.scenario(checks=[[], [], GREEN])
         self.assertEqual(self.wait_ci().returncode, 0)
-        self.assertEqual(self.queries(), ["checks"] * 3)
+        self.assertEqual(self.queries(), ["view"] * 3)
 
     def test_skipped_required_check_is_pending(self):
         self.scenario(checks=[GREEN])
@@ -123,11 +120,9 @@ class WaitCiTests(OrquestaTestCase):
 
     def test_readable_pr_does_not_mask_repeated_check_api_errors(self):
         self.fake("gh", """
-            if ARGV[1] == "view":
-                print(json.dumps({"headRefOid":"abc"}))
-            else:
-                print("HTTP 403: forbidden", file=sys.stderr)
-                sys.exit(1)
+            print(json.dumps({"headRefOid": "abc"}))
+            print("HTTP 403: forbidden", file=sys.stderr)
+            sys.exit(1)
             """)
         result = self.wait_ci()
         self.assertEqual(result.returncode, 3)
@@ -179,7 +174,9 @@ class WaitCiTests(OrquestaTestCase):
         self.assertEqual((observation["decision"], len(observation["checks"])), ("goal-met", 1))
         self.assertEqual(observation["checks"][0]["workflow"], "CI")
         self.env["TEST_BOTH_JOBS"] = "1"
-        self.assertEqual(self.wait_ci("--diagnose", "--require", "unit", minutes="0").returncode, 1)
+        for flags in ((), ("--require", "unit"), ("--diagnose", "--require", "unit")):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.wait_ci(*flags, minutes="0").returncode, 1)
         result = self.run_orquesta("resume", "7", "--json", cwd=repository)
         self.assertEqual(result.returncode, 0, result.stderr)
         observed = json.loads(result.stdout)
@@ -204,7 +201,7 @@ class WaitCiTests(OrquestaTestCase):
     def test_infinite_timeout_keeps_polling(self):
         self.scenario(checks=[PENDING, GREEN])
         self.assertEqual(self.wait_ci(minutes="inf").returncode, 0)
-        self.assertEqual(self.queries(), ["checks", "checks"])
+        self.assertEqual(self.queries(), ["view", "view"])
 
     def test_sleep_is_capped_at_the_remaining_time(self):
         with mock.patch.object(cmd_wait_ci, "evaluar", return_value=(None, "pending")), \
@@ -218,21 +215,11 @@ class WaitCiTests(OrquestaTestCase):
         self.scenario()
         self.assertEqual(self.wait_ci(minutes="0").returncode, 2)
 
-    def test_checks_error_with_a_readable_pr_keeps_waiting(self):
-        self.fake("gh", """
-            if ARGV[1] == "view":
-                print(json.dumps({"headRefOid": "aaaa"}))
-            else:
-                with open(LOG, encoding="utf-8") as handle:
-                    seen = sum(json.loads(line)["argv"][1] == "checks" for line in handle)
-                if seen < 5:
-                    print("no checks reported", file=sys.stderr)
-                    sys.exit(1)
-                print(json.dumps([{"name": "build", "bucket": "pass", "link": ""}]))
-            """)
+    def test_readable_pr_waits_for_its_first_check(self):
+        self.scenario(checks=[[], [], [], [], [GREEN[0]]])
         result = self.wait_ci()
         self.assertEqual((result.returncode, result.stdout), (0, "Green: 1 checks\n"))
-        self.assertEqual(self.queries().count("checks"), 5)
+        self.assertEqual(self.queries(), ["view"] * 5)
 
     def test_persistent_gh_failure_exits_with_3_and_shows_its_message(self):
         self.fake("gh", """
@@ -242,7 +229,7 @@ class WaitCiTests(OrquestaTestCase):
         result = self.wait_ci()
         self.assertEqual(result.returncode, 3)
         self.assertIn("HTTP 401: Bad credentials", result.stderr)
-        self.assertEqual(self.queries(), ["checks", "view"] * 3)
+        self.assertEqual(self.queries(), ["view"] * 3)
 
     def test_missing_gh_exits_with_3(self):
         stderr = io.StringIO()
@@ -282,4 +269,4 @@ class WaitCiTests(OrquestaTestCase):
         self.scenario(checks=[GREEN])
         self.assertTrue((Path(self.bin) / "gh.cmd").is_file())
         self.assertEqual(self.wait_ci().returncode, 0)
-        self.assertEqual(self.queries(), ["checks"])
+        self.assertEqual(self.queries(), ["view"])

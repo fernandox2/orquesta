@@ -78,30 +78,8 @@ def ejecutar_gh(argumentos, timeout=30):
     except ValueError:
         detalle = resultado.stderr.strip() or resultado.stdout.strip()
         raise GhFalla(detalle or f"gh exited with code {resultado.returncode}") from None
-    if resultado.returncode and not (argumentos[:2] == ["pr", "checks"] and isinstance(contenido, list)
-                                     and resultado.returncode in (1, 8)):
+    if resultado.returncode:
         raise GhFalla(resultado.stderr.strip() or f"gh exited with code {resultado.returncode}")
-    return contenido
-
-
-def head_del_pr(pr):
-    contenido = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid"])
-    head = contenido.get("headRefOid") if isinstance(contenido, dict) else None
-    if not isinstance(head, str):
-        raise GhFalla("unexpected output from gh pr view")
-    return head
-
-
-def checks_del_pr(pr):
-    try:
-        contenido = ejecutar_gh(["pr", "checks", pr, "--json", "name,state,bucket,link"])
-    except GhFalla as error:
-        head_del_pr(pr)
-        if "no checks reported" in str(error).lower():
-            return []
-        raise
-    if not isinstance(contenido, list) or not all(isinstance(check, dict) for check in contenido):
-        raise GhFalla("unexpected output from gh pr checks")
     return contenido
 
 
@@ -231,13 +209,10 @@ def complete_rollup(raw, head, url):
 
 
 def evaluar(opciones):
-    if opciones["sha"] or opciones.get("diagnose"):
-        head, pr_url, checks = snapshot_checks(opciones["pr"])
-        if opciones["sha"] and not head.startswith(opciones["sha"]):
-            return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
-        opciones["snapshot"] = head, pr_url
-    else:
-        checks = checks_del_pr(opciones["pr"])
+    head, pr_url, checks = snapshot_checks(opciones["pr"])
+    if opciones["sha"] and not head.startswith(opciones["sha"]):
+        return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
+    opciones["snapshot"] = head, pr_url
     if not checks:
         return None, "PR has no checks yet"
     failures = [c for c in checks if c.get("bucket") in BUCKETS_FALLIDOS]
