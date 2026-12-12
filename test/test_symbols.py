@@ -672,3 +672,60 @@ class SymbolTests(OrquestaTestCase):
                 self.assertIn("from model import total", first.read_text())
                 subprocess.run([sys.executable, "-B", late.name], check=True, capture_output=True)
                 late.unlink()
+
+    def test_python_package_export_cannot_hide_an_existing_submodule(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        package = Path("pkg")
+        package.mkdir()
+        source = package / "__init__.py"
+        source.write_text("def total(): return 7\n")
+        (package / "amount.py").write_text("value = 13\n")
+        Path("consumer.py").write_text("from pkg import amount\nassert amount.value == 13\n")
+        args = ["rename", "pkg/__init__.py:1:5", "--to", "amount"]
+        preview = self.payload(*args)
+        self.assertIn("def amount()", preview["patch"])
+        self.assertTrue(preview["incomplete"])
+        refused = self.invoke(*args, "--apply")
+        self.assertIn("package initializer", refused.stderr)
+        self.assertIn("module or package", refused.stderr)
+        self.assertIn("consumer.py", refused.stderr)
+        self.assertEqual(source.read_text(), "def total(): return 7\n")
+        subprocess.run([sys.executable, "-B", "consumer.py"], check=True, capture_output=True)
+
+    def test_python_runner_hooks_and_test_module_definitions_remain_preview(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        test = Path("test_math.py")
+        test.write_text("import unittest\ndef total(): return 7\n"
+                        "class MathTests(unittest.TestCase):\n"
+                        "    def test_number(self): self.assertEqual(total(), 7)\n")
+        for destination in ("load_tests", "ordinary"):
+            args = ["rename", "test_math.py:2:5", "--to", destination]
+            self.assertTrue(self.payload(*args)["incomplete"])
+            self.assertIn("test module", self.invoke(*args, "--apply").stderr)
+        Path("maths.py").write_text("def total(): return 7\n")
+        test.write_text(test.read_text().replace("def total(): return 7", "from maths import total"))
+        self.assertTrue(self.payload("rename", "maths.py:1:5", "--to", "load_tests")["incomplete"])
+        self.payload("rename", "maths.py:1:5", "--to", "subtotal", "--apply")
+        self.assertIn("from maths import subtotal", test.read_text())
+        subprocess.run([sys.executable, "-B", "-m", "unittest", test.name], check=True, capture_output=True)
+
+    def test_typescript_escaped_identifier_cannot_capture_renamed_calls(self):
+        self.require_typescript()
+        target = Path("model.mts")
+        target.write_text("export function total() { return 7; }\n")
+        consumer = Path("consumer.mts")
+        consumer.write_text('import {total} from "./model.mts";\nfunction compute() {\n'
+                            + r'  const pr\u0069ce = () => 13;' + '\n  return total();\n}\n'
+                            'if (compute() !== 7) throw Error("incorrect binding");\n')
+        args = ["rename", "model.mts:1:17", "--to", "price"]
+        preview = self.payload(*args)
+        self.assertIn("return price()", preview["patch"])
+        self.assertTrue(preview["incomplete"])
+        refusal = self.invoke(*args, "--apply")
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn("escaped identifier", refusal.stderr)
+        self.assertIn("already resolves to a binding", refusal.stderr)
+        self.assertIn("function total()", target.read_text())
+        subprocess.run(["node", consumer.name], check=True, capture_output=True)

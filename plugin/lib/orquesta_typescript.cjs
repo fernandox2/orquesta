@@ -169,6 +169,7 @@ function analyze(input) {
     const dynamicNames = new Set(["eval", "Function", "Reflect", "Proxy", "require", "globalThis", "global", "window", "constructor"]);
     const codeModules = new Set(["vm", "node:vm", "module", "node:module", "worker_threads", "node:worker_threads"]);
     const uses = new Set(editStarts.keys());
+    const meaning = ts.SymbolFlags.Value | ts.SymbolFlags.Type | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
     if (lexicalKind === "function") {
       // Aliased imports retain their local names but still observe the renamed function.
       for (const group of service.findReferences(target, offset) || []) {
@@ -201,6 +202,7 @@ function analyze(input) {
     for (const file of program.getSourceFiles()) {
       if (!editable.has(key(file.fileName)) ||
           (!input.to && !file.text.includes(name) && !file.text.includes("[") && !file.text.includes("Reflect"))) continue;
+      const mayHaveEscapes = file.text.includes("\\u");
       function visit(node) {
         if (input.to && ts.isStringLiteralLike(node)) {
           if (node.parent.moduleSpecifier === node) {
@@ -210,10 +212,19 @@ function analyze(input) {
           }
         }
         if (input.to && ts.isIdentifier(node)) {
+          if (mayHaveEscapes && node.getText(file).includes("\\u")) {
+            applyWarnings.add("An escaped identifier requires manual verification of its TypeScript binding.");
+          }
           if (dynamicNames.has(node.text)) {
             applyWarnings.add("Dynamic JavaScript execution or namespace lookup requires manual review.");
           }
           if (uses.has(spanKey(file.fileName, node.getStart()))) {
+            // The scanner decodes Unicode escapes before scope lookup. An
+            // existing binding can capture the new name without any type error.
+            const bound = checker.resolveName
+              ? checker.resolveName(input.to, node, meaning, false)
+              : checker.getSymbolsInScope(node, meaning).find(symbol => symbol.getName() === input.to);
+            if (bound) applyWarnings.add("The proposed name already resolves to a binding in a reference scope.");
             const parent = node.parent;
             const isTag = (ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent) ||
               ts.isJsxClosingElement(parent)) && parent.tagName === node;

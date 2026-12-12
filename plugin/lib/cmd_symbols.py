@@ -154,7 +154,11 @@ def rope_report(root, request):
                 continue
             rows = {ref["line"] for ref in by_file.get(path, [])}
             if name:
+                if rows and Path(path).name == "__init__.py":
+                    warnings.append(f"A package initializer in {path} may export or shadow Python submodules.")
                 if definition and definition.resource and definition.resource.path == path:
+                    if is_test(path) or Path(path).name.startswith("test") or Path(path).name == "conftest.py":
+                        warnings.append(f"Definitions in a test module ({path}) may be discovered as runner hooks.")
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
@@ -188,6 +192,9 @@ def rope_report(root, request):
                     tokens = tokenize.generate_tokens(io.StringIO(text).readline)
                     if any(t.type == tokenize.NAME and unicodedata.normalize("NFKC", t.string) == name for t in tokens):
                         other_bindings.append(path)
+        if other_bindings:
+            warnings.append("The destination identifier already occurs outside the edited files in " + ", ".join(other_bindings)
+                            + "; existing Python consumers need manual review.")
         if name and (not direct_function or any(not ordinary_python_name(n) for n in (symbol, name))):
             warnings.append("Automatic Python rename requires an ordinary undecorated module-level function; "
                             "classes, members, parameters and convention-based names require manual review.")
@@ -261,7 +268,9 @@ def is_test(path):
 
 
 def ordinary_python_name(name):
-    return (bool(re.fullmatch(r"[a-z][A-Za-z0-9_]*", name)) and name not in vars(builtins)
+    runner_hooks = {"load_tests", "setup", "teardown", "setUp", "tearDown", "setUpClass", "tearDownClass",
+                    "setUpModule", "tearDownModule", "asyncSetUp", "asyncTearDown"}
+    return (bool(re.fullmatch(r"[a-z][A-Za-z0-9_]*", name)) and name not in vars(builtins) and name not in runner_hooks
             and not name.startswith(("test_", "pytest_", "setup_", "teardown_")))
 
 
@@ -675,7 +684,7 @@ def analyze(command, args):
     by_file = grouped(refs)
     scope = "Static references in Git-visible project sources. Test files are direct references only."
     if command == "rename":
-        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports." if python else
+        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Package exports, test definitions and runner hooks require manual review." if python else
                   " Apply covers ordinary module functions and primitive constants, with static named imports or reexports.")
         scope += " Generated files, external callers and runtime registrations require separate review."
     report.update(references=refs, tests=sorted(p for p in by_file if is_test(p)), scope=scope, status="analyzed")
@@ -683,6 +692,12 @@ def analyze(command, args):
         return report
     if new_name == symbol:
         raise policy.WorkflowError("The new name is identical to the current symbol.")
+    if python:
+        namespace_paths = [p for p in paths if new_name in
+                           {unicodedata.normalize("NFKC", part) for part in Path(p).with_suffix("").parts}]
+        if namespace_paths:
+            report["incomplete"] = True
+            report["warnings"].append("The destination is also a Python module or package name in " + ", ".join(namespace_paths))
     patches = []
     edits = []
     old_literal = re.compile(r"""(["'`])""" + re.escape(symbol) + r"\1")
