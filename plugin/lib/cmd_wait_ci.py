@@ -214,7 +214,14 @@ def actions_attempts(items, job_ids, url, head, run):
             # Only the full history can confirm membership, even without run_attempt.
             history = jobs_for_run(parsed.hostname, repo, run, head, "all")
             if active.keys() <= observed.keys() and len(observed) == len(items) and retired_jobs_confirmed(active, observed, history):
-                return [item for key, item in observed.items() if key in active]
+                current = [{**item, "attempt_evidence": "history"} for key, item in observed.items() if key in active]
+                # An older execution of the same job cannot become a new failure for this SHA.
+                if active.keys() != history.keys():
+                    earliest = {name: min(history[key] for key in group) for name, group in jobs_by_name(active).items()}
+                    retired = [job_id for (name, job_id), attempt in history.items() if attempt < earliest.get(name, 0)]
+                    if retired:
+                        current[0]["retired_job_ids"] = sorted(retired)
+                return current
         if active:
             reason = "The PR rollup and Actions disagree about the current attempt"
     except GhFalla as error:
@@ -244,7 +251,10 @@ def actions_attempts(items, job_ids, url, head, run):
         else:
             confirmed = retired_jobs_confirmed(active_names[name], observed_names[name], historical_names.get(name, {}))
         if confirmed:
-            unresolved.append(item)
+            source = "rollup" if active is None else "latest"
+            if history is not None:
+                source = "history"
+            unresolved.append({**item, "attempt_evidence": source})
         elif bucket == "pending":
             # Wait for this job, but do not use it as proof of a rerun.
             unresolved.append({**item, "attempt_unconfirmed": True})

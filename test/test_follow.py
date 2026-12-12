@@ -438,6 +438,134 @@ class FollowTests(OrquestaTestCase):
                     self.assertIn(link, {check["link"] for check in cached["checks"]})
                 self.assertEqual(cached["checks_complete"], expected == "goal-met" or history_access == "complete")
 
+    def reconcile_during_poll(self, goal, foreground, behind):
+        """Commit a competing foreground observation between the first read and its retry."""
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        self.set_state(observation(status="IN_PROGRESS", reviewDecision="REVIEW_REQUIRED"))
+        self.cli("follow", "7", "--until", goal, "--once")
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET monitor=1,owner='worker',expires=0")
+        with self.patched_environ():
+            self.set_state(foreground)
+            saved = cmd_follow.observe(URL, goal == "approval")
+            self.set_state(behind)
+            arriving = cmd_follow.observe(URL, goal == "approval")
+        readings = []
+
+        def observe(*args, **kwargs):
+            if not readings:
+                with mock.patch.object(cmd_follow, "observe", return_value=saved):
+                    result = cmd_follow.run("resume", cmd_follow.parse("resume", ["7"]))
+                    self.assertFalse(result["monitoring"])
+            readings.append(None)
+            return arriving
+
+        def stop(_):
+            with closing(cmd_follow.connect(dbfile)) as db:
+                db.execute("UPDATE follows SET monitor=0")
+        with mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow, "observe", side_effect=observe), worker_sleep(stop):
+            cmd_follow.worker(dbfile, URL, "worker")
+        self.assertEqual(len(readings), 2)
+        self.set_state("offline")
+        cached = self.cli("resume", "7", code=3)
+        self.assertFalse(cached["fresh"])
+        return cached
+
+    def test_retired_actions_failure_cannot_displace_confirmed_same_head_result(self):
+        self.install_actions_feed()
+        base = "https://github.com/example/project/actions/runs/42/job/"
+        def job(ident, attempt):
+            return dict(name="unit", id=ident, run_id=42, run_attempt=attempt, head_sha=ONE)
+        def check(ident, state):
+            return dict(name="unit", status="COMPLETED", conclusion=state, detailsUrl=base + str(ident))
+        old, active, rerun = job(188, 1), job(102, 2), job(76, 3)
+        green = observation(statusCheckRollup=[check(188, "FAILURE"), check(102, "SUCCESS")],
+                            latest_jobs=[active], all_jobs=[old, active])
+        for visible, latest, all_jobs, expected in [
+                (188, "forbidden", [], "goal-met"), (188, [old], "forbidden", "goal-met"),
+                (188, [old], [old], "goal-met"), (76, "forbidden", [], "goal-met"), (76, [rerun], "forbidden", "failed"),
+                (76, [rerun], [old, active, rerun], "failed")]:
+            with self.subTest(visible=visible, latest=latest, all=all_jobs):
+                behind = observation(statusCheckRollup=[check(visible, "FAILURE")], latest_jobs=latest, all_jobs=all_jobs)
+                cached = self.reconcile_during_poll("checks", green, behind)
+                self.assertEqual(cached["decision"], expected)
+                if expected == "goal-met":
+                    self.assertEqual([c["link"] for c in cached["checks"]], [base + "102"])
+                else:
+                    self.assertEqual([c["link"] for c in cached["checks"] if c["state"] == "FAILURE"], [base + "76"])
+        # The new review survives even though the same snapshot repeats a retired failure.
+        (self.repo / ".git" / "orquesta" / "follow.sqlite3").unlink()
+        approved = observation(statusCheckRollup=green["statusCheckRollup"], latest_jobs=[active], all_jobs=[old, active],
+                               review_rows=[review("approval")])
+        changed = observation(statusCheckRollup=[check(188, "FAILURE")], latest_jobs="forbidden",
+                              review_rows=[review("approval"), review("change", state="CHANGES_REQUESTED", second=2)])
+        mixed = self.reconcile_during_poll("approval", approved, changed)
+        self.assertEqual(mixed["decision"], "changes-requested")
+        self.assertTrue(mixed["reviews_complete"])
+        self.assertFalse(mixed["checks_complete"])
+        self.assertFalse(any(c["state"] == "FAILURE" for c in mixed["checks"]))
+        # Start a separate history for the foreground-only recovery scenario.
+        (self.repo / ".git" / "orquesta" / "follow.sqlite3").unlink()
+        self.set_state(green)
+        last_good = self.cli("follow", "7", "--once")
+        self.set_state(observation(statusCheckRollup=[check(188, "FAILURE")], latest_jobs="forbidden"))
+        retained = self.cli("resume", "7", code=3)
+        self.assertEqual((retained["fresh"], retained["decision"], retained["observed_at"]),
+                         (False, "goal-met", last_good["observed_at"]))
+        result = self.run_orquesta("wait-ci", "7", "--max-minutes", "0", cwd=self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(base + "188", result.stdout)
+
+    def test_resume_preserves_newer_verified_head_against_an_older_replica(self):
+        self.set_state(observation(TWO, updatedAt="2026-12-12T09:04:00Z"))
+        good = self.cli("follow", "7", "--once")
+        self.set_state(observation(ONE, updatedAt="2026-12-12T09:02:00Z", status="FAILURE"))
+        cached = self.cli("resume", code=3)
+        self.assertEqual((cached["sha"], cached["fresh"], cached["observed_at"]), (TWO, False, good["observed_at"]))
+        self.assertIn("older PR update", cached["error"])
+
+    def test_concurrent_confirmed_review_and_pr_changes_in_both_directions(self):
+        self.install_actions_feed()
+        yes = review("yes")
+        nope = review("no", state="CHANGES_REQUESTED", second=2)
+        dismiss = review("dismiss", state="DISMISSED", second=3)
+        restored = review("again", second=4)
+        saved = observation(review_rows=[yes])
+        for goal, foreground, arriving, expected in [
+                ("approval", saved, observation(review_rows=[yes, nope]), "changes-requested"),
+                ("approval", saved, observation(review_rows=[yes, dismiss]), "waiting-approval"),
+                ("checks", observation(reviewDecision="CHANGES_REQUESTED"), observation(), "goal-met"),
+                ("approval", saved, observation(reviewDecision="REVIEW_REQUIRED"), "waiting-approval"),
+                ("checks", observation(), observation(mergeStateStatus="DIRTY"), "conflict"),
+                ("checks", observation(mergeStateStatus="DIRTY"), observation(), "goal-met"),
+                ("checks", observation(mergeStateStatus="DIRTY", updatedAt="2026-12-12T09:04:00Z"),
+                 observation(updatedAt="2026-12-12T09:02:00Z"), "conflict"),
+                ("checks", observation(), observation(isDraft=True), "draft"),
+                ("checks", observation(isDraft=True), observation(), "goal-met"),
+                ("approval", observation(review_rows=[yes, nope, restored]), observation(review_rows=[yes, nope]), "goal-met")]:
+            with self.subTest(goal=goal, expected=expected, foreground=foreground["reviewDecision"]):
+                cached = self.reconcile_during_poll(goal, foreground, arriving)
+                self.assertEqual(cached["decision"], expected)
+
+    def test_unreadable_review_history_keeps_new_head_and_checks(self):
+        self.install_actions_feed()
+        for state, expected in (("FAILURE", "failed"), ("SUCCESS", "waiting-approval")):
+            with self.subTest(state=state):
+                self.set_state(observation(review_rows=[review("yes")]))
+                self.assertEqual(self.cli("follow", "7", "--until", "approval", "--once")["decision"], "goal-met")
+                restricted = observation(TWO, status=state, reviewDecision="APPROVED", pages="forbidden")
+                self.set_state(restricted)
+                current = self.cli("resume", "7")
+                self.assertEqual((current["fresh"], current["sha"], current["decision"]), (True, TWO, expected))
+                self.assertTrue(current["checks_complete"])
+                self.assertFalse(current["reviews_complete"])
+                self.assertNotIn("head_review", current)
+                self.assertIn("403", current["reviews_error"])
+                self.assertTrue(cmd_follow.unreadable_evidence(current))
+                cached = self.reconcile_during_poll("approval", observation(review_rows=[review("yes")]), restricted)
+                self.assertEqual((cached["sha"], cached["decision"], cached["reviews_complete"]), (TWO, expected, False))
+
     def test_session_with_working_credentials_replaces_the_failed_worker(self):
         self.set_state(observation(status="IN_PROGRESS"))
         self.cli("follow", "7", "--once")
@@ -546,9 +674,10 @@ class FollowTests(OrquestaTestCase):
                       [review_page(ONE, "APPROVED", [review("a")])], []):
             with self.subTest(pages=len(pages)):
                 self.set_state(observation(pages=pages))
-                stale = self.cli("resume", code=3)
-                self.assertFalse(stale["fresh"])
-                self.assertEqual(stale["decision"], "waiting-approval")
+                partial = self.cli("resume")
+                self.assertTrue(partial["fresh"] and partial["checks_complete"])
+                self.assertFalse(partial["reviews_complete"])
+                self.assertEqual(partial["decision"], "waiting-approval")
 
     def test_approval_lookup_is_only_needed_while_waiting_for_human_review(self):
         self.set_state(observation(pages=[]))
@@ -659,6 +788,9 @@ class FollowTests(OrquestaTestCase):
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps(data))
             elif ARGV[:2] == ["api", "graphql"] and "number=7" in ARGV:
+                if data["pages"] == "forbidden":
+                    print("HTTP 403: review history is unavailable", file=sys.stderr)
+                    sys.exit(1)
                 print(json.dumps(data["pages"]))
             elif ARGV[0] == "api" and any("/jobs?filter=" in arg for arg in ARGV):
                 key = "all_jobs" if any("filter=all" in arg for arg in ARGV) else "latest_jobs"
@@ -763,10 +895,11 @@ class FollowTests(OrquestaTestCase):
                 self.assertEqual(result["decision"], "goal-met" if attempt == 2 else "waiting-checks")
                 self.assertEqual(wait("0").returncode, 0 if attempt == 2 else 2)
         # A job current in both APIs still has a definite result when a different job hasn't reached the rollup.
+        independent = job("unit", 25, 1)
         for sibling in (job("lint", 30, 1), third):
             with self.subTest(unpublished_sibling=sibling["run_attempt"]):
-                row = check(first, "FAILURE")
-                self.set_state(observation(statusCheckRollup=[row], latest_jobs=[first, sibling], all_jobs=[first, sibling]))
+                row = check(independent, "FAILURE")
+                self.set_state(observation(statusCheckRollup=[row], latest_jobs=[independent, sibling], all_jobs=[independent, sibling]))
                 result = self.cli("resume")
                 self.assertEqual((result["decision"], result["checks_complete"]), ("failed", False))
                 failure = wait("1")
@@ -780,6 +913,8 @@ class FollowTests(OrquestaTestCase):
                     result = self.cli("follow", "7", "--once")
                     self.assertEqual(result["decision"], outcome)
                     self.assertEqual(wait("0").returncode, {"waiting-checks": 2, "failed": 1, "goal-met": 0}[outcome])
+        # These fresh IDs have no previously witnessed retirement at this head.
+        first, second, third = job("unit", 40, 1), job("unit", 50, 2), job("lint", 60, 3)
         # A competing result of the same name prevents attributing the failure to the current attempt.
         for repeat, expected in ((False, 1), (True, 3)):
             with self.subTest(competing_name=repeat):

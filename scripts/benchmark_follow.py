@@ -28,7 +28,7 @@ def view(case, value):
         checks.append({"name": name, "workflowName": "CI", "status": state if pending else "COMPLETED",
                        "conclusion": "" if pending else state, "detailsUrl": ""})
     return {"number": case["pr"], "url": f"https://github.com/example/orquesta-pilot/pull/{case['pr']}",
-            "submittedReviews": value.get("submittedReviews", []),
+            "submittedReviews": value.get("submittedReviews", []), "updatedAt": "2026-01-01T00:00:00Z",
             "headRefOid": value["sha"], "state": value.get("state", "OPEN"),
             "isDraft": value.get("draft", False), "reviewDecision": value.get("review", ""),
             "mergeStateStatus": value.get("merge", "CLEAN"), "statusCheckRollup": checks}
