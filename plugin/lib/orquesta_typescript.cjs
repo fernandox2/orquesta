@@ -286,6 +286,28 @@ function analyze(input) {
       return (property.declarations || []).some(d => d.name && definitions.some(def =>
         def.fileName === d.getSourceFile().fileName && def.textSpan.start === d.name.getStart()));
     };
+    const renamedFiles = new Set(locations.map(loc => key(loc.fileName)));
+    function exposesModuleNamespace(node) {
+      // A star can put the entire module object behind any exported name. An
+      // import-equals reference can hand out the same object through CommonJS.
+      if (ts.isNamespaceImport(node) || ts.isExternalModuleReference(node) ||
+          ts.isExportDeclaration(node) && node.moduleSpecifier &&
+          (!node.exportClause || !ts.isNamedExports(node.exportClause))) return true;
+
+      const clause = ts.isImportClause(node);
+      if (!(clause || ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) || !node.name) return false;
+      const binding = checker.getSymbolAtLocation(node.name);
+      const resolved = binding?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(binding) : binding;
+      if (resolved?.declarations?.some(d => ts.isSourceFile(d) && renamedFiles.has(key(d.fileName)))) return true;
+
+      // In Node, an ES default import from CommonJS can receive module.exports
+      // even when TypeScript resolves it to an explicitly declared default.
+      if (!clause && (node.propertyName || node.name).text !== "default") return false;
+      const declaration = ts.findAncestor(node, parent => ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent));
+      if (!declaration?.moduleSpecifier) return false;
+      return checker.getSymbolAtLocation(declaration.moduleSpecifier)?.declarations?.some(d =>
+        ts.isSourceFile(d) && renamedFiles.has(key(d.fileName)) && d.impliedNodeFormat !== ts.ModuleKind.ESNext);
+    }
     const uncertainReferences = [];
     // c["get" + "Item"] is a runtime consumer even when findRenameLocations only sees the declaration.
     for (const file of program.getSourceFiles()) {
@@ -348,9 +370,11 @@ function analyze(input) {
             }
           }
         }
-        if (input.to && (ts.isWithStatement(node) || ts.isNamespaceImport(node) || node.kind === ts.SyntaxKind.ImportKeyword ||
-            ts.isExportDeclaration(node) && node.moduleSpecifier && !node.exportClause)) {
-          applyWarnings.add("Dynamic imports, wildcard namespaces and dynamic scopes require manual review.");
+        if (input.to && exposesModuleNamespace(node)) {
+          applyWarnings.add("A module namespace can expose renamed keys at runtime; inspect its consumers before applying.");
+        }
+        if (input.to && (ts.isWithStatement(node) || node.kind === ts.SyntaxKind.ImportKeyword)) {
+          applyWarnings.add("Dynamic imports and dynamic scopes require manual review.");
         }
         // Comments and unrelated, bound homonyms are harmless. A name on an any-typed
         // receiver cannot be linked to a declaration and may be an actual consumer.
