@@ -14,6 +14,7 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         if not library:
             self.skipTest("Set ORQUESTA_TEST_TYPESCRIPT to a local TypeScript package")
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
+        self.rename_fixture_checks(self.repo)
         (self.repo / ".gitignore").write_text("node_modules/\n")
         self.compiler = Path(shutil.copytree(library, self.repo / "node_modules/typescript")) / "bin/tsc"
 

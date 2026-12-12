@@ -17,6 +17,7 @@ class SymbolTests(OrquestaTestCase):
     def setUp(self):
         super().setUp()
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
+        self.rename_fixture_checks(self.repo)
         self.previous = Path.cwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, self.previous)
@@ -29,6 +30,15 @@ class SymbolTests(OrquestaTestCase):
         result = self.invoke(*args, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def apply_with_project_checks(self, args, check_id, *files):
+        tracked = [cmd_symbols.policy.POLICY_FILE, *files]
+        self.git("add", "--", *tracked, cwd=self.repo)
+        self.git("commit", "-m", "Configure project tests", "--", *tracked, cwd=self.repo)
+        result = self.payload(*args, "--apply")
+        self.assertEqual(result["verification"]["policy_source"], "base")
+        self.assertEqual([(check["id"], check["status"]) for check in result["verification"]["checks"]],
+                         [(check_id, "pass")])
 
     def test_worktree_guard_precedes_engine_and_leaves_sources_intact(self):
         file = self.repo / "f.ts"
@@ -658,16 +668,20 @@ class SymbolTests(OrquestaTestCase):
             with self.subTest(creating=creating):
                 if not creating:
                     late.write_text("# No references yet.\n")
-                called = []
-                def concurrent(_configuration):
-                    called.append(True)
-                    if len(called) == 2:  # The edited sources already carry their replacement inodes.
+                published = []
+                publish = cmd_symbols.publish_source
+                def concurrent(path, *args):
+                    publish(path, *args)
+                    published.append(path.name)
+                    if set(published) == {target.name, first.name}:
                         self.assertIn("def amount()", target.read_text())
+                        self.assertIn("from model import amount", first.read_text())
                         late.write_text("from model import total\nassert total() == 7\n")
                 args = mock.Mock(location=(target.name, 1, 5), to="amount", apply=True)
-                with mock.patch.object(cmd_symbols, "verify_configuration", side_effect=concurrent):
+                with mock.patch.object(cmd_symbols, "publish_source", side_effect=concurrent):
                     with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "sources changed"):
                         cmd_symbols.analyze("rename", args)
+                self.assertCountEqual(published, [target.name, first.name])
                 self.assertEqual(target.read_text(), "def total(): return 7\n")
                 self.assertIn("from model import total", first.read_text())
                 subprocess.run([sys.executable, "-B", late.name], check=True, capture_output=True)
@@ -938,7 +952,8 @@ class SymbolTests(OrquestaTestCase):
             self.skipTest("Rope unavailable")
         source, test, config = Path("pricing.py"), Path("test_pricing.py"), Path("ci/pytest.ini")
         source.write_text("def price(cents): return cents + 1\n")
-        test.write_text("from pricing import price\n\ndef checkValue(): assert price(5) == 6\n")
+        test.write_text("import unittest\nfrom pricing import price\n\ndef checkValue(): assert price(5) == 6\n"
+                        "\nclass PricingTests(unittest.TestCase):\n    def test_value(self): self.assertEqual(price(5), 6)\n")
         config.parent.mkdir()
         config.write_text("[pytest]\npython_functions = check*\n")
         policy_file = Path(cmd_symbols.policy.POLICY_FILE)
@@ -967,7 +982,8 @@ class SymbolTests(OrquestaTestCase):
         use(["python", "-m", "pytest", "-q", test.name])
         with mock.patch.dict(self.env, {"PYTEST_ADDOPTS": "-o python_functions=check*"}):
             self.assertIn("pytest collection", self.invoke(*args, "--apply").stderr)
-        self.payload(*args, "--apply")
+        use(["pytest", "-q", test.name] if pytest else ["python", "-m", "unittest", "discover", "-s", ".", "-p", test.name])
+        self.apply_with_project_checks(args, "tests", source.name, test.name)
         self.assertIn("from pricing import checkPrice", test.read_text())
 
     def test_new_nested_ignored_collection_inputs_abort_publication(self):
@@ -1002,9 +1018,11 @@ class SymbolTests(OrquestaTestCase):
             cmd_symbols.policy.write_json(local, {"version": 1, "checks": [
                 {"id": "ci", "paths": ["**"], "command": ["pytest", "-o", "python_functions=check*"]}]})
             return report
-        with mock.patch.object(cmd_symbols, "engine_report", side_effect=change_command):
+        with mock.patch.object(cmd_symbols, "engine_report", side_effect=change_command), \
+                mock.patch.object(cmd_symbols.policy, "run_check", wraps=cmd_symbols.policy.run_check) as runner:
             with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "pytest collection configuration changed"):
                 cmd_symbols.analyze("rename", mock.Mock(location=(source.name, 1, 5), to="checkPrice", apply=True))
+            runner.assert_not_called()
         self.assertIn("def price(", source.read_text())
 
     def test_sparse_linked_worktree_cannot_rename_without_its_tracked_caller(self):
@@ -1142,9 +1160,10 @@ class SymbolTests(OrquestaTestCase):
         self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
         command(["python", "-m", "pytest", "pricing.py::cases"])
         self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
-        Path("test_price.py").write_text("from pricing import cases\n\ndef test_value(): assert cases().countTestCases() == 0\n")
+        Path("test_price.py").write_text("import unittest\nfrom pricing import cases\n\nclass FactoryTests(unittest.TestCase):\n"
+                                         "    def test_value(self): self.assertEqual(cases().countTestCases(), 0)\n")
         command(["python", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"])
-        self.payload(*args, "--apply")
+        self.apply_with_project_checks(args, "python", source.name, "test_price.py")
         self.assertIn("from pricing import suiteFactory", Path("test_price.py").read_text())
 
     def test_declared_python_package_entry_points_survive_rename_preview(self):
@@ -1400,7 +1419,9 @@ class SymbolTests(OrquestaTestCase):
         guide.write_text("Example\n\n>>> import pricing\n>>> getattr(pricing, 'pr' + 'ice')()\n7\n")
         self.assertIn("doctest", self.invoke(*args, "--apply").stderr)
         guide.write_text("Example\n\n>>> 2 + 2\n4\n")
-        self.payload(*args, "--apply")
+        Path("test_pricing.py").write_text("import unittest\nfrom pricing import price\n\nclass PricingTests(unittest.TestCase):\n"
+                                          "    def test_value(self): self.assertEqual(price(), 7)\n")
+        self.apply_with_project_checks(args, "unit", "pricing.py", "test_pricing.py", "README.md")
 
     def test_compiler_parsed_jsonc_configuration_allows_a_direct_typescript_rename(self):
         self.require_typescript()

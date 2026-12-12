@@ -1,0 +1,224 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import textwrap
+
+from support import OrquestaTestCase
+
+import orquesta_policy as policy
+import orquesta_rename_verify as verification
+
+
+class RenameVerificationTests(OrquestaTestCase):
+    """Run the public CLI against native project tests and an untracked API contract."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = Path(self.git_repo(str(Path(self.tmp) / "project"), remote=False))
+        self.env["ORQUESTA_PYTHON"] = sys.executable
+        self.write(".gitignore", "node_modules/\n__pycache__/\n")
+
+    def write(self, name, contents):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(contents).lstrip("\n"), encoding="utf-8")
+
+    def rename(self, location, *flags, expected=0):
+        result = self.run_orquesta("rename", location, "--to", "quantity", "--json", *flags, cwd=self.repo)
+        self.assertEqual(result.returncode, expected, result.stderr or result.stdout)
+        self.assertTrue(result.stdout.strip(), result.stderr)
+        return json.loads(result.stdout)
+
+    def test_python_contract(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Install Rope in the test interpreter to exercise the Python engine")
+        self.write("model.py", "def total():\n    return 7\n")
+        self.write("test_contract.py", """
+            import ast
+            import hashlib
+            import pathlib
+            import subprocess
+            import unittest
+
+            class PublishedAPI(unittest.TestCase):
+                def test_contract(self):
+                    root = pathlib.Path.cwd()
+                    names = sorted(node.name for path in root.glob("*.py") if not path.name.startswith("test_")
+                                   for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef))
+                    digest = hashlib.sha256(",".join(names).encode()).hexdigest()
+                    self.assertEqual((root / "notes.txt").read_text().strip(), "working")
+                    self.assertEqual(subprocess.check_output(["git", "show", ":notes.txt"]).strip(), b"staged")
+                    (root / "check-was-here.log").write_text("project test ran")
+                    self.assertIn(digest, (root / "supported.txt").read_text().splitlines(), "published API contract")
+        """)
+        self.exercise("model.py", ":1:5", ["python", "-m", "unittest", "discover"], b"# worktree change\n")
+
+    def test_typescript_contract(self):
+        package = os.environ.get("ORQUESTA_TEST_TYPESCRIPT")
+        if not package or not shutil.which("node"):
+            self.skipTest("Set ORQUESTA_TEST_TYPESCRIPT to a local TypeScript package and install Node")
+        shutil.copytree(package, self.repo / "node_modules/typescript")
+        self.write("tsconfig.json", json.dumps({"compilerOptions": {
+            "module": "nodenext", "strict": True, "noEmit": True, "types": ["contract"]}}))
+        # This small installed typing package lets the compiler check the test's native Node imports.
+        self.write("node_modules/@types/contract/index.d.ts", """
+            declare module "node:fs" {
+                export function readFileSync(path: string, encoding: "utf8"): string;
+                export function writeFileSync(path: string, data: string): void;
+            }
+            declare module "node:crypto" {
+                export function createHash(algorithm: string): {
+                    update(value: string): { digest(encoding: "hex"): string }
+                };
+            }
+            declare module "node:child_process" {
+                export function execFileSync(name: string, args: string[], options: {encoding: "utf8"}): string;
+            }
+        """)
+        self.write("model.mts", "export function total() { return 7; }\n")
+        self.write("node_modules/contract-profile/version.txt", "1\n")
+        self.write("contract.test.mts", r"""
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { createHash } from "node:crypto";
+            import { execFileSync } from "node:child_process";
+            const version = "node_modules/contract-profile/version.txt";
+            if (readFileSync(version, "utf8").trim() !== "1") throw Error("project dependency");
+            if (readFileSync("notes.txt", "utf8").trim() !== "working") throw Error("working tree");
+            if (execFileSync("git", ["show", ":notes.txt"], {encoding: "utf8"}).trim() !== "staged") throw Error("index");
+            writeFileSync("check-was-here.log", "project test ran");
+            const source = readFileSync("model.mts", "utf8");
+            const names = Array.from(source.matchAll(/export function (\w+)/g), ([_, name]) => name).sort();
+            const hash = createHash("sha256").update(names.join(",")).digest("hex");
+            if (!readFileSync("supported.txt", "utf8").split(/\s+/).includes(hash)) throw Error("published API contract");
+        """)
+        self.exercise("model.mts", ":1:17", ["node", "--test", "contract.test.mts"], b"// worktree change\n")
+
+    def candidate_check(self, command, paths=("**",), timeout=10):
+        self.write("model.py", "def total(): return 7\n")
+        self.write(".orquesta.json", json.dumps({"version": 1, "checks": [
+            {"id": "project", "paths": list(paths), "command": command, "timeout": timeout}]}))
+        self.git("add", "--all", cwd=self.repo)
+        self.git("commit", "-qm", "Configure candidate verification", cwd=self.repo)
+        path = self.repo / "model.py"
+        before = path.read_bytes()
+        return [("model.py", before, before.replace(b"total", b"quantity"), path.stat().st_mode & 0o7777)]
+
+    def test_no_matching_check_cannot_verify_a_candidate(self):
+        edits = self.candidate_check(["git", "diff", "--check"], paths=["*.sql"])
+        with self.assertRaisesRegex(policy.WorkflowError, "No project check covers"):
+            verification.rehearse(self.repo, edits)
+
+    def test_every_edited_path_needs_check_coverage(self):
+        self.write("consumer.py", "from model import total\n")
+        edits = self.candidate_check(["git", "diff", "--check"], paths=["model.py"])
+        caller = self.repo / "consumer.py"
+        before = caller.read_bytes()
+        edits.append((caller.name, before, before.replace(b"total", b"quantity"), caller.stat().st_mode & 0o7777))
+        with self.assertRaisesRegex(policy.WorkflowError, "No project check covers consumer.py"):
+            verification.rehearse(self.repo, edits)
+
+    def test_unavailable_timed_out_and_empty_checks_fail(self):
+        for command, timeout, reason, code in (
+            (["orquesta-verification-missing-executable"], 10, "is missing", None),
+            ([sys.executable, "-c", "import time; time.sleep(30)"], 1, "timed out", None),
+            ([sys.executable, "-m", "unittest", "discover"], 10, "no tests ran", 0),
+        ):
+            with self.subTest(command=command):
+                edits = self.candidate_check(command, timeout=timeout)
+                with self.assertRaisesRegex(verification.CheckFailure, reason) as failure:
+                    verification.rehearse(self.repo, edits)
+                self.assertEqual([(c["id"], c["status"], c["exit_code"]) for c in failure.exception.checks],
+                                 [("project", "fail", code)])
+                self.assertEqual((self.repo / "model.py").read_bytes(), edits[0][1])
+
+    def test_input_or_index_change_invalidates_verified_candidate(self):
+        self.write("notes.txt", "before\n")
+        edits = self.candidate_check(["git", "diff", "--check", "--no-ext-diff"])
+        evidence, still_current = verification.rehearse(self.repo, edits)
+        self.assertEqual(evidence["status"], "pass")
+        still_current()
+        self.write("notes.txt", "after\n")
+        with self.assertRaisesRegex(policy.WorkflowError, "inputs changed"):
+            still_current()
+        # Stage the change, then restore the exact working bytes seen by the check.
+        self.git("add", "notes.txt", cwd=self.repo)
+        self.write("notes.txt", "before\n")
+        with self.assertRaisesRegex(policy.WorkflowError, "inputs changed"):
+            still_current()
+        self.assertEqual(self.git("show", ":notes.txt", cwd=self.repo), "after")
+
+    def test_ignored_pytest_configuration_controls_candidate_collection(self):
+        if not shutil.which("pytest"):
+            self.skipTest("Install pytest to exercise its actual collection configuration")
+        self.write(".gitignore", "pytest.ini\n.pytest_cache/\n__pycache__/\n")
+        self.write("contract_case.py", "from model import quantity\ndef test_api(): assert quantity() == 7\n")
+        edits = self.candidate_check(["pytest", "-q"])
+        self.write("pytest.ini", "[pytest]\npython_files = contract_case.py\n")
+        config = self.repo / "pytest.ini"
+        self.assertEqual(self.git("check-ignore", "pytest.ini", cwd=self.repo), "pytest.ini")
+        with self.assertRaises(verification.CheckFailure) as without_config:
+            verification.rehearse(self.repo, edits)
+        self.assertEqual(without_config.exception.checks[0]["exit_code"], 5)
+        digest = hashlib.sha256(config.read_bytes()).hexdigest()
+        result, still_current = verification.rehearse(self.repo, edits, {str(config): digest})
+        self.assertEqual(result["checks"][0]["status"], "pass")
+        still_current()
+        self.write("pytest.ini", "[pytest]\n")
+        with self.assertRaisesRegex(policy.WorkflowError, "inputs changed"):
+            still_current()
+
+    def exercise(self, source, position, command, edit):
+        self.write("notes.txt", "committed\n")
+        self.write(".orquesta.json", json.dumps({"version": 1, "checks": [
+            {"id": "api-contract", "paths": ["**"], "command": command}]}))
+        self.git("add", "--all", cwd=self.repo)
+        self.git("commit", "-qm", "Configure API contract check", cwd=self.repo)
+        self.write("notes.txt", "staged\n")
+        self.git("add", "notes.txt", cwd=self.repo)
+        self.write("notes.txt", "working\n")
+        path = self.repo / source
+        before = path.read_bytes() + edit
+        path.write_bytes(before)
+        initial_index = self.git("write-tree", cwd=self.repo)
+        head = self.git("rev-parse", "HEAD", cwd=self.repo)
+        old, new = [hashlib.sha256(name.encode()).hexdigest() for name in ("total", "quantity")]
+        self.write("supported.txt", old + "\n")
+        marker = self.repo / "check-was-here.log"
+        location = source + position
+        # Establish that the old API, staged index, working files and dependency fixture satisfy the real command.
+        baseline = subprocess.run(command if command[0] != "python" else [sys.executable, *command[1:]],
+                                  cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+        marker.unlink()
+
+        preview = self.rename(location)
+        self.assertEqual(preview["status"], "preview")
+        self.assertFalse(preview.get("incomplete"), preview.get("warnings"))
+        self.assertNotIn("verification", preview)
+        for flag in ("--check", "--apply"):
+            with self.subTest(flag=flag, allowed=False):
+                rejected = self.rename(location, flag, expected=1)
+                self.assertEqual((rejected["status"], rejected["verification"]["status"]), ("preview", "fail"))
+                self.assertIn("quantity", rejected["patch"])
+                self.assertIn("api-contract", json.dumps(rejected["verification"]))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(marker.exists())
+        self.write("supported.txt", old + "\n" + new + "\n")
+        for flag, status in (("--check", "preview"), ("--apply", "applied")):
+            with self.subTest(flag=flag, allowed=True):
+                accepted = self.rename(location, flag)
+                self.assertEqual(accepted["status"], status)
+                verified = accepted["verification"]
+                self.assertEqual((verified["status"], verified["head"]), ("pass", head))
+                self.assertEqual([(c["id"], c["status"]) for c in verified["checks"]], [("api-contract", "pass")])
+                expected = before if flag == "--check" else before.replace(b"total", b"quantity")
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.git("write-tree", cwd=self.repo), initial_index)
+                self.assertEqual((self.repo / "notes.txt").read_text(), "working\n")
+                self.assertEqual((self.repo / "supported.txt").read_text(), old + "\n" + new + "\n")

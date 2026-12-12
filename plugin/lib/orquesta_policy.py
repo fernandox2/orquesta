@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -338,18 +339,20 @@ def selected(entries_, paths, risk):
     ]
 
 
-def run_check(root, entry, deadline=None, include_stderr=False):
+def run_check(root, entry, deadline=None, include_stderr=False, environment=None):
     cwd = (root / entry.get("cwd", ".")).resolve()
     start = time.monotonic()
     if cwd != root and root not in cwd.parents:
         return None, "working directory is outside the repository", 0
     program, *args = entry["command"]
-    if program in ("python", "python3"):
-        executable = which(program) or sys.executable
-    elif Path(program).parent != Path(".") or program.startswith(("./", ".\\")):
+    if Path(program).parent != Path(".") or program.startswith(("./", ".\\")):
         executable = str(cwd / program)
+    elif environment is not None:
+        executable = shutil.which(program, path=environment["PATH"])
     else:
         executable = which(program)
+        if not executable and program in ("python", "python3"):
+            executable = sys.executable
     if not executable:
         return None, f"{program} is missing", 0
     timeout = entry.get("timeout", 300)
@@ -359,7 +362,7 @@ def run_check(root, entry, deadline=None, include_stderr=False):
             return None, "task budget exhausted", 0
     try:
         result = subprocess.run(
-            [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+            [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, env=environment,
             timeout=timeout, encoding="utf-8", errors="replace",
         )
         output = (result.stdout + "\n" + result.stderr) if include_stderr or result.returncode else result.stdout

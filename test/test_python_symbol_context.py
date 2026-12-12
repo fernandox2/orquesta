@@ -15,6 +15,7 @@ class PythonSymbolContextTests(OrquestaTestCase):
     def setUp(self):
         super().setUp()
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
+        self.rename_fixture_checks(self.repo)
         self.model = self.repo / "pricing.py"
         self.model.write_text("def price(): return 7\ncurrency = 'CLP'\n")
         (self.repo / ".gitignore").write_text("__pycache__/\n.venv/\n")
@@ -428,3 +429,69 @@ class PythonSymbolContextTests(OrquestaTestCase):
                     content = cmd_symbols.markdown_python_examples(source, None)
                 self.assertTrue(cmd_symbols.python_code_uses_names(content, re.compile(r"\b(price|subtotal)\b"),
                                                                   cmd_symbols.PythonRenameScope(["pricing.py"]), declared=True))
+
+    def test_observing_a_callable_that_contains_an_edited_binding_needs_preview(self):
+        caller, reader = self.repo / "consumer.py", self.repo / "reader.py"
+        base = "from pricing import price\ndef render(): return price()\n"
+        for body in ("assert render.__code__.co_names[0].startswith('pr')\n",
+                     "alias = render\nassert alias.__code__.co_names[0].startswith('pr')\n",
+                     "def names(fn): return fn.__code__.co_names\nassert names(render)[0].startswith('pr')\n",
+                     "from dis import get_instructions\nassert any(str(i.argval).startswith('pr') for i in get_instructions(render))\n"):
+            with self.subTest(body=body):
+                caller.write_text(base + body)
+                self.assertEqual(self.execute(caller.name).returncode, 0)
+                blocked = self.rename("--apply")
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+                self.assertIn(caller.name, blocked.stderr)
+        caller.write_text(base)
+        reader.write_text("from consumer import render as show\nassert show.__code__.co_names[0].startswith('pr')\n")
+        self.assertEqual(self.execute(reader.name).returncode, 0)
+        blocked = self.rename("--apply")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn(reader.name, blocked.stderr)
+        (self.repo / "bridge.py").write_text("from consumer import render as viewer\n")
+        for source in ("from bridge import viewer as preview\n", "import bridge\n"):
+            reader.write_text(source + "from dis import get_instructions\n"
+                              f"assert any(str(i.argval).startswith('pr') for i in get_instructions({'preview' if ' as ' in source else 'bridge.viewer'}))\n")
+            self.assertEqual(self.execute(reader.name).returncode, 0)
+            blocked = self.rename("--apply")
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+            self.assertIn(reader.name, blocked.stderr)
+        reader.write_text("from consumer import render\nassert render() == 7\n")
+        self.guide.write_text("```python\nfrom bridge import viewer as check\nfrom dis import get_instructions\n"
+                              "assert any(str(i.argval).startswith('pr') for i in get_instructions(check))\n```\n")
+        self.assertEqual(self.execute("-c", self.guide.read_text().split("```")[1].split("\n", 1)[1]).returncode, 0)
+        blocked = self.rename("--apply")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn(self.guide.name, blocked.stderr)
+        self.guide.unlink()
+        caller.write_text("import pricing\nfrom dis import get_instructions\ndef render(): return pricing.price()\n"
+                          "assert any(str(i.argval).startswith('pr') for i in get_instructions(globals()['render']))\n")
+        self.assertEqual(self.execute(caller.name).returncode, 0)
+        blocked = self.rename("--apply")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn(caller.name, blocked.stderr)
+        caller.write_text(base + "def noise(): return 2\nassert noise.__code__.co_names == ()\n")
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.execute(reader.name).returncode, 0)
+
+    def test_literal_exception_only_formatting_cannot_observe_the_renamed_code(self):
+        caller, reporter = self.repo / "consumer.py", self.repo / "reporter.py"
+        caller.write_text("from pricing import price\nassert price() == 7\n")
+        for used, imported, name in ((False, "from traceback import format_exception_only as describe", "describe"),
+                                     (True, "from traceback import format_exception_only as describe", "describe"),
+                                     (True, "import traceback as tb", "tb.format_exception_only")):
+            with self.subTest(used=used, imported=imported):
+                reporter.write_text(imported + f"\ndef message(): return {name}(ValueError, ValueError('literal error'))\n")
+                caller.write_text("from pricing import price\nassert price() == 7\n"
+                                  + ("from reporter import message\nassert message() == ['ValueError: literal error\\n']\n" if used else ""))
+                self.assertEqual(self.execute(caller.name).returncode, 0)
+                preview = self.rename("--json")
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertFalse(json.loads(preview.stdout)["incomplete"], preview.stdout)
+        reporter.write_text("from traceback import format_exception_only as format_error\n"
+                            "def message():\n    error = ValueError('literal error')\n    return format_error(type(error), error)\n")
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.execute(caller.name).returncode, 0)

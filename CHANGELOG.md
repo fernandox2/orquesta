@@ -6,7 +6,7 @@ Releases follow [semver](https://semver.org/). The team receives releases from t
 
 - Required checks must finish successfully before a reviewer starts. Projects can opt into focused Vitest, pytest or unittest diagnostics during retries.
 - `wait-ci --diagnose` identifies a failed GitHub Actions job on the observed head. `tasks` requires a successful check to display green.
-- `impact` reports symbol references using the project's TypeScript service or Rope. `rename` previews a patch before explicit application.
+- `impact` reports symbol references using the project's TypeScript service or Rope. `rename --check` runs project checks on the patch in a private checkout. `rename --apply` repeats those checks before changing the task worktree.
 - The opt-in `review --incremental` and `run --incremental-review` pilot carries checked claims and their evidence forward. `review --full` requests a fresh full review. The paired benchmark covers Python and TypeScript on both providers.
 - `follow` and `resume` share PR status and changes across worktrees and providers and monitor GitHub without a model.
 

@@ -25,11 +25,13 @@ import tempfile
 import textwrap
 import tokenize
 import unicodedata
+from bisect import bisect_left
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
 import orquesta_policy as policy
+import orquesta_rename_verify
 from orquesta_workflow import guard_worktree
 
 JS_EXTENSIONS = {".ts", ".tsx", ".cts", ".mts", ".js", ".jsx", ".mjs", ".cjs"}
@@ -111,9 +113,10 @@ def module_names(paths):
 
 
 class PythonRenameScope:
-    def __init__(self, paths, primitives=None):
+    def __init__(self, paths, primitives=None, callables=None):
         self.names = module_names(paths)
         self.primitives = primitives or {}
+        self.callables = callables or {}
 
 
 def static_expression(expr, values, functions):
@@ -547,12 +550,45 @@ def named_example_depends(tree, scope, output_lines):
     return False
 
 
+def exported_callable_escapes(nodes, exports):
+    if not exports:
+        return False
+    called = {node.func for node in nodes if isinstance(node, ast.Call)}
+    members, modules = set(), {}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom):
+            changed = exports.get(node.module, ())
+            members.update(alias.asname or alias.name for alias in node.names if alias.name in changed)
+            if changed and any(alias.name == "*" for alias in node.names):
+                return True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                prefix = alias.name.split(".")[0]
+                modules.setdefault(alias.asname or prefix, set()).add(alias.name if alias.asname else prefix)
+    for node in nodes:
+        if node in called:
+            continue
+        if isinstance(node, ast.Name) and node.id in members and isinstance(node.ctx, ast.Load):
+            return True
+        if isinstance(node, ast.Attribute):
+            receiver, path = node.value, []
+            while isinstance(receiver, ast.Attribute):
+                path.append(receiver.attr)
+                receiver = receiver.value
+            if isinstance(receiver, ast.Name) and receiver.id in modules:
+                for module in modules[receiver.id]:
+                    origin = ".".join([module, *reversed(path)])
+                    if node.attr in exports.get(origin, ()):
+                        return True
+    return False
+
+
 def python_examples_use_names(tree, names, scope, collected=False, script=False, named_output=False):
     modules = scope.names
     # Aliases and globals survive across prompts in the same document.
     nodes = list(ast.walk(tree))
     related, escaped = python_namespace_use(nodes, scope, implicit=True)
-    if escaped or related and observes_python_frames(nodes):
+    if escaped or exported_callable_escapes(nodes, scope.callables) or related and observes_python_frames(nodes):
         return True
     if related and named_output and named_example_depends(tree, scope, named_output):
         return True
@@ -1112,7 +1148,9 @@ def rope_report(root, request):
                 trees[path] = None
         defined = definition.resource.path if definition and definition.resource else None
         primitives = primitive_exports(defined, trees) if name else {}
-        affected_modules = PythonRenameScope(by_file, primitives)
+        callable_names, exports = reflection_component(trees, by_file, project) if name else ({}, {})
+        callable_attrs = {value for values in exports.values() for value in values}
+        affected_modules = PythonRenameScope(by_file, primitives, exports)
         member = rename.is_method()
         class_occurrence = False
         alias_locations = []
@@ -1165,7 +1203,8 @@ def rope_report(root, request):
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
-                unsupported = python_apply_boundary(tree, symbol, name, affected_modules, rows, defining=defined == path)
+                unsupported = python_apply_boundary(tree, symbol, name, affected_modules, rows,
+                                                    callable_names.get(path), callable_attrs, defining=defined == path)
                 if unsupported:
                     warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
@@ -1210,7 +1249,7 @@ def rope_report(root, request):
             policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]), symbol, name, affected_modules)
             warnings.extend(policy_warnings)
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
-                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations, "primitive_exports": primitives,
+                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations, "primitive_exports": primitives, "callable_exports": exports,
                 "configuration_inputs": configuration, "pytest_collection_context": collection_context}
     except (exceptions.RopeError, SyntaxError) as exc:
         raise policy.WorkflowError(str(exc)) from exc
@@ -1424,6 +1463,8 @@ def plain_unittest_args(args, cwd, root):
 
 def verified_collection_command(root, entry):
     command = entry["command"]
+    if command == ["git", "diff", "--check", "--no-ext-diff"]:
+        return True
     cwd = (root / entry.get("cwd", ".")).resolve()
     if cwd != root and root not in cwd.parents:
         return False
@@ -1614,7 +1655,8 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
             script = (command[2] if len(command) == 3 and command[:2] == ["npm", "run"] else
                       "test" if command == ["npm", "test"] else None)
             if (any(names.search(arg) for arg in command) or
-                    not (direct_node_check(command, cwd, root, files) or script in scripts.get(cwd, {}))):
+                    not (command == ["git", "diff", "--check", "--no-ext-diff"] or
+                         direct_node_check(command, cwd, root, files) or script in scripts.get(cwd, {}))):
                 warnings.append(f"Unverified runtime policy command {entry['id']}; inspect the preview.")
     return warnings, hashlib.sha256(json.dumps(policies, sort_keys=True).encode()).hexdigest()
 
@@ -1629,14 +1671,17 @@ def pytest_collection_hook(name):
 def enumerates_changed_bindings(tree, symbol, rows, defining):
     if not rows:
         return False
-    owners, changed = {}, {tree} if defining else set()
+    owners, changed, edited_values = {}, {tree} if defining else set(), set()
+    sorted_rows = sorted(rows)
     pending = [(tree, tree)]
     while pending:
         node, owner = pending.pop()
         owners[node] = owner
         if (isinstance(node, ast.ImportFrom) and any(alias.name == symbol and alias.asname in (None, symbol) for alias in node.names)
-                and any(node.lineno <= row <= node.end_lineno for row in rows)):
+                and contains_reference(node, sorted_rows)):
             changed.add(owner)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and contains_reference(node, sorted_rows):
+            edited_values.add(owner)
         # A definition's signature and decorators evaluate in the enclosing
         # scope. Only its body has its own locals dictionary.
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -1644,7 +1689,7 @@ def enumerates_changed_bindings(tree, symbol, rows, defining):
             pending.extend((child, node if child in body else owner) for child in ast.iter_child_nodes(node))
         else:
             pending.extend((child, owner) for child in ast.iter_child_nodes(node))
-    if not changed:
+    if not changed and not edited_values:
         return False
     names = {name: {name} for name in ("dir", "vars", "locals", "globals")}
     modules = set()
@@ -1671,9 +1716,182 @@ def enumerates_changed_bindings(tree, symbol, rows, defining):
         if (isinstance(node, ast.Call) and all(isinstance(arg, ast.Starred) for arg in node.args)
                 and all(kw.arg is None for kw in node.keywords)):
             kinds = observers(node.func)
-            if "globals" in kinds and tree in changed or owner in changed and any(k != "globals" for k in kinds):
+            if "globals" in kinds and (tree in changed or tree in edited_values):
+                return True
+            if owner in changed and any(k != "globals" for k in kinds):
+                return True
+            if owner in edited_values and any(k in ("locals", "vars") for k in kinds):
                 return True
     return False
+
+
+def contains_reference(node, rows):
+    first = bisect_left(rows, node.lineno)
+    return first < len(rows) and rows[first] <= node.end_lineno
+
+
+def reflection_component(trees, edited, project):
+    """Callers may inspect a dependency or pass their own frame to a helper."""
+    from rope.base.libutils import modname
+    identities = {path: modname(project.get_file(path)) for path in trees}
+    locations, edges = {}, {path: set() for path in trees}
+    imported, exported = {}, {path: set() for path in trees}
+    for path, module in identities.items():
+        locations.setdefault(module, set()).add(path)
+    for path, tree in trees.items():
+        if tree is None:
+            continue
+        rows = sorted(ref["line"] for ref in edited.get(path, ()))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and contains_reference(node, rows):
+                exported[path].add(node.name)
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            base = ""
+            if isinstance(node, ast.ImportFrom):
+                parts = identities[path].split(".")
+                if not path.endswith("/__init__.py"):
+                    parts.pop()
+                parents = parts[:len(parts) - node.level + 1] if node.level and node.level <= len(parts) else []
+                base = ".".join(filter(None, [*parents, node.module]))
+            for alias in node.names:
+                if isinstance(node, ast.ImportFrom):
+                    for origin in locations.get(base, ()):
+                        imported.setdefault((origin, alias.name), []).append((path, alias.asname or alias.name))
+                module = ".".join(filter(None, (base, alias.name)))
+                while module:
+                    for other in locations.get(module, ()):
+                        edges[path].add(other)
+                        edges[other].add(path)
+                    module = module.rpartition(".")[0]
+    reached, pending = set(edited), list(edited)
+    while pending:
+        current = pending.pop()
+        new = edges[current] - reached
+        reached.update(new)
+        pending.extend(new)
+    # A "from" import also reexports the very same function under a new name,
+    # with no ast.Name load in the exporting module. Follow each binding once.
+    pending = [(path, name) for path in reached for name in exported[path]]
+    while pending:
+        current = pending.pop()
+        for path, alias in imported.get(current, ()):
+            if alias not in exported[path]:
+                exported[path].add(alias)
+                pending.append((path, alias))
+    names = {}
+    for path in reached:
+        if exported[path]:
+            names.setdefault(identities[path], set()).update(exported[path])
+    return {path: exported[path] for path in reached}, {key: sorted(values) for key, values in names.items()}
+
+
+def python_binding_names(node):
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name.split(".")[0],)
+    if isinstance(node, ast.arg):
+        return (node.arg,)
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return (node.id,)
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    # Includes exception handlers, function/class declarations and match captures.
+    return tuple(value for value in (getattr(node, "name", None), getattr(node, "rest", None)) if isinstance(value, str))
+
+
+def observes_changed_code(tree, nodes, rows, changed, attributes):
+    # Code objects expose instructions, constants and binding names. A function
+    # containing an edited occurrence (including an enclosed scope) may be
+    # invoked directly; handing it to arbitrary code can reveal that change.
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    direct = {node.func for node in nodes if isinstance(node, ast.Call)}
+    stable, bindings, top_level = set(), {}, set(tree.body)
+    rows = sorted(rows)
+    for node in nodes:
+        if isinstance(node, (*definitions, ast.Lambda)):
+            affected = contains_reference(node, rows)
+            if isinstance(node, ast.Lambda):
+                if affected and node not in direct:
+                    return True
+            else:
+                if affected and node.decorator_list:
+                    return True
+                if not affected and node in top_level and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.decorator_list:
+                    stable.add(node.name)
+        for name in python_binding_names(node):
+            bindings[name] = bindings.get(name, 0) + 1
+    stable = {name for name in stable if bindings[name] == 1}
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in changed and node not in direct:
+            return True
+        if not isinstance(node, ast.Attribute):
+            continue
+        if node.attr in attributes and node not in direct:
+            return True
+        if node.attr in {"__globals__", "__closure__"}:
+            return True  # Even a stable function can expose the changed module dictionary.
+        if node.attr == "__code__" or node.attr.startswith("co_"):
+            receiver = node.value
+            if node.attr.startswith("co_") and isinstance(receiver, ast.Attribute) and receiver.attr == "__code__":
+                receiver = receiver.value
+            if not (isinstance(receiver, ast.Name) and receiver.id in stable):
+                return True
+    return False
+
+
+def independent_exception_formatter(nodes, modules, functions):
+    # Capture-free formatting of a literal builtin exception has no connection
+    # to a traceback. Positive proof excludes custom constructors and formatters.
+    format_reads, value_reads, bindings = set(), set(), {}
+    constructors = {"ValueError", "TypeError", "RuntimeError", "KeyError", "LookupError", "IndexError", "Exception"}
+    for node in nodes:
+        for name in python_binding_names(node):
+            bindings[name] = bindings.get(name, 0) + 1
+    constructors.difference_update(bindings)
+
+    def literal_exception(expr):
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in constructors
+                and not expr.keywords and all(isinstance(arg, ast.Constant) for arg in expr.args)):
+            return expr.func.id
+        return None
+
+    values = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if bindings[name] == 1 and literal_exception(node.value):
+                values[name] = node.value.func.id
+    used_values = set()
+    for node in nodes:
+        if not isinstance(node, ast.Call) or node.keywords or len(node.args) not in (1, 2):
+            continue
+        target, exception = node.func, node.args[-1]
+        if isinstance(target, ast.Attribute) and target.attr == "format_exception_only" and isinstance(target.value, ast.Name):
+            formatter = target.value if target.value.id in modules else None
+        else:
+            formatter = target if isinstance(target, ast.Name) and target.id in functions else None
+        if formatter is None:
+            continue
+        kind = values.get(exception.id) if isinstance(exception, ast.Name) else literal_exception(exception)
+        if not kind:
+            continue
+        if len(node.args) == 2:
+            first = node.args[0]
+            if (isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "type" and "type" not in bindings
+                    and not first.keywords and len(first.args) == 1 and isinstance(first.args[0], ast.Name)
+                    and isinstance(exception, ast.Name) and first.args[0].id == exception.id):
+                value_reads.add(first.args[0])
+            elif not isinstance(first, ast.Name) or first.id != kind:
+                continue
+        format_reads.add(formatter)
+        if isinstance(exception, ast.Name):
+            value_reads.add(exception)
+            used_values.add(exception.id)
+    if not format_reads:
+        return False  # A bare import can reexport an unverified formatter.
+    watched = modules | functions
+    return all((node.id not in watched or node in format_reads) and (node.id not in used_values or node in value_reads)
+               for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load))
 
 
 def observes_python_frames(nodes):
@@ -1685,14 +1903,22 @@ def observes_python_frames(nodes):
     }
     frame_imports = {alias.asname or alias.name: frame_sources[alias.name] for node in nodes if isinstance(node, ast.Import)
                      for alias in node.names if alias.name in frame_sources}
+    traceback_modules, formatters = set(), set()
     for node in nodes:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            paths = [alias.name for alias in node.names]
-            if isinstance(node, ast.ImportFrom):
-                paths.append(node.module or "")
-                if not node.level and node.module in frame_sources and any(alias.name in frame_sources[node.module] for alias in node.names):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "traceback":
+                    traceback_modules.add(alias.asname or alias.name)
+                elif "traceback" in alias.name.split("."):
                     return True
-            if any("traceback" in path.split(".") for path in paths):
+        if isinstance(node, ast.ImportFrom):
+            if not node.level and node.module in frame_sources and any(alias.name in frame_sources[node.module] for alias in node.names):
+                return True
+            if node.module == "traceback" and not node.level:
+                if any(alias.name != "format_exception_only" for alias in node.names):
+                    return True
+                formatters.update(alias.asname or alias.name for alias in node.names)
+            elif "traceback" in (node.module or "").split(".") or any("traceback" in alias.name.split(".") for alias in node.names):
                 return True
         if isinstance(node, ast.keyword) and node.arg == "capture_locals" and not (
                 isinstance(node.value, ast.Constant) and node.value.value is False):
@@ -1701,14 +1927,14 @@ def observes_python_frames(nodes):
                 node.attr in {"f_locals", "f_globals", "f_back", "f_code", "gi_frame", "ag_frame", "cr_frame", "tb_frame", "__traceback__"}
                 or isinstance(node.value, ast.Name) and node.attr in frame_imports.get(node.value.id, ())):
             return True
-    return False
+    return bool(traceback_modules or formatters) and not independent_exception_formatter(nodes, traceback_modules, formatters)
 
 
-def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defining=False):
+def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, changed_calls, callable_attrs, defining=False):
     if enumerates_changed_bindings(tree, symbol, rows, defining):
         return "Runtime name lookup or code execution"
     nodes = list(ast.walk(tree))
-    if observes_python_frames(nodes):
+    if changed_calls is not None and observes_python_frames(nodes):
         return "Runtime name lookup through a Python frame or traceback"
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
@@ -1744,6 +1970,8 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defini
             return "Dynamically expanded keyword arguments"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in dynamic:
             return "Dynamic Python namespace"
+    if changed_calls is not None and observes_changed_code(tree, nodes, rows, changed_calls, callable_attrs):
+        return "Python callable metadata may expose an edited binding"
     _, escaped = python_namespace_use(nodes, affected_modules, defining=defining)
     if escaped:
         return "The affected Python module namespace or an imported member escapes direct use"
@@ -2054,7 +2282,7 @@ def verify_sources(root, suffixes, expected, collection_context=None):
         raise policy.WorkflowError("Repository sources changed during analysis or publication. Run the command again.")
 
 
-def write_changes(root, edits, journal, configuration=None, source_stamps=None, suffixes=None, collection_context=None):
+def write_changes(root, edits, journal, configuration=None, source_stamps=None, suffixes=None, collection_context=None, check_inputs=None):
     journal.parent.mkdir(parents=True, exist_ok=True)
     storage = new_archive(root)
     records = [{"path": path, "original": hashlib.sha256(before).hexdigest(),
@@ -2076,6 +2304,8 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
         verify_configuration(configuration or {})
         if expected is not None:
             verify_sources(root, suffixes, expected, collection_context)
+        if check_inputs:
+            check_inputs()
         policy.write_json(storage / "manifest.json", transaction)
         policy.write_json(journal, transaction)
         started = True
@@ -2097,6 +2327,8 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
             raise policy.WorkflowError("HEAD or the Git index changed during the rename.")
         if expected is not None:
             verify_sources(root, suffixes, expected, collection_context)
+        if check_inputs:
+            check_inputs()
         journal.unlink()
     except BaseException:
         if journal.exists():
@@ -2107,6 +2339,15 @@ def write_changes(root, edits, journal, configuration=None, source_stamps=None, 
     # The displaced inodes remain linked here. A writer can finish even after
     # this process exits or the linked worktree is removed.
     return storage
+
+
+class RenamePreviewError(policy.WorkflowError):
+    def __init__(self, report, error):
+        super().__init__(str(error))
+        report["verification"] = {"status": "fail", "detail": str(error)}
+        if isinstance(error, orquesta_rename_verify.CheckFailure):
+            report["verification"]["checks"] = error.checks
+        self.report = report
 
 
 def analyze(command, args):
@@ -2122,6 +2363,7 @@ def analyze(command, args):
     if command == "rename" and not new_name:
         raise policy.WorkflowError("Choose a nonempty identifier.")
     apply = getattr(args, "apply", False)
+    check = apply or getattr(args, "check", False) is True
     if apply:
         guard_worktree(root)
         git_dir = policy.git_path(root, "--git-dir")
@@ -2132,7 +2374,7 @@ def analyze(command, args):
                 if journal.exists():
                     recover(root, journal)
     paths, omissions, settings = source_inventory(root, suffixes)
-    if apply:
+    if check:
         require_materialized_sources(omissions)
     if file not in paths:
         raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
@@ -2140,9 +2382,9 @@ def analyze(command, args):
     regular = [p for p in paths if p not in linked]
     if any(not (root / p).is_file() or (root / p).resolve() != root / p for p in settings):
         omissions.append("Missing or linked runtime configuration in the checkout")
-        if apply:
+        if check:
             require_materialized_sources(omissions)
-    stamps = {p: file_stamp(root / p) for p in regular + settings} if apply else {}
+    stamps = {p: file_stamp(root / p) for p in regular + settings} if check else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
                                   "to": new_name, "files": [p for p in regular if not p.endswith(".pyi")],
                                   "impact": command == "impact"}, python)
@@ -2154,6 +2396,7 @@ def analyze(command, args):
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
     primitives = report.pop("primitive_exports", {})
+    exports = report.pop("callable_exports", {})
     edit_snapshots = report.pop("edit_snapshots", {})
     parsed_configs = {str(Path(path)): digest for path, digest in report.pop("parsed_configs", {}).items()}
     collection_context = report.pop("pytest_collection_context", None)
@@ -2182,7 +2425,7 @@ def analyze(command, args):
                 and "node_modules" not in path.relative_to(root).parts):
             settings.add(path.relative_to(root).as_posix())
     try:
-        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs, PythonRenameScope(by_file, primitives))
+        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs, PythonRenameScope(by_file, primitives, exports))
     except (OSError, ValueError, policy.WorkflowError) as error:
         runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
     if runtime_warnings:
@@ -2237,7 +2480,7 @@ def analyze(command, args):
                 after = replace_refs(text, by_file[p], symbol, new_name)
             bom = "\ufeff" if data.startswith(codecs.BOM_UTF8) else ""
             patches.append(unified(p, bom + text, bom + after))
-            if apply:
+            if check:
                 edits.append((p, data, (bom + after).encode("utf-8"), stamps[p][3] & 0o7777))
         resolved = {(ref["line"], ref["column"]) for ref in by_file.get(p, [])}
         line_break = r"\r\n|[\r\n]" if python else r"\r\n|[\r\n\u2028\u2029]"
@@ -2253,13 +2496,24 @@ def analyze(command, args):
         report["incomplete"] = True
         report["warnings"].append("Exact-name string literals may be dynamic references. Inspect them before renaming.")
     report.update(patch="".join(patches), literal_mentions=residuals, other_mentions=other_mentions, status="preview")
+    if check:
+        try:
+            if report["incomplete"]:
+                raise policy.WorkflowError("Rename needs manual review: " + " ".join(report["warnings"]))
+            verify_configuration(configuration)
+            verify_sources(root, suffixes, stamps, collection_context)
+            report["verification"], check_inputs = orquesta_rename_verify.rehearse(root, edits, configuration)
+            if not apply:
+                check_inputs()
+                verify_configuration(configuration)
+                verify_sources(root, suffixes, stamps, collection_context)
+        except (policy.WorkflowError, OSError, subprocess.TimeoutExpired) as error:
+            raise RenamePreviewError(report, error) from error
     if apply:
-        if report["incomplete"]:
-            raise policy.WorkflowError("Rename needs manual review: " + " ".join(report["warnings"]))
         with rename_lock(lock):
             if journal.exists():
                 raise policy.WorkflowError("A previous rename needs recovery. Run the command again.")
-            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration, stamps, suffixes, collection_context))
+            report["recovery_directory"] = str(write_changes(root, edits, journal, configuration, stamps, suffixes, collection_context, check_inputs))
         report["status"] = "applied"
     return report
 
@@ -2270,10 +2524,14 @@ def main(command, argv):
     parser.add_argument("--json", action="store_true", help="emit machine-readable evidence")
     if command == "rename":
         parser.add_argument("--to", required=True, metavar="NAME")
-        parser.add_argument("--apply", action="store_true", help="apply a complete preview in the task worktree")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--check", action="store_true", help="run project checks on the patch in a private copy")
+        mode.add_argument("--apply", action="store_true", help="check the patch in a private copy, then apply in the task worktree")
     args = parser.parse_args(argv)
     try:
         result = analyze(command, args)
+    except RenamePreviewError as exc:
+        result = exc.report
     except (policy.WorkflowError, OSError, UnicodeError) as exc:
         print(f"orquesta {command}: {exc}", file=sys.stderr)
         return 1
@@ -2295,7 +2553,12 @@ def main(command, argv):
             print(result["patch"], end="")
             if result["status"] == "applied":
                 print(f"Original files retained in {result['recovery_directory']} (see manifest.json).")
-                print("Run the project's checks and orquesta verify for this change.")
+            if result.get("verification", {}).get("status") == "pass":
+                for check in result["verification"]["checks"]:
+                    print(f"Passed in private checkout: {check['id']} ({check['seconds']} s)")
+    if result.get("verification", {}).get("status") == "fail":
+        print(f"orquesta {command}: {result['verification']['detail']}", file=sys.stderr)
+        return 1
     return 0
 
 
