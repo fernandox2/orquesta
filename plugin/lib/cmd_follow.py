@@ -376,12 +376,43 @@ def reconcile_action_jobs(saved, current):
     return result
 
 
-def current_observation(db, ref, allow_cached, goal=None):
+class IdentityConflict(str):
+    """Both endpoints are reachable, but they do not establish a transition."""
+
+
+def rest_identity(snapshot, previous_time):
+    """Independently corroborate a GraphQL PR identity when timestamps cannot order it."""
+    parsed = urlsplit(snapshot["url"])
+    owner, repo, _, number = parsed.path.strip("/").split("/")
+    try:
+        record = ejecutar_gh(["api", "--hostname", parsed.hostname, f"repos/{owner}/{repo}/pulls/{number}"], timeout=20)
+        state = record["state"].upper()
+        if (record["html_url"].rstrip("/").lower() != snapshot["url"].rstrip("/").lower()
+                or type(record["number"]) is not int or record["number"] != snapshot["number"]
+                or state not in ("OPEN", "CLOSED") or type(record["merged"]) is not bool):
+            raise ValueError("incomplete REST PR identity")
+        if record["merged"]:
+            if state != "CLOSED":
+                raise ValueError("inconsistent REST merge state")
+            state = "MERGED"
+        head = record["head"]["sha"]
+        updated = datetime.fromisoformat(record["updated_at"].replace("Z", "+00:00"))
+        if not isinstance(head, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head) or updated.tzinfo is None:
+            raise ValueError("incomplete REST PR identity")
+        stamp = updated.timestamp()
+        if (head != snapshot["sha"] or state != snapshot["state"]
+                or stamp < max(previous_time or 0, snapshot.get("pr_updated_at", 0))):
+            return None, IdentityConflict("GitHub REST did not corroborate the PR head and state")
+        return stamp, None
+    except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as error:
+        return None, f"Cannot corroborate the PR head and state through GitHub REST: {error}"
+
+
+def current_observation(db, ref, allow_cached, goal=None, lease=None):
     """Return a GitHub observation and its current row inside a write transaction."""
     # GitHub does not supply an ordering token for reads. When overlapping
     # reads disagree, reread after the competing observation has committed.
     where = "number=?" if ref.isdigit() else "lower(url)=lower(?)"
-    reopen_probe = None
     while True:
         rows = list(db.execute("SELECT url, observed, snapshot, goal FROM follows WHERE " + where, (ref.rstrip("/"),)))
         before = {r["url"]: (r["observed"], r["snapshot"]) for r in rows}
@@ -401,27 +432,34 @@ def current_observation(db, ref, allow_cached, goal=None):
         saved = json.loads(row["snapshot"])
         if problem:
             return saved, row, problem
-        reopening = saved["state"] == "CLOSED" and snap["state"] == "OPEN"
-        probe = (row["observed"], saved["sha"], snap["sha"]) if reopening else None
         if before.get(row["url"]) != (row["observed"], row["snapshot"]) and snap != saved:
-            reopen_probe = probe
             db.rollback()
             continue
-        if saved["state"] == "MERGED" and (snap["state"] != "MERGED" or saved["sha"] != snap["sha"]):
+        if lease is not None and (row["lease_epoch"] != lease[0] or row["owner"] not in (None, lease[1]) or not row["monitor"]):
+            return saved, row, "Monitor lease changed"
+        changed = (saved["sha"], saved["state"]) != (snap["sha"], snap["state"])
+        if saved["state"] == "MERGED" and changed:
             return saved, row, "GitHub returned a conflicting observation for an already merged PR"
-        old_time, new_time = saved.get("pr_updated_at"), snap.get("pr_updated_at")
-        if old_time is not None and new_time is not None:
-            if new_time < old_time and (reopening or snap.get("identity_only") or snap["sha"] != saved["sha"]):
-                return saved, row, "GitHub returned an older PR update"
-        if reopening and (old_time is None or new_time is None or old_time == new_time):
-            # Legacy receipts and second-resolution timestamps may not order the
-            # events. Require two reads of the same reopened head after closure.
-            if reopen_probe != probe:
-                if reopen_probe is not None and reopen_probe[0] == probe[0]:
-                    return saved, row, "PR changed while confirming its reopening"
-                reopen_probe = probe
+        old_time = saved.get("identity_updated_at", saved.get("pr_updated_at"))
+        new_time = snap.get("pr_updated_at")
+        if old_time is not None and new_time is not None and new_time < old_time and (changed or snap.get("identity_only")):
+            return saved, row, "GitHub returned an older PR update"
+        if changed and (old_time is None or new_time is None or old_time == new_time):
+            # Do not hold the shared write lock during the independent request.
+            # A changed row or lease invalidates this pair of reads.
+            version = (row["observed"], row["snapshot"], row["lease_epoch"], row["owner"], row["monitor"])
+            db.rollback()
+            stamp, conflict = rest_identity(snap, old_time)
+            db.execute("BEGIN IMMEDIATE")
+            row = select(db, url)
+            if version != (row["observed"], row["snapshot"], row["lease_epoch"], row["owner"], row["monitor"]):
                 db.rollback()
                 continue
+            if conflict:
+                return saved, row, conflict
+            snap = {**snap, "identity_updated_at": stamp}
+        elif not changed and old_time is not None and (new_time is None or new_time < old_time):
+            snap = {**snap, "identity_updated_at": old_time}
         checked = reconcile_action_jobs(saved, snap)
         removed = len(checked["checks"]) != len(snap["checks"])
         snap = reconcile_versions(saved, checked)
@@ -496,7 +534,7 @@ def worker(path, url, owner):
                 return
             interval = row["interval"]
             epoch = row["lease_epoch"]
-            snap, latest, problem = current_observation(db, url, allow_cached=True)
+            snap, latest, problem = current_observation(db, url, allow_cached=True, lease=(epoch, owner))
             if not latest["monitor"] or latest["lease_epoch"] != epoch or latest["owner"] not in (None, owner):
                 return
             saved = json.loads(latest["snapshot"])
@@ -519,7 +557,7 @@ def worker(path, url, owner):
                     return
             # A failed worker retries, but a foreground session with a working
             # GitHub credential can immediately take over its lease.
-            if problem or unreadable_evidence(snap):
+            if (problem and not isinstance(problem, IdentityConflict)) or unreadable_evidence(snap):
                 interval = max(interval, 30)
                 expires = 0
             else:

@@ -38,6 +38,11 @@ def gh_fixture(argv):
     value = json.loads(Path(os.environ["ORQUESTA_FOLLOW_FIXTURE"]).read_text(encoding="utf-8"))
     if "error" in value:
         sys.exit(value["error"])
+    if argv[:3] == ["api", "--hostname", "github.com"] and argv[-1] == f"repos/example/orquesta-pilot/pulls/{value['number']}":
+        print(json.dumps({"number": value["number"], "html_url": value["url"], "head": {"sha": value["headRefOid"]},
+                          "state": "open" if value["state"] == "OPEN" else "closed", "merged": value["state"] == "MERGED",
+                          "updated_at": value["updatedAt"]}))
+        return
     if argv[:2] == ["api", "graphql"] and f"number={value['number']}" in argv:
         rows = value["submittedReviews"]
         print(json.dumps([{"data": {"repository": {"pullRequest": {"headRefOid": value["headRefOid"],

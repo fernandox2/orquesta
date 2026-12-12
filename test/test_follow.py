@@ -7,6 +7,7 @@ import threading
 from unittest import mock
 from pathlib import Path
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 
 from support import OrquestaTestCase, ROOT, write_file
 
@@ -67,9 +68,15 @@ class FollowTests(OrquestaTestCase):
         """)
         self.env["ORQUESTA_PYTHON"] = sys.executable
         self.env["TEST_PR_STATE"] = str(self.feed)
+        self.fixture_clock = 1735689600
         self.set_state(observation())
 
     def set_state(self, value):
+        if isinstance(value, dict) and "updatedAt" not in value:
+            # Each publication in an ordinary fixture represents a later server event.
+            # Tests of simultaneous or out-of-order replicas supply their own timestamp.
+            self.fixture_clock += 1
+            value = {**value, "updatedAt": datetime.fromtimestamp(self.fixture_clock, timezone.utc).isoformat()}
         write_file(str(self.feed), json.dumps(value) if isinstance(value, dict) else value)
 
     def independent_history(self):
@@ -406,12 +413,13 @@ class FollowTests(OrquestaTestCase):
                 if history_access == "ambiguous-history":
                     history = listing + [{**listing[0], "id": 103}]
                 with self.patched_environ():
-                    self.set_state(observation(head, statusCheckRollup=checks, latest_jobs=listing, all_jobs=history))
-                    worker_result = cmd_follow.observe(URL)
-                    self.set_state(observation())
-                    green = cmd_follow.observe(URL)
                     self.set_state(observation(status="IN_PROGRESS"))
                     pending = cmd_follow.observe(URL)
+                    self.set_state(observation())
+                    green = cmd_follow.observe(URL)
+                    # The worker's reread happens after the foreground observation.
+                    self.set_state(observation(head, statusCheckRollup=checks, latest_jobs=listing, all_jobs=history))
+                    worker_result = cmd_follow.observe(URL)
                 polls = []
 
                 def read(_):
@@ -892,6 +900,12 @@ class FollowTests(OrquestaTestCase):
                     print(json.dumps({key: data[key] for key in fields}))
                     sys.exit(0)
                 print(json.dumps(data))
+            elif ARGV == ["api", "--hostname", "github.com", "repos/example/project/pulls/7"]:
+                rest = data.get("rest_identity", "forbidden")
+                if rest == "forbidden":
+                    print("HTTP 403: REST pull identity is unavailable", file=sys.stderr)
+                    sys.exit(1)
+                print(json.dumps(rest))
             elif ARGV[:2] == ["api", "graphql"] and "number=7" in ARGV:
                 if data["pages"] == "forbidden":
                     print("HTTP 403: review history is unavailable", file=sys.stderr)
@@ -1132,6 +1146,102 @@ class FollowTests(OrquestaTestCase):
                             self.assertEqual(result["observed_at"], original["observed_at"])
                     expected = (closed_sha, "closed") if accepted else (saved_sha, "goal-met")
                     self.assertEqual((result["sha"], result["decision"]), expected)
+
+    def test_same_second_identity_changes_require_independent_agreement(self):
+        self.install_actions_feed()
+        stamp = "2026-12-12T09:00:00Z"
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        def rest(sha, state, updated=stamp):
+            return {"number": 7, "html_url": URL, "head": {"sha": sha}, "merged": state == "MERGED",
+                    "state": "open" if state == "OPEN" else "closed", "updated_at": updated}
+        cases = [
+            # The primary replica repeats its stale response; REST independently still sees B open.
+            (TWO, "OPEN", ONE, "CLOSED", rest(TWO, "OPEN"), False),
+            (TWO, "OPEN", ONE, "CLOSED", "forbidden", False),
+            (TWO, "OPEN", ONE, "CLOSED", rest(ONE, "CLOSED"), True),
+            (ONE, "CLOSED", TWO, "OPEN", rest(TWO, "OPEN"), True),
+            (ONE, "CLOSED", TWO, "OPEN", rest(ONE, "CLOSED"), False),
+            (TWO, "OPEN", TWO, "CLOSED", rest(TWO, "OPEN"), False),
+            (TWO, "OPEN", ONE, "OPEN", rest(TWO, "OPEN"), False),
+            (ONE, "OPEN", ONE, "MERGED", rest(ONE, "CLOSED"), False),
+            (ONE, "OPEN", ONE, "MERGED", rest(ONE, "MERGED"), True),
+            (ONE, "OPEN", ONE, "CLOSED", rest(ONE, "CLOSED", "2026-12-12T08:59:59Z"), False),
+        ]
+        for restricted in (False, True):
+            for old_sha, old_state, sha, state, secondary, accepted in cases:
+                for command in ("follow", "resume", "worker"):
+                    with self.subTest(command=command, restricted=restricted, prior=(old_sha, old_state),
+                                      reported=(sha, state), rest=secondary):
+                        self.independent_history()
+                        self.set_state(observation(old_sha, state=old_state, status="IN_PROGRESS", updatedAt=stamp))
+                        prior = self.cli("follow", "7", "--until", "merge", "--once")
+                        with closing(cmd_follow.connect(dbfile)) as db:
+                            db.execute("UPDATE follows SET monitor=1,owner='worker',expires=?", (time.time() + 120,))
+                        self.set_state(observation(sha, state=state, status="IN_PROGRESS", updatedAt=stamp,
+                                                   details_denied=restricted, rest_identity=secondary))
+                        before = len(self.fake_calls("gh"))
+                        polls = []
+                        if command == "worker":
+                            def paused(_):
+                                with closing(cmd_follow.connect(dbfile)) as db:
+                                    row = cmd_follow.select(db, URL)
+                                    polls.append((row["owner"], row["expires"]))
+                                    if len(polls) == 2:
+                                        db.execute("UPDATE follows SET monitor=0")
+                            with self.patched_environ(), worker_sleep(paused):
+                                cmd_follow.worker(dbfile, URL, "worker")
+                            with closing(cmd_follow.connect(dbfile)) as db:
+                                row = cmd_follow.select(db, URL)
+                                result = {**json.loads(row["snapshot"]), "observed_at": row["observed"]}
+                            if not accepted:
+                                self.assertEqual(len(polls), 2)
+                                self.assertTrue(all(owner for owner, _ in polls))
+                                self.assertEqual(all(expiry > time.time() for _, expiry in polls), secondary != "forbidden")
+                            elif state in cmd_follow.TERMINAL:
+                                self.assertFalse(polls)
+                        else:
+                            args = ["follow", "7", "--until", "merge", "--once"] if command == "follow" else ["resume", "7", "--stop"]
+                            if not accepted:
+                                # A rejected follow must leave an existing monitor in place.
+                                args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                            result = self.cli(*args, code=0 if accepted else 3)
+                            self.assertEqual(result["fresh"], accepted)
+                            if not accepted:
+                                self.assertTrue(result["monitoring"])
+                        expected = (sha, state) if accepted else (old_sha, old_state)
+                        self.assertEqual((result["sha"], result["state"]), expected)
+                        if not accepted:
+                            self.assertEqual(result["observed_at"], prior["observed_at"])
+                        rest_calls = [c["argv"] for c in self.fake_calls("gh")[before:]
+                                      if c["argv"][-1] == "repos/example/project/pulls/7"]
+                        self.assertEqual(len(rest_calls), 2 if command == "worker" and not accepted else 1)
+
+    def test_late_rest_confirmation_cannot_overwrite_a_newer_observer(self):
+        self.install_actions_feed()
+        stamp = "2026-12-12T09:00:00Z"
+        self.set_state(observation(TWO, status="IN_PROGRESS", updatedAt=stamp))
+        self.cli("follow", "7", "--until", "merge", "--once")
+        terminal = observation(ONE, state="CLOSED", updatedAt=stamp,
+                               rest_identity={"number": 7, "html_url": URL, "head": {"sha": ONE},
+                                              "state": "closed", "merged": False, "updated_at": stamp})
+        self.set_state(terminal)
+        third = "c" * 40
+        github_rest = cmd_follow.rest_identity
+        options = cmd_follow.parse("resume", ["7"])
+        competitor = {}
+
+        def during_lookup(snapshot, previous_time):
+            self.set_state(observation(third, status="IN_PROGRESS", updatedAt="2026-12-12T09:00:02Z"))
+            competitor.update(cmd_follow.run("resume", options))
+            self.set_state(terminal)
+            return github_rest(snapshot, previous_time)
+
+        with self.patched_environ(), mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), \
+                mock.patch.object(cmd_follow, "rest_identity", side_effect=during_lookup) as lookup:
+            result = cmd_follow.run("resume", options)
+        lookup.assert_called_once()
+        self.assertEqual((result["fresh"], result["sha"], result["state"], result["observed_at"]),
+                         (False, third, "OPEN", competitor["observed_at"]))
 
     def test_incomplete_identity_cannot_replace_a_timestamped_observation(self):
         self.install_actions_feed()
