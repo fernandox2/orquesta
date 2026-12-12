@@ -420,16 +420,18 @@ class FollowTests(OrquestaTestCase):
                 unresolved = self.cli("resume")
                 self.assertTrue(unresolved["fresh"])
                 self.assertFalse(unresolved["checks_complete"])
-                self.assertEqual(unresolved["decision"], "waiting-checks")
+                self.assertEqual(unresolved["decision"], "unknown-checks" if unpublished == "forbidden" else "waiting-checks")
         mismatched = [{**active, "id": 100}]
         self.set_state(observation(statusCheckRollup=[unit, lint], latest=mismatched))
         self.assertFalse(self.cli("resume")["checks_complete"])
 
-    def test_current_and_historical_attempts_must_agree_before_settling_a_rerun(self):
+    def install_actions_feed(self):
         self.fake("gh", """
             data = json.load(open(os.environ["TEST_PR_STATE"]))
             if ARGV[:2] == ["pr", "view"]:
                 print(json.dumps(data))
+            elif ARGV[:2] == ["api", "graphql"] and "number=7" in ARGV:
+                print(json.dumps(data["pages"]))
             elif ARGV[0] == "api" and any("/jobs?filter=" in arg for arg in ARGV):
                 key = "all_jobs" if any("filter=all" in arg for arg in ARGV) else "latest_jobs"
                 jobs = data[key]
@@ -445,6 +447,9 @@ class FollowTests(OrquestaTestCase):
             else:
                 sys.exit(1)
         """)
+
+    def test_current_and_historical_attempts_must_agree_before_settling_a_rerun(self):
+        self.install_actions_feed()
         def job(number, attempt):
             return {"id": number, "name": "unit", "run_id": 42, "run_attempt": attempt, "head_sha": ONE}
 
@@ -488,6 +493,76 @@ class FollowTests(OrquestaTestCase):
         polls = [c["argv"] for c in self.fake_calls("gh")[before:]]
         self.assertEqual(sum(any("filter=latest" in a for a in call) for call in polls), 5)
         self.assertFalse(any("filter=all" in arg for call in polls for arg in call))
+
+    def test_three_attempts_and_unreadable_run_membership(self):
+        self.install_actions_feed()
+        def job(name, ident, attempt):
+            return {"id": ident, "name": name, "run_id": 42, "run_attempt": attempt, "head_sha": ONE}
+
+        def check(job, outcome):
+            return {"name": job["name"], "status": "COMPLETED", "conclusion": outcome,
+                    "detailsUrl": f"https://github.com/example/project/actions/runs/42/job/{job['id']}"}
+
+        def wait(limit):
+            return self.run_orquesta("wait-ci", "7", "--interval", "0", "--max-minutes", limit, cwd=self.repo)
+
+        first, second, third = job("unit", 10, 1), job("unit", 20, 2), job("lint", 30, 3)
+        for older, newer, settled in (("SUCCESS", "FAILURE", "failed"), ("FAILURE", "SUCCESS", "goal-met")):
+            for selected, outcome in ((first, "waiting-checks"), (second, settled)):
+                with self.subTest(older=older, selected=selected["id"]):
+                    rollup = [check(first, older), check(second, newer), check(third, "SUCCESS")]
+                    self.set_state(observation(statusCheckRollup=rollup, latest_jobs=[selected, third], all_jobs=[first, second, third]))
+                    result = self.cli("follow", "7", "--once")
+                    self.assertEqual(result["decision"], outcome)
+                    self.assertEqual(wait("0").returncode, {"waiting-checks": 2, "failed": 1, "goal-met": 0}[outcome])
+        # A competing result of the same name prevents attributing the failure to the current attempt.
+        for repeat, expected in ((False, 1), (True, 3)):
+            with self.subTest(competing_name=repeat):
+                rows = [check(first, "FAILURE"), check(third, "SUCCESS")]
+                if repeat:
+                    rows.append(check(second, "SUCCESS"))
+                self.set_state(observation(statusCheckRollup=rows, latest_jobs="forbidden"))
+                failure = wait("1")
+                self.assertEqual(failure.returncode, expected, failure.stderr)
+                if not repeat:
+                    self.assertIn(rows[0]["detailsUrl"], failure.stdout)
+                    self.assertEqual(self.cli("resume")["decision"], "failed")
+        rows = [check(first, "FAILURE"), check(third, "SUCCESS")]
+        for selected, expected in ((first, 1), (third, 3)):
+            with self.subTest(history_forbidden_latest=selected["id"]):
+                self.set_state(observation(statusCheckRollup=rows, latest_jobs=[selected], all_jobs="forbidden"))
+                failure = wait("1")
+                self.assertEqual(failure.returncode, expected, failure.stderr)
+                if expected == 1:
+                    self.assertIn(rows[0]["detailsUrl"], failure.stdout)
+                    self.assertEqual(self.cli("resume")["decision"], "failed")
+        for limit in ("1", "inf"):
+            with self.subTest(all_green_403=limit):
+                self.set_state(observation(statusCheckRollup=[check(first, "SUCCESS"), check(third, "SUCCESS")], latest_jobs="forbidden"))
+                before = len(self.fake_calls("gh"))
+                denied = wait(limit)
+                self.assertEqual(denied.returncode, 3)
+                self.assertIn("403", denied.stderr)
+                calls = self.fake_calls("gh")[before:]
+                self.assertEqual(sum(any("filter=latest" in arg for arg in c["argv"]) for c in calls), 3)
+
+    def test_approval_monitor_waits_until_homonymous_required_checks_are_confirmed(self):
+        self.install_actions_feed()
+        action = {"id": 100, "name": "unit", "run_id": 42, "run_attempt": 1, "head_sha": ONE}
+        checks = [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS",
+                   "detailsUrl": "https://github.com/example/project/actions/runs/42/job/100"},
+                  {"context": "unit", "state": "SUCCESS", "targetUrl": "https://checks.example/green"}]
+        for inaccessible in ([], "forbidden"):
+            with self.subTest(membership=inaccessible), self.patched_environ(), \
+                    mock.patch.object(cmd_follow, "repo_root", return_value=self.repo), mock.patch.object(cmd_follow, "start_worker") as worker:
+                opts = ["7", "--until", "approval", "--require", "unit"]
+                self.set_state(observation(statusCheckRollup=checks, review_rows=[review("approved")], latest_jobs=inaccessible))
+                waiting = cmd_follow.run("follow", cmd_follow.parse("follow", opts))
+                self.assertEqual((waiting["decision"], waiting["head_review"], waiting["monitoring"]), ("waiting-checks", "APPROVED", True))
+                worker.assert_called_once()
+                self.set_state(observation(statusCheckRollup=checks, review_rows=[review("approved")], latest_jobs=[action]))
+                complete = cmd_follow.run("resume", cmd_follow.parse("resume", []))
+                self.assertEqual((complete["decision"], complete["monitoring"]), ("goal-met", False))
 
     def test_terminal_identity_without_review_permission_and_open_fallback_is_stale(self):
         self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))

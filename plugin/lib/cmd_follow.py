@@ -147,6 +147,7 @@ def check_history(raw, head, url):
                        "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
         if "uncertainty" in item:
             checks[-1]["uncertainty"] = item["uncertainty"]
+            checks[-1]["resolution"] = item["resolution"]
     return sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))
 
 
@@ -201,13 +202,15 @@ def decision(snap, goal, required):
     states = {item["state"] for item in checks}
     required_pending = [name for name in required if not any(c["name"] == name for c in checks)
                         or any(c["state"] != "SUCCESS" for c in checks if c["name"] == name)]
+    complete = snap.get("checks_complete", True)
+    requirements_met = not required_pending and (not required or complete)
     if snap["state"] == "MERGED":
         return "merged", "PR merged", True
     if snap["state"] == "CLOSED":
         return "closed", "PR closed without merging", True
-    checks_passed = "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} and not required_pending
+    checks_passed = complete and "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} and requirements_met
     approved = snap["review"] in ("", "APPROVED") and snap.get("head_review") == "APPROVED"
-    done = goal == "checks" and checks_passed or goal == "approval" and approved and not required_pending
+    done = goal == "checks" and checks_passed or goal == "approval" and approved and requirements_met
     if failed:
         return "failed", "Inspect failed checks: " + ", ".join(failed), done
     if snap["review"] == "CHANGES_REQUESTED" or snap.get("head_review") == "CHANGES_REQUESTED":
@@ -216,9 +219,11 @@ def decision(snap, goal, required):
         return "conflict", "Resolve the branch conflict", done
     if required_pending:
         return "waiting-checks", "Await successful required checks: " + ", ".join(required_pending), done
+    if not requirements_met:
+        return "waiting-checks", "Await complete results for the required checks: " + ", ".join(required), False
     if states & PENDING:
         return "waiting-checks", "Wait for checks in progress", done
-    if states - {"SUCCESS", "NEUTRAL", "SKIPPED"} or "SUCCESS" not in states:
+    if not complete or states - {"SUCCESS", "NEUTRAL", "SKIPPED"} or "SUCCESS" not in states:
         return "unknown-checks", "Check coverage is incomplete or no successful check was observed", done
     if snap["draft"]:
         return "draft", "Observed checks passed; PR is a draft", done
@@ -230,7 +235,7 @@ def decision(snap, goal, required):
         return "blocked", "Inspect the remaining GitHub merge requirements", done
     if goal == "merge":
         return "waiting-merge", "Wait for the PR to be merged", done
-    return "goal-met", "Approval recorded" if goal == "approval" else "Observed checks passed", True
+    return "goal-met", "Approval recorded" if goal == "approval" else "Observed checks passed", done
 
 
 def differences(previous, current):
