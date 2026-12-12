@@ -337,6 +337,17 @@ function analyze(input) {
         return origin === "default" || processLoaders.has(origin);
       });
     }
+    function isWrapperVar(declaration) {
+      // In native CommonJS the file body is a function. A var that shares a
+      // wrapper formal (or its arguments object) redeclares the same binding,
+      // including var in a conditional or a destructuring pattern.
+      while (ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+      if (!ts.isVariableDeclaration(declaration) || !ts.isVariableDeclarationList(declaration.parent) ||
+          declaration.parent.flags & ts.NodeFlags.BlockScoped) return false;
+      const scope = ts.findAncestor(declaration.parent, parent => ts.isFunctionLike(parent) ||
+        ts.isModuleBlock(parent) || parent.kind === ts.SyntaxKind.ClassStaticBlockDeclaration || ts.isSourceFile(parent));
+      return scope && ts.isSourceFile(scope);
+    }
     function readsRuntimeNamespace(node, commonJs, ownsRenamedExport, aliases) {
       const wrapperThis = node.kind === ts.SyntaxKind.ThisKeyword;
       if (!wrapperThis) {
@@ -350,8 +361,10 @@ function analyze(input) {
         // Local parameters and ordinary runtime bindings can shadow these names.
         // An ambient declaration only describes the host-provided wrapper value.
         const processAlias = alias && alias === binding;
-        if (!processAlias && binding?.declarations?.some(d => !ts.isSourceFile(d) && !d.getSourceFile().isDeclarationFile &&
-            !(ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Ambient))) return false;
+        const wrapperBinding = commonJs && ["exports", "module", "arguments"].includes(node.text);
+        if (!processAlias && binding?.declarations?.length && binding.declarations.every(d =>
+            !ts.isSourceFile(d) && !d.getSourceFile().isDeclarationFile &&
+            !(ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Ambient) && !(wrapperBinding && isWrapperVar(d)))) return false;
         if (processAlias || node.text === "process") {
           // Node exposes its module registry through the process object even in ESM.
           // A fixed data property such as process.env does not expose the loader.

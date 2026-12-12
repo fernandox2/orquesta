@@ -17,11 +17,17 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         (self.repo / ".gitignore").write_text("node_modules/\n")
         self.compiler = Path(shutil.copytree(library, self.repo / "node_modules/typescript")) / "bin/tsc"
 
-    def run_consumer(self):
+    def run_consumer(self, native_module=None):
         output = Path(self.tmp, "built")
-        subprocess.run(["node", str(self.compiler), "--module", "NodeNext", "--target", "ES2022",
-                        "--skipLibCheck", "--allowJs", "--outDir", str(output), "consumer.mts"],
-                       cwd=self.repo, check=True, capture_output=True, text=True)
+        js_options = ["--allowJs"] if not native_module else ["--noImplicitAny", "false"]
+        compiled = subprocess.run(["node", str(self.compiler), "--module", "NodeNext", "--target", "ES2022",
+                                   "--skipLibCheck", *js_options, "--outDir", str(output), "consumer.mts"],
+                                  cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        if native_module:
+            # Run the original CommonJS dependency with Node's native wrapper.
+            # Emitting it with tsc would inject strict mode into a sloppy script.
+            shutil.copyfile(self.repo / native_module, output / native_module)
         return subprocess.run(["node", str(output / "consumer.mjs")], cwd=self.repo,
                               capture_output=True, text=True)
 
@@ -190,3 +196,59 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
                       additional_export="// @ts-ignore Node supplies the built-in runtime imports\n"
                                         'import runtime, { env } from "node:process";\n'
                                         'if (env !== runtime.env) throw Error("changed");\n')
+
+    def test_commonjs_wrapper_var_redeclarations_keep_the_native_values(self):
+        cases = {
+            "exports": "// @ts-ignore Node wrapper parameter\nvar exports: object;\n"
+                       "export const snapshot = Object.keys(exports!);",
+            "module-block": "if (false) { var module = {exports: {}}; }\n"
+                            "export const snapshot = Object.keys(module!.exports);",
+            "destructuring": "if (false) { var {exports} = {exports: {}}; }\n"
+                             "export const snapshot = Object.keys(exports!);",
+            "hoisted": "export const snapshot = Object.keys(module!.exports);\n"
+                       "// @ts-ignore Node wrapper parameter\nvar module: {exports: object};",
+            "native-arguments": 'import { keys } from "./reader.cjs"; export const snapshot = keys();',
+        }
+        source = self.repo / "pricing.cts"
+        (self.repo / "consumer.mts").write_text('import {snapshot} from "./pricing.cjs";\n'
+                                               'if (!snapshot.some(k=>k.length===5)) throw Error("changed");\n')
+        for case, code in cases.items():
+            with self.subTest(case=case):
+                native = None
+                if case == "native-arguments":
+                    native = "reader.cjs"
+                    (self.repo / native).write_text("if (false) { var arguments; }\n"
+                                                   "exports.keys = () => Object.keys(arguments[2].parent.exports);\n")
+                original = "export function price() { return 7; }\n" + code + "\n"
+                source.write_text(original)
+                self.assertEqual(self.run_consumer(native).returncode, 0)
+                source.write_text(original.replace("function price(", "function subtotal("))
+                self.assertIn("changed", self.run_consumer(native).stderr)
+                source.write_text(original)
+                report = self.run_orquesta("rename", "pricing.cts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+                self.assertNotEqual(report.returncode, 0)
+                self.assertIn("namespace", report.stderr.lower())
+                self.assertEqual(source.read_text(), original)
+
+    def test_var_in_functions_arrows_methods_and_static_blocks_has_its_own_scope(self):
+        self.exercise("pricing.cts", 'export { price as display } from "./pricing.cjs";\n',
+                      'import { display as observed } from "./barrel.mjs";', exposes_namespace=False,
+                      additional_export="function count() { { var exports = {one: 1}; } return Object.keys(exports).length; }\n"
+                                        "const arrow = () => { var module = {exports: {}}; return Object.keys(module.exports).length; };\n"
+                                        "class Box { static { var exports = {}; Object.keys(exports); }\n"
+                                        "method(x: number) { var module = {}; return Object.keys(module).length + arguments.length; } }\n"
+                                        "if (count() + arrow() + new Box().method(1) !== 2) throw Error('local');\n")
+
+    def test_native_function_var_arguments_refers_to_its_own_call(self):
+        (self.repo / "reader.cjs").write_text("exports.keys = function(sample) { var arguments; "
+                                             "return Object.keys(arguments[0]); };\n")
+        source = self.repo / "pricing.cts"
+        source.write_text("export function price() { return 7; }\n"
+                          'import {keys} from "./reader.cjs"; export const snapshot = keys({safe: 1});\n')
+        (self.repo / "consumer.mts").write_text('import {snapshot} from "./pricing.cjs";\n'
+                                               'if (snapshot.join() !== "safe") throw Error("changed");\n')
+        self.assertEqual(self.run_consumer("reader.cjs").returncode, 0)
+        result = self.run_orquesta("rename", "pricing.cts:1:17", "--to", "subtotal", "--apply", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("function subtotal()", source.read_text())
+        self.assertEqual(self.run_consumer("reader.cjs").returncode, 0)
