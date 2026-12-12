@@ -1075,7 +1075,7 @@ class SymbolTests(OrquestaTestCase):
     def test_skip_worktree_bit_set_during_publication_rolls_back(self):
         if not importlib.util.find_spec("rope"):
             self.skipTest("Rope unavailable")
-        source, hidden = Path("pricing.py"), Path(".venv/runner.cfg")
+        source, hidden = Path("pricing.py"), Path(".venv/notes.txt")
         source.write_text("def price(): return 7\n")
         hidden.parent.mkdir()
         hidden.write_text("fixture\n")
@@ -1166,3 +1166,64 @@ class SymbolTests(OrquestaTestCase):
                         "assert EntryPoint('price-cli','pricing:price','console_scripts').load()() == 7"],
                        check=True, capture_output=True)
         self.payload(*args, "--apply")
+
+    def test_existing_dotted_file_does_not_prove_unittest_loads_that_file(self):
+        if not importlib.util.find_spec("rope"):
+            self.skipTest("Rope unavailable")
+        source = Path("pricing.py")
+        source.write_text("import unittest\n\ndef cases(): return unittest.TestSuite()\n")
+        Path("pricing.cases.py").write_text("# unittest transforms this argument into pricing.cases\n")
+        entry = ["python", "-m", "unittest", "pricing.cases.py"]
+        Path(".orquesta.json").write_text(json.dumps({"version": 1, "checks": [
+            {"id": "suite", "paths": ["**"], "command": entry}]}))
+        subprocess.run([sys.executable, "-B", *entry[1:]], check=True, capture_output=True)
+        args = ["rename", "pricing.py:3:5", "--to", "suiteFactory"]
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("policy command", self.invoke(*args, "--apply").stderr)
+        self.assertIn("def cases()", source.read_text())
+
+    def test_npm_inline_commands_and_nested_launchers_require_preview(self):
+        self.require_typescript()
+        model = Path("pricing.mts")
+        model.write_text("export function price() { return 7; }\n")
+        project = Path("package.json")
+        direct = "node --test pricing.test.mts"
+        Path("pricing.test.mts").write_text('import { price } from "./pricing.mts";\nif (price() !== 7) throw Error();\n')
+        args = ["rename", "pricing.mts:1:17", "--to", "subtotal"]
+        inline = 'node --input-type=module -e "import {price} from \'./pricing.mts\'; price()"'
+        project.write_text(json.dumps({"scripts": {"test": inline}}))
+        subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
+        self.assertTrue(self.payload(*args)["incomplete"])
+        self.assertIn("package.json", self.invoke(*args, "--apply").stderr)
+        project.write_text(json.dumps({"scripts": {"test": direct}}))
+        nested = Path("ci/tools/package.json")
+        nested.parent.mkdir(parents=True)
+        nested.write_text(json.dumps({"scripts": {"check": "node -e \"import('./lib.mts')\""}}))
+        self.assertIn(nested.as_posix(), self.invoke(*args, "--apply").stderr)
+        nested.unlink()
+        runner = Path("ci/dispatch.yaml")
+        runner.write_text("run: node --input-type=module -e 'import {price} from \"./pricing.mts\"'\n")
+        self.assertIn(runner.as_posix(), self.invoke(*args, "--apply").stderr)
+        runner.unlink()
+        runner = Path("vite.config.mts")
+        runner.write_text("export default {};\n")
+        self.assertIn(runner.name, self.invoke(*args, "--apply").stderr)
+        runner.unlink()
+        self.payload(*args, "--apply")
+        subprocess.run(["npm", "test", "--silent"], check=True, capture_output=True)
+
+    def test_new_runtime_manifest_after_publication_rolls_back_typescript_edits(self):
+        self.require_typescript()
+        root_module = Path("pricing.mts")
+        root_module.write_text("export function price() { return 7; }\n")
+        manifest = Path("tools/package.json")
+        publish = cmd_symbols.publish_source
+        def add_manifest(*args):
+            publish(*args)
+            manifest.parent.mkdir()
+            manifest.write_text(json.dumps({"scripts": {"ci": "node -e 0"}}))
+        with mock.patch.object(cmd_symbols, "publish_source", side_effect=add_manifest):
+            with self.assertRaisesRegex(cmd_symbols.policy.WorkflowError, "sources changed"):
+                cmd_symbols.analyze("rename", mock.Mock(location=(root_module.name, 1, 17), to="subtotal", apply=True))
+        self.assertIn("function price(", root_module.read_text())
+        self.assertTrue(manifest.is_file())

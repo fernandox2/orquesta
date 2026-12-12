@@ -74,7 +74,7 @@ def location(value):
 
 
 def source_inventory(root, suffixes):
-    paths, omitted = set(), {}
+    paths, omitted, settings = set(), {}, set()
     def note(reason, path):
         examples = omitted.setdefault(reason, [])
         if len(examples) < 3:
@@ -89,6 +89,22 @@ def source_inventory(root, suffixes):
     tracked = set()
     python = ".py" in suffixes
     ignored = {"node_modules", ".venv", "__pycache__"}
+    def outside_engine(relative, executable, in_index):
+        file = root / relative
+        if not in_index and ignored.intersection(Path(relative).parts):
+            return
+        if python and unverified_python_source(root, relative, executable):
+            note("Python source outside Rope's verified formats", relative)
+            return
+        if file.name == "package.json" or (file.name == "tsconfig.json" and not python) or file.name == policy.POLICY_FILE or (
+                python and file.name in PYTEST_CONFIG):
+            settings.add(relative)
+            return
+        if not executable and (file.name in {".gitignore", ".editorconfig", "LICENSE", "NOTICE"}
+                or file.suffix.lower() in {".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}):
+            return
+        note("runtime input outside the verified source and configuration formats", relative)
+
     for entry in policy.split_paths(records):
         header, relative = entry.split("\t", 1)
         status, mode, _, stage = header.split()
@@ -98,8 +114,8 @@ def source_inventory(root, suffixes):
             # The superproject index cannot enumerate consumers in the submodule.
             note("tracked submodule outside the verified source graph", relative)
         if Path(relative).suffix not in suffixes:
-            if python and mode != "160000" and unverified_python_source(root, relative, mode == "100755"):
-                note("Python source outside Rope's verified formats", relative)
+            if mode not in ("160000", "040000"):
+                outside_engine(relative, mode == "100755" or os.access(root / relative, os.X_OK), True)
             continue
         if stage != "0":
             note("unmerged tracked source", relative)
@@ -116,10 +132,11 @@ def source_inventory(root, suffixes):
     for relative in sorted(tracked.union(others)):
         file = root / relative
         if file.suffix not in suffixes:
-            if (python and not ignored.intersection(Path(relative).parts)
-                    and unverified_python_source(root, relative, os.access(file, os.X_OK))):
-                note("Python source outside Rope's verified formats", relative)
+            outside_engine(relative, os.access(file, os.X_OK), False)
             continue
+        if (re.search(r"\.(?:config|setup)\.[cm]?[jt]sx?$", file.name, re.I)
+                or python and file.name in {"setup.py", "noxfile.py", "fabfile.py", "dodo.py", "unittest.py", "pytest.py"}):
+            note("executable project configuration requires manual review", relative)
         if ignored.intersection(Path(relative).parts):
             if relative in tracked:
                 note("tracked source excluded by the symbol engine", relative)
@@ -128,7 +145,7 @@ def source_inventory(root, suffixes):
         elif relative in tracked:
             note("missing tracked source", relative)
     warnings = [reason + ": " + ", ".join(examples) for reason, examples in omitted.items()]
-    return sorted(paths), warnings
+    return sorted(paths), warnings, sorted(settings)
 
 
 def require_materialized_sources(warnings):
@@ -398,6 +415,8 @@ def python_tool_settings(path, data):
         section = "tool:pytest" if path.name == "setup.cfg" else "pytest"
         options = dict(parser[section]) if parser.has_section(section) else {}
         entries = dict(parser["options.entry_points"]) if parser.has_section("options.entry_points") else {}
+        if set(parser.sections()) - {section, "metadata", "options.entry_points"}:
+            raise ValueError("unverified project tool configuration")
         return options, entries, False
     try:
         import tomllib
@@ -405,22 +424,32 @@ def python_tool_settings(path, data):
         try:
             import tomli as tomllib
         except ImportError:
-            if not any(word in data for word in (b"pytest", b"scripts", b"entry", b"plugins", b"\\u", b"\\U")):
-                return {}, {}, False
             raise ValueError("TOML parser unavailable")
     config = tomllib.loads(data.decode("utf-8-sig"))
     entry_points, dynamic = [], False
     if path.name == "pyproject.toml":
+        if config.keys() - {"project", "tool"}:
+            raise ValueError("unverified project tool configuration")
         project = config.get("project", {})
         config = config.get("tool", {})
+        if config.keys() - {"pytest", "poetry", "flit"}:
+            raise ValueError("unverified project tool configuration")
         groups = {"scripts", "gui-scripts", "entry-points"}
         entry_points.extend(project.get(group, {}) for group in groups)
         dynamic = bool(groups.intersection(project.get("dynamic", [])))
         for backend in ("poetry", "flit"):
             options = config.get(backend, {})
+            if options.keys() - {"scripts", "plugins", "entrypoints", "name", "version", "description", "authors"}:
+                raise ValueError("unverified backend configuration")
             entry_points.extend((options.get("scripts", {}), options.get("plugins", {}), options.get("entrypoints", {})))
+    elif config.keys() - {"pytest"}:
+        raise ValueError("unverified project tool configuration")
     table = config.get("pytest", {})
     return {**table, **table.get("ini_options", {})}, entry_points, dynamic
+
+
+def rename_policies(root):
+    return [policy.read_policy(root, required=False), policy.read_policy(root, policy.base_commit(root), required=False)]
 
 
 def pytest_context(root):
@@ -440,7 +469,7 @@ def pytest_context(root):
             if (Path(folder) / directory).is_symlink():
                 raise ValueError("linked directory outside the verified scan")
         files.extend((Path(folder) / n).relative_to(root).as_posix() for n in names if n in (*PYTEST_CONFIG, "conftest.py"))
-    policies = [policy.read_policy(root, required=False), policy.read_policy(root, policy.base_commit(root), required=False)]
+    policies = rename_policies(root)
     environment = [os.environ.get(key, "") for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")]
     digest = hashlib.sha256(json.dumps([sorted(files), policies, environment], sort_keys=True).encode()).hexdigest()
     return files, policies, digest
@@ -461,14 +490,15 @@ def plain_pytest_args(args, cwd=None, root=None):
 
 
 def plain_unittest_args(args, cwd, root):
-    # Dotted names can resolve to module-level suite factories. A whole test
-    # file or ordinary directory discovery does not encode a Python object name.
-    args = [arg for arg in args if arg not in ("-q", "-v", "-b", "-f")]
+    # unittest converts even existing file paths into dotted object selectors.
+    # Only default or explicit discovery has no positional object entry point.
+    safe_flags = {"-q", "-v", "-b", "-f"}
     if args[:1] != ["discover"]:
-        return all(not arg.startswith("-") and Path(arg).suffix == ".py"
-                   and (cwd / arg).is_file() and root in (cwd / arg).resolve().parents for arg in args)
+        return all(arg in safe_flags for arg in args)
     options = iter(args[1:])
     for flag in options:
+        if flag in safe_flags:
+            continue
         value = next(options, "")
         if flag == "-p" and value.endswith(".py") and not any(separator in value for separator in ("/", "\\")):
             continue
@@ -504,13 +534,9 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
         if os.environ.get("PYTEST_PLUGINS") or not plain_pytest_args(shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))):
             warnings.append("Environment overrides may customize pytest collection; inspect the preview.")
         for configured in policies:
-            checks = configured.get("checks", []) + configured.get("benchmarks", [])
-            selected = policy.selected(checks, changed, "critical")
-            for check in checks:
-                # A named entry point is a consumer even if today's edits do not select that check.
-                if check in selected or any(names.search(arg) for arg in check["command"]):
-                    if not verified_collection_command(root, check):
-                        warnings.append(f"Cannot verify pytest collection or named entry points in policy command {check['id']}; inspect the preview.")
+            for check in configured.get("checks", []) + configured.get("benchmarks", []):
+                if any(names.search(arg) for arg in check["command"]) or not verified_collection_command(root, check):
+                    warnings.append(f"Cannot verify pytest collection or named entry points in policy command {check['id']}; inspect the preview.")
     except (OSError, ValueError, policy.WorkflowError) as error:
         return [f"Cannot verify project pytest collection settings: {error}"], {}, None
     directories = {folder for p in changed for folder in Path(p).parents}
@@ -531,6 +557,9 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
             options, entry_points, dynamic = python_tool_settings(path, data)
             if dynamic or names.search(json.dumps(entry_points, ensure_ascii=False)):
                 warnings.append(f"Python package entry points in {relative} need manual review.")
+            known_options = {"addopts", "testpaths", "minversion", "python_functions", "python_files", "python_classes", "required_plugins"}
+            if options.keys() - known_options:
+                warnings.append(f"Unverified pytest collection settings in {relative}; inspect the preview.")
             flags = options.get("addopts", [])
             if isinstance(flags, str):
                 flags = shlex.split(flags)
@@ -542,6 +571,72 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
         except (OSError, UnicodeError, ValueError, AttributeError, TypeError, configparser.Error):
             warnings.append(f"Cannot verify pytest collection settings in {relative}; inspect the preview.")
     return list(dict.fromkeys(warnings)), inputs, context
+
+
+def direct_node_check(command, cwd, root, files):
+    if cwd != root and root not in cwd.parents:
+        return False
+    if command == ["tsc", "--noEmit"]:
+        return (cwd / "tsconfig.json").is_file()
+    if command[:2] != ["node", "--test"] or not command[2:]:
+        return False
+    for arg in command[2:]:
+        if not re.fullmatch(r"(?:\./)?[A-Za-z0-9_][A-Za-z0-9_./-]*", arg) or ".." in Path(arg).parts:
+            return False
+        path = (cwd / arg).resolve()
+        if root not in path.parents or path.relative_to(root).as_posix() not in files:
+            return False
+    return True
+
+
+def runtime_settings(root, settings, files, names, python, configuration):
+    warnings, scripts = [], {}
+    for relative in settings:
+        path = root / relative
+        try:
+            if path.resolve() != path or not path.is_file() or path.stat().st_size > 1024 * 1024:
+                raise ValueError
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if str(path) in configuration and configuration[str(path)] != digest:
+                raise ValueError("configuration changed since language analysis")
+            configuration[str(path)] = digest
+            data = raw.decode("utf-8-sig")
+            if path.suffix == ".json":
+                value = json.loads(data)
+                if not isinstance(value, dict):
+                    raise ValueError
+                data = json.dumps(value, ensure_ascii=False)
+            if names.search(data):
+                warnings.append(f"A symbol name is present in runtime configuration {relative}; inspect the preview.")
+            if path.name == "package.json":
+                metadata = {"name", "version", "private", "type", "description", "license", "author", "contributors",
+                            "repository", "homepage", "bugs", "keywords", "engines", "packageManager", "dependencies",
+                            "devDependencies", "peerDependencies", "optionalDependencies", "scripts"}
+                commands = value.get("scripts", {})
+                if value.keys() - metadata or not isinstance(commands, dict):
+                    raise ValueError
+                for script, command in commands.items():
+                    if not isinstance(command, str) or not direct_node_check(command.split(" "), path.parent, root, files):
+                        raise ValueError
+                scripts[path.parent] = commands
+            elif path.name == "tsconfig.json" and value.keys() - {"compilerOptions", "files", "include", "exclude", "$schema"}:
+                raise ValueError
+        except (OSError, UnicodeError, ValueError):
+            warnings.append(f"Unverified runtime configuration or executable commands in {relative}; inspect the preview.")
+    if python:
+        return warnings, None
+    policies = rename_policies(root)
+    for configured in policies:
+        for entry in configured.get("checks", []) + configured.get("benchmarks", []):
+            command = entry["command"]
+            cwd = (root / entry.get("cwd", ".")).resolve()
+            script = (command[2] if len(command) == 3 and command[:2] == ["npm", "run"] else
+                      "test" if command == ["npm", "test"] else None)
+            if (any(names.search(arg) for arg in command) or
+                    not (direct_node_check(command, cwd, root, files) or script in scripts.get(cwd, {}))):
+                warnings.append(f"Unverified runtime policy command {entry['id']}; inspect the preview.")
+    return warnings, hashlib.sha256(json.dumps(policies, sort_keys=True).encode()).hexdigest()
 
 
 def pytest_collection_hook(name):
@@ -871,16 +966,19 @@ def verify_configuration(inputs):
 
 
 def verify_sources(root, suffixes, expected, collection_context=None):
-    paths, omissions = source_inventory(root, suffixes)
+    paths, omissions, settings = source_inventory(root, suffixes)
     require_materialized_sources(omissions)
     if collection_context is not None:
         try:
-            _, _, current = pytest_context(root)
+            if ".py" in suffixes:
+                _, _, current = pytest_context(root)
+            else:
+                current = hashlib.sha256(json.dumps(rename_policies(root), sort_keys=True).encode()).hexdigest()
         except (OSError, ValueError, policy.WorkflowError) as error:
-            raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.") from error
+            raise policy.WorkflowError("Runtime or pytest collection configuration changed. Run the command again.") from error
         if current != collection_context:
-            raise policy.WorkflowError("Python pytest collection configuration changed. Run the command again.")
-    if paths != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
+            raise policy.WorkflowError("Runtime or pytest collection configuration changed. Run the command again.")
+    if sorted(paths + settings) != sorted(expected) or any(file_stamp(root / p) != stamp for p, stamp in expected.items()):
         raise policy.WorkflowError("Repository sources changed during analysis or publication. Run the command again.")
 
 
@@ -961,14 +1059,18 @@ def analyze(command, args):
             with rename_lock(lock):
                 if journal.exists():
                     recover(root, journal)
-    paths, omissions = source_inventory(root, suffixes)
+    paths, omissions, settings = source_inventory(root, suffixes)
     if apply:
         require_materialized_sources(omissions)
     if file not in paths:
         raise policy.WorkflowError("Choose a Git-visible Python or TypeScript/JavaScript source file.")
     linked = {p for p in paths if (root / p).resolve() != root / p}
     regular = [p for p in paths if p not in linked]
-    stamps = {p: file_stamp(root / p) for p in regular} if apply else {}
+    if any(not (root / p).is_file() or (root / p).resolve() != root / p for p in settings):
+        omissions.append("Missing or linked runtime configuration in the checkout")
+        if apply:
+            require_materialized_sources(omissions)
+    stamps = {p: file_stamp(root / p) for p in regular + settings} if apply else {}
     report = engine_report(root, {"file": file, "line": line, "column": column,
                                   "to": new_name, "files": [p for p in regular if not p.endswith(".pyi")],
                                   "impact": command == "impact"}, python)
@@ -989,12 +1091,30 @@ def analyze(command, args):
     if command == "rename":
         scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Package exports, test definitions and runner hooks require manual review." if python else
                   " Apply covers ordinary module functions and primitive constants, with static named imports or reexports.")
-        scope += " Generated files, external callers and runtime registrations require separate review."
+        scope += " Automatic application requires verified test commands and project configurations. Generated files, external callers and runtime registrations require separate review."
     report.update(references=refs, tests=sorted(p for p in by_file if is_test(p)), scope=scope, status="analyzed")
     if command == "impact":
         return report
     if new_name == symbol:
         raise policy.WorkflowError("The new name is identical to the current symbol.")
+    names = re.compile(r"(?<![\w$])(?:" + re.escape(symbol) + "|" + re.escape(new_name) + r")(?![\w$])")
+    # The language analysis also stamped local configuration that Git ignores.
+    settings = set(settings)
+    extra_names = set(PYTEST_CONFIG) if python else {"package.json", "tsconfig.json"}
+    for entry, digest in configuration.items():
+        path = Path(entry)
+        if (digest and path.name in extra_names and root in path.parents
+                and "node_modules" not in path.relative_to(root).parts):
+            settings.add(path.relative_to(root).as_posix())
+    try:
+        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration)
+    except (OSError, ValueError, policy.WorkflowError) as error:
+        runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
+    if runtime_warnings:
+        report["incomplete"] = True
+        report["warnings"].extend(runtime_warnings)
+    if not python:
+        collection_context = policy_context
     if python:
         namespace_paths = [p for p in paths if new_name in
                            {unicodedata.normalize("NFKC", part) for part in Path(p).with_suffix("").parts}]
