@@ -167,3 +167,82 @@ class PythonSymbolContextTests(OrquestaTestCase):
         self.assertNotEqual(self.rename("--apply").returncode, 0)
         config.write_text("[tool.pytest.ini_options]\naddopts='-q'\n")
         self.assertEqual(self.rename("--apply").returncode, 0)
+
+    def test_enumerating_an_imported_binding_uses_its_actual_scope(self):
+        caller = self.repo / "consumer.py"
+        for inspect_names in ("dir()", "dir(*())", "builtins.dir()", "list(globals())", "list(locals())", "list(vars())", "list_names()"):
+            with self.subTest(inspect_names=inspect_names):
+                caller.write_text("import builtins\nfrom builtins import dir as list_names\nfrom pricing import price\n"
+                                  f"assert price() == 7\nprint(sorted(n for n in {inspect_names} if not n.startswith('_')))\n")
+                before = self.execute(caller.name)
+                self.assertEqual(before.returncode, 0, before.stderr)
+                self.assertIn("price", before.stdout)
+                blocked = self.rename("--apply")
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn(caller.name, blocked.stderr)
+                self.assertEqual(self.execute(caller.name).stdout, before.stdout)
+        caller.write_text("from pricing import price\ndef independent(x): return sorted(dir()), sorted(locals())\n"
+                          "assert price() == 7\nprint(independent(2), 'real' in dir(2))\n")
+        (self.repo / "unrelated.py").write_text("def names(x): return sorted(dir()), sorted(locals())\n")
+        qualified = self.repo / "qualified.py"
+        qualified.write_text("import pricing\nassert pricing.price() == 7\nassert 'currency' not in dir()\n")
+        self.assertEqual(self.execute(qualified.name).returncode, 0)
+        before = self.execute(caller.name).stdout
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.execute(caller.name).stdout, before)
+        self.assertEqual(self.execute(qualified.name).returncode, 0)
+
+    def test_indented_markdown_retains_import_and_qualified_calls_in_one_example(self):
+        blocks = [
+            "# Here's an example\n    import pricing\n    assert pricing.price() == 7\n",
+            "Here's an example.\n\n    import pricing\n    assert pricing.price() == 7\n",
+            "> Here's an example.\n>\n>     import pricing as api\n>\n>     assert api.price() == 7\n",
+            "1. Here's an example.\n\n       import pricing as api\n       assert api.price() == 7\n",
+        ]
+        renderer = (sys.executable if importlib.util.find_spec("markdown_it") else os.environ.get("ORQUESTA_TEST_COMMONMARK_PYTHON"))
+        script = ("from markdown_it import MarkdownIt\nfrom pathlib import Path\n"
+                  "blocks = [t.content for t in MarkdownIt('commonmark').parse(Path('README.md').read_text()) "
+                  "if t.type in ('fence', 'code_block')]\nassert len(blocks) == 1\nexec(compile(blocks[0], 'README.md', 'exec'))\n")
+        for text in blocks:
+            with self.subTest(text=text):
+                self.guide.write_text(text)
+                if renderer:
+                    subprocess.run([renderer, "-B", "-c", script], cwd=self.repo, check=True, capture_output=True)
+                result = self.rename("--apply")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(self.guide.name, result.stderr)
+        self.guide.write_text("Here's a price guide.\n\n    import pricing as api\n    assert api.currency == 'CLP'\n")
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if renderer:
+            subprocess.run([renderer, "-B", "-c", script], cwd=self.repo, check=True, capture_output=True)
+
+    def test_static_project_helpers_follow_verified_imports_and_reject_dynamic_or_cyclic_paths(self):
+        caller = self.repo / "consumer.py"
+        rate, base = self.repo / "rates.py", self.repo / "base.py"
+        direct = "def rate(cents): return (cents + 1) * 2\n"
+        chain = "from base import unit\ndef rate(cents): return unit(cents) * 2\n"
+        for use, implementation in (("from rates import rate\ndef price(cents): return rate(cents)\n", direct),
+                                    ("from rates import rate as compute\ndef price(cents): return compute(cents)\n", chain),
+                                    ("import rates as fees\ndef price(cents): return fees.rate(cents)\n", chain)):
+            self.model.write_text(use)
+            rate.write_text(implementation)
+            base.write_text("def unit(cents): return cents + 1\n")
+            caller.write_text("from pricing import price\nassert price(3) == 8\n")
+            self.assertEqual(self.execute(caller.name).returncode, 0)
+            loc = "pricing.py:2:5"
+            result = self.run_orquesta("rename", loc, "--to", "subtotal", "--apply", cwd=self.repo,
+                                       env_extra={"ORQUESTA_PYTHON": sys.executable})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.execute(caller.name).returncode, 0)
+        self.model.write_text("from rates import rate\ndef price(cents): return rate(cents)\n")
+        caller.write_text("from pricing import price\nassert price(3) == 8\n")
+        for program in ("import inspect\ndef unit(cents): return len(inspect.currentframe().f_globals) + cents\n",
+                        "from rates import rate\ndef unit(cents): return rate(cents)\n"):
+            base.write_text(program)
+            result = self.run_orquesta("rename", loc, "--to", "subtotal", "--apply", cwd=self.repo,
+                                       env_extra={"ORQUESTA_PYTHON": sys.executable})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pricing.py", result.stderr)
+            self.assertIn("def price", self.model.read_text())
