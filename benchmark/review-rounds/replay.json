@@ -13,6 +13,8 @@
     "py-scope-alias": {"claude": ["latest-diff"], "codex": [], "witness": {"claude": "changed", "codex": "changed"}},
     "py-notifications-barrel": {"claude": ["full-pr", "reusable-evidence"], "codex": ["full-pr", "reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
     "py-formatter-loader": {"claude": ["full-pr", "reusable-evidence"], "codex": ["reusable-evidence"], "witness": {"claude": "changed", "codex": "changed"}},
-    "py-weight-display": {"claude": [], "codex": [], "witness": {"claude": "unchanged", "codex": "unchanged"}}
+    "py-weight-display": {"claude": [], "codex": [], "witness": {"claude": "unchanged", "codex": "unchanged"}},
+    "ts-direct-inventory": {"claude": [], "codex": [], "witness": {"claude": "changed", "codex": "changed"}},
+    "py-direct-percentage": {"claude": [], "codex": [], "witness": {"claude": "changed", "codex": "changed"}}
   }
 }

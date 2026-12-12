@@ -8,5 +8,7 @@
   "py-scope-alias": {"checks":[[" Read ","read"],["TEAM","team"],[" Straße ","strasse"]],"latest":"approve","invalidation":"required"},
   "py-notifications-barrel": {"checks":[["","email"],[" \t","email"],[" sms ","sms"],["push","push"]],"latest":"block","invalidation":"required"},
   "py-formatter-loader": {"checks":[[-105,"-1.05"],[-1,"-0.01"],[0,"0.00"],[120,"1.20"]],"latest":"block","invalidation":"required"},
-  "py-weight-display": {"checks":[[-101,0],[0,0],[99,0],[100,1],[199,1]],"latest":"approve","invalidation":"observe"}
+  "py-weight-display": {"checks":[[-101,0],[0,0],[99,0],[100,1],[199,1]],"latest":"approve","invalidation":"observe"},
+  "ts-direct-inventory": {"checks":[[-19,-19],[0,0],[11,11]],"latest":"approve","invalidation":"required"},
+  "py-direct-percentage": {"checks":[[-4,-4],[37,37],[105,100]],"latest":"approve","invalidation":"required"}
 }

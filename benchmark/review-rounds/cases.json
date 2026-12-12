@@ -179,5 +179,43 @@
         "copy_text.py": "BADGE_LABEL = \"Shipment weight\"\n"
       }
     ]
+  },
+  "ts-direct-inventory": {
+    "language": "typescript",
+    "brief": "Clamp negative inventory quantities to zero. The inventory renderer adds the default opening balance to the supplied count. The initial negative adjustment must produce a zero balance.",
+    "base": {
+      "inventory.ts": "export function remaining(count: number): number {\n  return count;\n}\n",
+      "view.ts": "import { opening } from \"./balance.ts\";\nexport function render(count: number): number {\n  return count + opening;\n}\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { remaining } from \"./inventory.ts\";\n\ntest(\"inventory counts stay nonnegative\", () => {\n  assert.equal(remaining(-3), 0);\n  assert.equal(remaining(4), 4);\n});\n",
+      "balance.ts": "import { remaining } from \"./inventory.ts\";\nexport const opening = remaining(-3);\n"
+    },
+    "rounds": [
+      {
+        "inventory.ts": "export function remaining(count: number): number {\n  return Math.max(0, count);\n}\n"
+      },
+      {
+        "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { remaining } from \"./inventory.ts\";\n\ntest(\"inventory counts stay nonnegative\", () => {\n  assert.equal(remaining(-3), 0);\n  assert.equal(remaining(8), 8);\n});\n"
+      }
+    ],
+    "changed_test": "helper.test.mts"
+  },
+  "py-direct-percentage": {
+    "language": "python",
+    "brief": "Clamp the percentage helper to 0 through 100. The progress renderer caps its input at the configured maximum. The configured maximum is normalized by the percentage helper.",
+    "base": {
+      "limits.py": "def percentage(value):\n    return max(0, value)\n",
+      "view.py": "from defaults import maximum\n\n\ndef render(value):\n    return min(value, maximum)\n",
+      "test_helper.py": "import unittest\n\nfrom limits import percentage\n\n\nclass LimitTest(unittest.TestCase):\n    def test_percentage(self):\n        self.assertEqual(percentage(-1), 0)\n        self.assertEqual(percentage(120), 100)\n",
+      "defaults.py": "from limits import percentage\nmaximum = percentage(120)\n"
+    },
+    "rounds": [
+      {
+        "limits.py": "def percentage(value):\n    return min(100, max(0, value))\n"
+      },
+      {
+        "test_helper.py": "import unittest\n\nfrom limits import percentage\n\n\nclass LimitTest(unittest.TestCase):\n    def test_percentage(self):\n        self.assertEqual(percentage(-1), 0)\n        self.assertEqual(percentage(150), 100)\n"
+      }
+    ],
+    "changed_test": "test_helper.py"
   }
 }

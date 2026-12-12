@@ -1,4 +1,6 @@
 import json
+import os
+from unittest import mock
 import shutil
 import subprocess
 import sys
@@ -15,10 +17,43 @@ class ReviewRoundsBenchmarkTests(OrquestaTestCase):
         cases = json.loads((Path(ROOT) / "benchmark/review-rounds/cases.json").read_bytes())
         for language in ("typescript", "python"):
             rows = [case for case in cases.values() if case["language"] == language]
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 6)
             self.assertTrue(any(case.get("changed_test") in case["rounds"][1] for case in rows))
             self.assertTrue(any(case.get("new_consumer") in case["rounds"][1] for case in rows))
             self.assertTrue(any(all("copy" in path for path in case["rounds"][1]) for case in rows))
+
+    def test_direct_controls_verify_real_source_and_consumer_in_both_rounds(self):
+        import orquesta_policy as policy
+        import orquesta_review_evidence as evidence
+
+        cases = json.loads((Path(ROOT) / "benchmark/review-rounds/cases.json").read_bytes())
+        controls = (("py-direct-percentage", "percentage", "limits.py", "defaults.py", "test_helper.py"),
+                    ("ts-direct-inventory", "remaining", "inventory.ts", "balance.ts", "helper.test.mts"))
+        for key, symbol, source, consumer, test_path in controls:
+            with self.subTest(case=key):
+                case = cases[key]
+                if key.startswith("ts-"):
+                    node = shutil.which("node")
+                    if not node or tuple(map(int, subprocess.check_output([node, "--version"], text=True).strip()[1:].split("."))) < (22, 18):
+                        self.skipTest("TypeScript controls require Node.js 22.18+")
+                directory = Path(self.tmp) / key
+                directory.mkdir()
+                files = case["base"].copy()
+                command = ([sys.executable, "-B", "-m", "unittest", test_path] if key.startswith("py-")
+                           else ["node", "--test", test_path])
+                for edits in case["rounds"]:
+                    files.update(edits)
+                    for name, content in files.items():
+                        (directory / name).write_text(content, encoding="utf-8")
+                    with mock.patch.dict(os.environ, {"PYTHONPATH": "", "NODE_OPTIONS": ""}):
+                        code, _, _, ran, _, calls = policy.run_test_check(directory, {"id": "smoke", "command": command})
+                    self.assertEqual((code, ran), (0, test_path))
+                    binding = {"path": source, "symbol": symbol, "line": 1}
+                    targets = evidence.verified_test_targets(directory, {"command": command}, test_path,
+                                                             files[test_path], calls)
+                    self.assertIn(binding, targets)
+                    self.assertTrue(evidence.verified_consumer(directory, {"path": consumer, "symbol": symbol, "line": 2},
+                                                               binding, "."))
 
     def benchmark(self, *arguments):
         result = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], env=self.env,
@@ -37,18 +72,18 @@ class ReviewRoundsBenchmarkTests(OrquestaTestCase):
         data = json.loads(stdout)
         self.assertEqual(data["source"], "synthetic-replay")
         self.assertEqual(data["human_measurements"], "unperformed")
-        self.assertEqual(len(data["pairs"]), 20)
+        self.assertEqual(len(data["pairs"]), 24)
         for provider in ("claude", "codex"):
             self.assertFalse(self.fake_calls(provider))
             report = data["summary"][provider]
             for language in ("typescript", "python"):
-                self.assertEqual(report[language]["full-pr"]["pairs"], 5)
-            self.assertEqual(report["all"]["consumer_evidence"]["required"], 8)
+                self.assertEqual(report[language]["full-pr"]["pairs"], 6)
+            self.assertEqual(report["all"]["consumer_evidence"]["required"], 10)
         claude = data["summary"]["claude"]["all"]
-        self.assertEqual(claude["full-pr"]["tokens_per_accepted"], 8500)
+        self.assertEqual(claude["full-pr"]["tokens_per_accepted"], 6800)
         self.assertEqual(claude["latest-diff"]["escaped_defects"], 5)
-        self.assertEqual(claude["consumer_evidence"], {"required": 8, "delta_reported": 8, "linked": 8, "confirmed": 7})
-        self.assertEqual(data["summary"]["codex"]["all"]["consumer_evidence"]["confirmed"], 8)
+        self.assertEqual(claude["consumer_evidence"], {"required": 10, "delta_reported": 10, "linked": 10, "confirmed": 9})
+        self.assertEqual(data["summary"]["codex"]["all"]["consumer_evidence"]["confirmed"], 10)
 
     def test_public_launchers_keep_review_bases_and_evidence_isolated(self):
         self.env["ORQUESTA_PYTHON"] = sys.executable

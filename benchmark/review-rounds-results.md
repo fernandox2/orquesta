@@ -29,7 +29,7 @@ Token counts include input, cache reads, cache writes and output from both round
 - **Claude** bound 10/10 second rounds to the prior receipt, confirmed 8/8 expected invalidations, and used a reduced review scope in 0/10 second rounds. The recorded reasons were `unknown-dependencies` (10).
 - **Codex** bound 10/10 second rounds to the prior receipt, confirmed 8/8 expected invalidations, and used a reduced review scope in 0/10 second rounds. The recorded reasons were `missing-witness` (6), `unknown-dependencies` (3), `witness-context-unavailable` (1).
 
-The 20% savings criterion for enabling incremental review remains unqualified. The holdout included two test-only histories eligible for a smaller scope when a reviewer linked the implementation, caller, and executed test. Missing links required a full independent review. The plugin exposes evidence reuse as an explicit pilot.
+The 20% savings criterion for enabling incremental review remains unqualified. The measured candidate allowed the two test-only histories to narrow when the reviewer linked the implementation, caller and executed test. Later product revisions keep these alias and reexport cases at full scope and add two direct-import controls to the default corpus. Missing links required a full independent review. The plugin exposes evidence reuse as an explicit pilot.
 
 ## Reproduction and scope
 

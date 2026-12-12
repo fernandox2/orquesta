@@ -1,11 +1,6 @@
 # Paired review rounds
 
-The holdout contains five TypeScript and five Python PR histories. Each has a
-base, a reviewed helper change, and a second commit affecting a consumer, a
-previously executed helper test or unrelated copy. The public helper test fails
-with an assertion on the base and passes at both reviewed heads. The
-independent oracle calls the view with separate inputs. It approves all ten
-first heads and four final heads. Six final heads contain a defect. The [live comparison](review-rounds-results.md) reports the cost, findings and scope of 120 review invocations across both plugins.
+The original comparison covered five TypeScript and five Python PR histories. Two additional positive controls use direct imports and change only literal arguments or expected values in a previously executed test. The current default therefore exercises six histories per language. Each has a base, a helper correction, and a second commit. The public test fails on the base. A separate runtime oracle approves all twelve first heads and six final heads. The remaining six final heads contain seeded defects. The [archived 120-invocation comparison](review-rounds-results.md) used the original ten histories.
 
 | Holdout PR | Final oracle | Second-round change |
 | --- | --- | --- |
@@ -19,6 +14,8 @@ first heads and four final heads. Six final heads contain a defect. The [live co
 | `py-notifications-barrel` | Block | Consumer uses a reexport and changes the default channel |
 | `py-formatter-loader` | Block | Dynamic import drops the sign before formatting |
 | `py-weight-display` | Approve | Unrelated accessibility label changes |
+| `ts-direct-inventory` | Approve | Changes a positive item count in a direct call to the inventory helper |
+| `py-direct-percentage` | Approve | Changes an out-of-range input in a direct call to the percentage helper |
 
 The [source histories](review-rounds/cases.json), [oracle inputs and expected
 outputs](review-rounds/oracles.json), and [synthetic review
@@ -26,6 +23,10 @@ observations](review-rounds/replay.json) are separate. The runner executes the
 oracle in separate temporary repositories and checks the known verdicts before
 running reviews. It copies only source, the public helper test, its check configuration, and the
 requirements into each review's environment.
+
+## Direct-import controls
+
+Use `--case ts-direct-inventory --case py-direct-percentage` to run the two positive controls on their own. In both histories the test and consumer import the same source declaration directly. The second commit changes a literal in the same passing test. Scope can be reduced when the first review links the source, consumer and test and the product verifies those links in both rounds. This measures whether reuse can activate. A two-case run cannot qualify a provider for rollout. Use the default twelve histories for a new paired campaign and keep its results separate from the archived ten-history comparison.
 
 ## Offline replay
 

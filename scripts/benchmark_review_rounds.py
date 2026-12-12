@@ -124,7 +124,7 @@ def qualify_case(root, env, name, case, oracle):
     fingerprints = {(start, end): scope_fingerprint(root, env, start, end)
                     for start, end in [(base, heads[0]), (base, heads[1]), tuple(heads)]}
     return {"base": base, "heads": heads, "latest_paths": latest_paths, "verdicts": verdicts[1:], "fingerprints": fingerprints,
-            "invalidation_expected": oracle["invalidation"] == "required"}
+            "changed_test": changed_test, "invalidation_expected": oracle["invalidation"] == "required"}
 
 
 def score_round(provider, base, head, expected, result, fingerprint, incremental=False):
@@ -181,7 +181,7 @@ def replay_round(replay, case_name, provider, arm, index, base, head, history):
     blocked = index == 1 and arm in case[provider]
     fingerprint = history["fingerprints"][base, head]
     consumer = "view.ts" if case_name.startswith("ts-") else "view.py"
-    witness = {"ts-shipping-barrel": "helper.test.mts", "py-scope-alias": "test_helper.py"}.get(case_name)
+    witness = history.get("changed_test")
     claim = {"kind": "claim", "statement": "The check or caller exercises the normalization helper.",
              "dependencies": [{"role": "test" if witness else "consumer", "path": witness or consumer}]}
     receipt = {"version": 1, "provider": provider, "head": head, "base": base, "mode": "full",
