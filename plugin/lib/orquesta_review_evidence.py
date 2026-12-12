@@ -374,10 +374,16 @@ def python_test_shape(source):
     unittest_module = False
     for node in tree.body:
         if isinstance(node, ast.Import):
-            unittest_module |= any(name.name == "unittest" and not name.asname for name in node.names)
+            if any(name.name != "unittest" or name.asname for name in node.names):
+                return None
+            unittest_module = True
         elif isinstance(node, ast.ImportFrom):
-            imported.update(name.asname or name.name for name in node.names)
+            bindings = {name.asname or name.name for name in node.names}
+            if bindings & {"*", "load_tests", "unittest"} or any(name.startswith("__") for name in bindings):
+                return None
+            imported.update(bindings)
         elif (isinstance(node, ast.ClassDef) and unittest_module and not node.decorator_list
+              and node.name not in ("load_tests", "unittest") and not node.name.startswith("__")
               and not node.keywords and len(node.bases) == 1
               and isinstance(node.bases[0], ast.Attribute) and node.bases[0].attr == "TestCase"
               and isinstance(node.bases[0].value, ast.Name) and node.bases[0].value.id == "unittest"):

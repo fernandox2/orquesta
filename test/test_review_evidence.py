@@ -167,6 +167,27 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.assertEqual(second["comparison"]["reason"], "unverified-test-command")
                 self.assertEqual(second["mode"], "full")
 
+    def test_unittest_load_tests_hook_can_replace_the_named_suite(self):
+        fixture, _, _, test, _ = self.checkout("claude")
+        path = fixture.root / test
+        write_file(path, path.read_text().replace("class InvoiceTests", "from selection import choose as load_tests\n\n"
+                                                  "class InvoiceTests"))
+        write_file(fixture.root / "selection.py", "import unittest\n"
+                   "def choose(loader, standard_tests, pattern):\n"
+                   "    return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])\n")
+        fixture.git("add", "selection.py", test, cwd=fixture.root)
+        fixture.git("commit", "-qm", "One alternative test in this suite", cwd=fixture.root)
+        fixture.review_base = fixture.git("rev-parse", "HEAD", cwd=fixture.root)
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed change", cwd=fixture.root)
+        self.review(fixture)
+        # The ignored test now has a false assertion, yet the runner still exits 0.
+        write_file(path, path.read_text().replace("0x2", "999"))
+        second = self.review(fixture)
+        self.assertEqual(second["comparison"]["witness_checks"], {"unit": "passed"})
+        self.assertEqual(second["comparison"]["reason"], "dependency-surface-changed")
+        self.assertEqual(second["mode"], "full")
+
     def test_local_policy_test_is_observed_but_needs_full_review(self):
         fixture, _, _, test, _ = self.checkout("claude")
         fixture.git("rm", ".orquesta.json", cwd=fixture.root)
