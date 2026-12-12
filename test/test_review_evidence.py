@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import subprocess
+import sys
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -166,6 +168,49 @@ class SuccessiveReviewTests(unittest.TestCase):
                 self.assertEqual(second["comparison"]["witness_checks"], {"unit": "passed"})
                 self.assertEqual(second["comparison"]["reason"], "unverified-test-command")
                 self.assertEqual(second["mode"], "full")
+
+    def test_optimized_bare_assert_never_counts_as_an_executed_witness(self):
+        fixture, source, _, test, _ = self.checkout("claude")
+        calls = Path(fixture.tmp) / "assertion-calls"
+        write_file(fixture.root / source, f"from pathlib import Path\ndef quantity():\n"
+                   f"    Path({str(calls)!r}).touch()\n    return 2\n")
+        path = fixture.root / test
+        write_file(path, path.read_text().replace("self.assertEqual(quantity(), 0x2)", "assert quantity() == 2"))
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed test with a bare assertion", cwd=fixture.root)
+        optimized = {"PYTHONOPTIMIZE": "1"}
+        self.review(fixture, env_extra=optimized)
+        cached = self.review(fixture, env_extra=optimized)["comparison"]
+        self.assertEqual((cached["scope"], cached["witness_checks"], cached["executed_test_files"]),
+                         ("full", {"unit": "replayed"}, {}))
+        write_file(path, path.read_text().replace("== 2", "== 999"))
+        fresh = self.review(fixture, env_extra=optimized)["comparison"]
+        self.assertEqual((fresh["scope"], fresh["witness_checks"], fresh["executed_test_files"]),
+                         ("full", {"unit": "passed"}, {}))
+        self.assertFalse(calls.exists())
+        # The check launcher can select an optimized interpreter even if the parent
+        # environment and the configured argv contain no optimization flag.
+        fixture.fake("python", "os.execv(sys.executable, [sys.executable, '-O', *ARGV])")
+        hidden = self.review(fixture, env_extra={"PYTHONOPTIMIZE": "0"})["comparison"]
+        self.assertEqual((hidden["scope"], hidden["executed_test_files"]), ("full", {}))
+        self.assertFalse(calls.exists())
+        command = ["-B", "-m", "unittest", test]
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONOPTIMIZE"}
+        flag = subprocess.run([sys.executable, "-O", *command], cwd=fixture.root, env=env, capture_output=True)
+        self.assertEqual(flag.returncode, 0)
+        self.assertIn(b"Ran 1 test", flag.stderr)
+        self.assertFalse(calls.exists())
+        plain = subprocess.run([sys.executable, *command], cwd=fixture.root, env=env, capture_output=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertTrue(calls.exists())
+        self.assertIsNone(evidence.python_test_shape(path.read_text()))
+        safe = path.read_text().replace("assert quantity() == 999", "self.assertEqual(quantity(), 999)")
+        self.assertIsNotNone(evidence.python_test_shape(safe))
+        write_file(path, safe)
+        calls.unlink()
+        safe_run = subprocess.run([sys.executable, "-O", *command], cwd=fixture.root, env=env, capture_output=True)
+        self.assertNotEqual(safe_run.returncode, 0)
+        self.assertTrue(calls.exists())
 
     def test_unittest_load_tests_hook_can_replace_the_named_suite(self):
         fixture, _, _, test, _ = self.checkout("claude")

@@ -57,6 +57,24 @@ class ReviewAdjudicationTests(unittest.TestCase):
         self.assertEqual((delta["escaped_defects_delta"], delta["new_misses"]), (0, 1))
         self.assertEqual([row["case"] for row in delta["paired_quality"] if row["new_miss"]], ["ts-archive-alias"])
         pair = next(p for p in pairs if p["case"] == "ts-archive-alias")
+        # Total defect escapes are tied, but the candidate newly lets this specific
+        # defective head through even when the control's blocking explanation was unsupported.
+        control_review = pair["arms"]["full-pr"]["rounds"][-1]
+        control_review["defect_detection"] = "unsupported"
+        result = summary()
+        compared = result["all"]["compared_to_full_pr"]["reusable-evidence"]
+        self.assertEqual((compared["escaped_defects_delta"], compared["new_misses"],
+                          compared["new_false_approvals"], compared["new_review_errors"]), (0, 0, 1, 0))
+        regression = next(r for r in compared["paired_quality"] if r["case"] == pair["case"])
+        self.assertEqual(regression["new_false_approval_rounds"], [2])
+        self.assertFalse(result["qualification"]["meets_target"])
+        candidate_review = pair["arms"]["reusable-evidence"]["rounds"][-1]
+        candidate_review["receipt_current"] = False
+        compared = summary()["all"]["compared_to_full_pr"]["reusable-evidence"]
+        self.assertEqual((compared["new_review_errors"], compared["new_false_approvals"]), (1, 0))
+        self.assertIsNone(summary()["qualification"]["meets_target"])
+        candidate_review["receipt_current"] = True
+        control_review["defect_detection"] = "detected"
         for p in pairs:
             if p["language"] == "typescript":
                 p["consumer_evidence"]["delta_applied"] = False

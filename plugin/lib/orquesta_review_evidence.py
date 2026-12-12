@@ -161,6 +161,7 @@ def compare(root, current, data, brief, previous, report, time_left):
     configured = {item["id"]: item for item in data.get("checks", [])}
     witnesses = {}
     executed_tests = {}
+    unverified_tests = {}
     for item in claims:
         for link in item["dependencies"]:
             saved = link.pop("previous")
@@ -173,12 +174,12 @@ def compare(root, current, data, brief, previous, report, time_left):
         if not name or name in witnesses or name not in configured:
             continue
         observed = checks.get(name, {})
+        executed = None
         if observed.get("status") != "pass":
             witnesses[name] = observed.get("status", "not-selected")
         elif not observed.get("cached"):
             witnesses[name] = "passed"
-            if observed.get("executed_test_file"):
-                executed_tests[name] = observed["executed_test_file"]
+            executed = observed.get("executed_test_file")
         else:
             target = policy.explicit_test_file(configured[name])
             code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left(),
@@ -191,12 +192,20 @@ def compare(root, current, data, brief, previous, report, time_left):
                 raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
             witnesses[name] = "replayed"
             if policy.passed_single_test(target, detail):
-                executed_tests[name] = target
+                executed = target
+        if executed and executed.endswith(".py"):
+            source = read_source(root, executed, MAX_TEST_BYTES)
+            if not source or python_test_shape(source) is None:
+                unverified_tests[name] = executed
+                continue
+        if executed:
+            executed_tests[name] = executed
     return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
             "previous_provider": previous["provider"],
             "changed_paths": sorted(delta), "unavailable_paths": unknown,
             "partial": bool(previous.get("files_truncated") or len(current["paths"]) > MAX_FILES),
-            "claims": claims, "witness_checks": witnesses, "executed_test_files": executed_tests}
+            "claims": claims, "witness_checks": witnesses, "executed_test_files": executed_tests,
+            **({"unverified_test_files": unverified_tests} if unverified_tests else {})}
 
 
 def prompt(comparison):
@@ -402,17 +411,14 @@ def python_test_shape(source):
     lines = [row.encode("utf-8") for row in source.split("\n")]
     replacements = []
     for statement in tests[0].body:
-        if (isinstance(statement, ast.Assert) and isinstance(statement.test, ast.Compare)
-                and len(statement.test.ops) == 1 and isinstance(statement.test.ops[0], ast.Eq)
-                and not statement.msg):
-            actual, expected = statement.test.left, statement.test.comparators[0]
-        elif (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
-              and isinstance(statement.value.func, ast.Attribute) and statement.value.func.attr == "assertEqual"
-              and isinstance(statement.value.func.value, ast.Name) and statement.value.func.value.id == "self"
-              and not statement.value.keywords and len(statement.value.args) == 2):
-            actual, expected = statement.value.args
-        else:
+        # The runner's summary cannot distinguish an evaluated assert from one stripped by
+        # an optimized interpreter, wrapper or environment. Require an ordinary method call.
+        if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                and isinstance(statement.value.func, ast.Attribute) and statement.value.func.attr == "assertEqual"
+                and isinstance(statement.value.func.value, ast.Name) and statement.value.func.value.id == "self"
+                and not statement.value.keywords and len(statement.value.args) == 2):
             return None
+        actual, expected = statement.value.args
         if (not isinstance(actual, ast.Call) or not isinstance(actual.func, ast.Name)
                 or actual.func.id not in imported or actual.keywords):
             return None
@@ -555,9 +561,13 @@ def delta_context(root, current, data, previous, comparison, report):
     if policy_source != "base" or base_policy != data:
         return None, "unverified-test-command"
     executed = comparison["executed_test_files"]
+    unverified = comparison.get("unverified_test_files", {})
     for item in comparison["claims"]:
-        if any(link["role"] == "test" and executed.get(item["check"]) != link["path"]
-               for link in item["dependencies"]):
+        for link in item["dependencies"]:
+            if link["role"] != "test" or executed.get(item["check"]) == link["path"]:
+                continue
+            if unverified.get(item["check"]) == link["path"]:
+                return None, "dependency-surface-changed" if link["path"] in altered else "unverified-test-execution"
             return None, "unverified-test-command"
     status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
     if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):

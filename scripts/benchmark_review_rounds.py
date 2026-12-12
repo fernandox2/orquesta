@@ -304,13 +304,23 @@ def summarize(pairs):
         for pair in pairs:
             ref = pair["arms"]["full-pr"]["rounds"]
             trial = pair["arms"][arm]["rounds"]
+            comparisons = list(enumerate(zip(ref, trial), 1))
+            new_misses = [i for i, (left, right) in comparisons if left["defect_detection"] == "detected"
+                          and right["defect_detection"] in ("missed", "unsupported")]
+            # An unsupported block still kept a defective head out. A new false approval
+            # is a separate regression even when neither arm diagnosed the cause.
+            new_false_approvals = [i for i, (left, right) in comparisons
+                                   if right["receipt_current"] and right["escaped_defect"]
+                                   and not (left["receipt_current"] and left["escaped_defect"])]
+            new_errors = [i for i, (left, right) in comparisons if left["receipt_current"] and left["verdict"] != "error"
+                          and (not right["receipt_current"] or right["verdict"] == "error")]
             paired_quality.append({
                 "case": pair["case"], "iteration": pair["iteration"],
                 "control_detection": ref[-1]["defect_detection"], "candidate_detection": trial[-1]["defect_detection"],
-                "new_miss": ref[-1]["defect_detection"] == "detected"
-                            and trial[-1]["defect_detection"] in ("missed", "unsupported"),
-                "new_false_block_rounds": [i for i, (left, right) in enumerate(zip(ref, trial), 1)
-                                           if left["accepted"] and right["verdict"] == "block"],
+                "new_miss": bool(new_misses), "new_miss_rounds": new_misses,
+                "new_false_approval_rounds": new_false_approvals, "new_review_error_rounds": new_errors,
+                "new_false_block_rounds": [i for i, (left, right) in comparisons
+                                           if left["accepted"] and right["receipt_current"] and right["verdict"] == "block"],
             })
         summary["compared_to_full_pr"][arm] = {
             "accepted_delta": candidate["accepted"] - control["accepted"],
@@ -318,7 +328,9 @@ def summarize(pairs):
             "known_misses_delta": candidate["known_misses"] - control["known_misses"],
             "tokens_per_accepted_delta": round(after - before, 1) if before is not None and after is not None else None,
             "paired_quality": paired_quality,
-            "new_misses": sum(row["new_miss"] for row in paired_quality),
+            "new_misses": sum(len(row["new_miss_rounds"]) for row in paired_quality),
+            "new_false_approvals": sum(len(row["new_false_approval_rounds"]) for row in paired_quality),
+            "new_review_errors": sum(len(row["new_review_error_rounds"]) for row in paired_quality),
             "new_false_blocks": sum(len(row["new_false_block_rounds"]) for row in paired_quality),
         }
     required = [pair["consumer_evidence"] for pair in pairs if pair["consumer_evidence"]["expected"]]
@@ -380,7 +392,8 @@ def make_report(args, providers, pairs, provenance):
             "complete": complete, "reduction_percent": round(100 * (1 - after / before), 2) if measurements_complete else None,
             "blockers": blockers,
             "meets_target": bool(after <= 0.8 * before and candidate["accepted"] >= control["accepted"]
-                                 and paired["new_misses"] == 0 and paired["new_false_blocks"] == 0) if comparable else None,
+                                 and paired["new_misses"] == 0 and paired["new_false_approvals"] == 0
+                                 and paired["new_false_blocks"] == 0) if comparable else None,
         }
     return {"version": 2, "source": "synthetic-replay" if args.offline else "live",
             "split": "holdout", "human_measurements": "unperformed", "provenance": provenance,

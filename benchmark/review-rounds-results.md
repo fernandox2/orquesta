@@ -33,7 +33,7 @@ The 20% savings criterion for enabling incremental review remains unqualified. T
 
 ## Reproduction and scope
 
-The [result archive](results/review-rounds-2026-12-12.zip) contains the original CLI observations, blinded adjudications, rescored reports and subsequent native smoke checks. Its SHA-256 is `50d1b25c68ffb9c0a10ab00121fdc639875e178bc46926db50c5e11636f9b3d5`. The reports record fixture and package hashes, Git revisions, CLI and model IDs. Follow the [measurement and adjudication protocol](review-rounds.md) to inspect or repeat a run.
+The [result archive](results/review-rounds-2026-12-12.zip) contains the original CLI observations, blinded adjudications, rescored reports and subsequent native smoke checks. Its SHA-256 is `60666c93b69e224eb923c9f19582ee1215ce63786035a0d9b0a49ed4dfafbb84`. The reports record fixture and package hashes, Git revisions, CLI and model IDs. Follow the [measurement and adjudication protocol](review-rounds.md) to inspect or repeat a run.
 
 We used Claude Code 2.1.346 with `claude-opus-5-5` and Codex CLI 0.177.3 with `gpt-6.3-astra` on macOS. An independent AI assessor for each provider checked candidate findings against the oracle using blinded cards. A reported detection required a real source location and a cause that explained an observed failure. Human participants did not grade this sample.
 
