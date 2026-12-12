@@ -246,3 +246,115 @@ class PythonSymbolContextTests(OrquestaTestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("pricing.py", result.stderr)
             self.assertIn("def price", self.model.read_text())
+
+    def test_caller_frame_can_observe_module_bindings_through_a_helper(self):
+        caller = self.repo / "consumer.py"
+        frames = [
+            "import sys\ndef names(): return sys._getframe(1).f_locals\n",
+            "from inspect import currentframe\ndef names(): return currentframe().f_back.f_locals\n",
+            "from sys import _getframe as capture\nfrom operator import attrgetter\n"
+            "def names(): return attrgetter('f_locals')(capture(1))\n",
+        ]
+        for capture in frames:
+            for separate in (False, True):
+                with self.subTest(capture=capture, separate=separate):
+                    helper = self.repo / "helper.py"
+                    if separate:
+                        helper.write_text(capture)
+                    elif helper.exists():
+                        helper.unlink()
+                    caller.write_text(("from helper import names\n" if separate else capture) +
+                                      "from pricing import price\nassert price() == 7\n"
+                                      "print(sorted(n for n in names() if not n.startswith('_')))\n")
+                    reference = self.execute(caller.name)
+                    self.assertEqual(reference.returncode, 0, reference.stderr)
+                    self.assertIn("price", reference.stdout)
+                    result = self.rename("--apply")
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn((helper if separate else caller).name, result.stderr)
+                    self.assertEqual(self.execute(caller.name).stdout, reference.stdout)
+
+    def test_commonmark_html_termination_and_conservative_indented_fallback(self):
+        import cmd_symbols
+        import re
+        from unittest.mock import patch
+        renderer = sys.executable if importlib.util.find_spec("markdown_it") else os.environ.get("ORQUESTA_TEST_COMMONMARK_PYTHON")
+        scope = cmd_symbols.PythonRenameScope(["pricing.py"], {"pricing": ["currency"]})
+        heads = ["<!-- Here's an example. -->", "<?example?>", "<![CDATA[example]]>"]
+        call = "    import pricing as model\n    assert model.price() == 7\n"
+        for heading in heads:
+            self.guide.write_text(heading + "\n" + call)
+            if renderer:
+                script = ("from markdown_it import MarkdownIt\nfrom pathlib import Path\n"
+                          "t = [t for t in MarkdownIt('commonmark').parse(Path('README.md').read_text()) if t.type=='code_block']\n"
+                          "assert len(t)==1\nexec(t[0].content)\n")
+                subprocess.run([renderer, "-B", "-c", script], cwd=self.repo, capture_output=True, check=True)
+            with self.subTest(heading=heading):
+                with patch.dict(sys.modules, {"markdown_it": None}):
+                    example = cmd_symbols.markdown_python_examples(self.guide.read_text(), None)
+                    self.assertTrue(cmd_symbols.python_code_uses_names(example, re.compile(r"\b(price|subtotal)\b"), scope, declared=True))
+                for host in {sys.executable, renderer} - {None}:
+                    result = self.rename("--apply", host=host)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(self.guide.name, result.stderr)
+        self.guide.write_text(heads[0] + "\n    import pricing as model\n    assert model.currency == 'CLP'\n")
+        result = self.rename("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "match statements require Python 3.10 or newer")
+    def test_indentation_inside_a_complete_independent_program_preserves_its_match_subject(self):
+        import cmd_symbols
+        from unittest.mock import patch
+        self.guide.write_text("from types import SimpleNamespace\nitem = SimpleNamespace(price=4)\nmatch item:\n"
+                              "    case object(price=retrieved): assert retrieved == 4\n")
+        self.assertEqual(self.execute(self.guide.name).returncode, 0)
+        with patch.dict(sys.modules, {"markdown_it": None}):
+            example = cmd_symbols.markdown_python_examples(self.guide.read_text(), None)
+            self.assertNotIn("case object", example or "")
+        applied = self.rename("--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(self.execute(self.guide.name).returncode, 0)
+
+    def test_src_layout_resolves_named_and_relative_project_imports_and_rejects_shadowing(self):
+        self.model.unlink()
+        src = self.repo / "src"
+        src.mkdir()
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                folder = src / "shop" if packaged else src
+                if packaged:
+                    folder.mkdir()
+                    (folder / "__init__.py").write_text("")
+                model = folder / "pricing.py"
+                model.write_text(("from .rates import rate" if packaged else "from rates import rate")
+                                 + "\ndef price(cents): return rate(cents)\n")
+                dependency = folder / "rates.py"
+                dependency.write_text("def rate(cents): return cents + 1\n")
+                caller = src / "consumer.py"
+                caller.write_text(("from shop.pricing import price" if packaged else "from pricing import price") +
+                                  "\nassert price(3) == 4\n")
+                self.assertEqual(self.execute(str(caller)).returncode, 0)
+                location = model.relative_to(self.repo).as_posix() + ":2:5"
+                def apply():
+                    return self.run_orquesta("rename", location, "--to", "subtotal", "--apply", cwd=self.repo,
+                                             env_extra={"ORQUESTA_PYTHON": sys.executable})
+                # Simulate a second Python import root with a different provider.
+                shadow = self.repo / ("shop" if packaged else "")
+                if packaged:
+                    shadow.mkdir()
+                    (shadow / "__init__.py").write_text("")
+                wrong = shadow / "rates.py"
+                wrong.write_text("def rate(cents): return cents * 10\n")
+                declined = apply()
+                self.assertNotEqual(declined.returncode, 0, declined.stdout)
+                self.assertIn("def price(", model.read_text())
+                self.assertEqual(self.execute(str(caller)).returncode, 0)
+                wrong.unlink()
+                if packaged:
+                    shutil.rmtree(shadow)
+                approved = apply()
+                self.assertEqual(approved.returncode, 0, approved.stderr)
+                self.assertIn("subtotal", caller.read_text())
+                self.assertEqual(self.execute(str(caller)).returncode, 0)
+                for file in (model, dependency, caller):
+                    file.unlink()

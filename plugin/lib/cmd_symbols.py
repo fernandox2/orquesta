@@ -261,6 +261,8 @@ def static_function_bodies(path, trees, project):
     # A qualified write can replace even a correctly resolved function at runtime.
     written = {node.attr for tree in trees.values() if tree for node in ast.walk(tree)
                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))}
+    from rope.base.libutils import modname
+    identities = None
     pending, active, complete = [(path, False)], set(), set()
     while pending:
         current, leaving = pending.pop()
@@ -273,7 +275,7 @@ def static_function_bodies(path, trees, project):
         tree = trees.get(current)
         if current in active or tree is None or not static_module_declarations(tree):
             return False
-        required = static_body_dependencies(tree, ".".join(Path(current).with_suffix("").parts), factory_available)
+        required = static_body_dependencies(tree, modname(project.get_file(current)), factory_available)
         if required is None:
             return False
         active.add(current)
@@ -284,21 +286,32 @@ def static_function_bodies(path, trees, project):
             if (not sep or member in written or root in sys.builtin_module_names
                     or importlib.machinery.FrozenImporter.find_spec(root) is not None):
                 return False
-            relative = Path(*module.split("."))
-            target = relative.with_suffix(".py").as_posix()
             resource = project.find_module(module)
-            if (not resource or resource.path != target or not trees.get(target)
-                    or (relative / "__init__.py").as_posix() in trees):
+            if not resource or resource.project is not project or resource.is_folder() or not trees.get(resource.path):
                 return False
-            for parent in relative.parents:
-                if parent == Path("."):
-                    break
-                initializer = trees.get((parent / "__init__.py").as_posix())
-                if (not initializer or parent.with_suffix(".py").as_posix() in trees
+            target = resource.path
+            if identities is None:
+                # Root, src/ and nested packages use Rope's actual module identity.
+                # Another checkout resource with the same import name can take
+                # precedence when the project selects a different sys.path.
+                identities = {}
+                for source in trees:
+                    name = modname(project.get_file(source))
+                    identities.setdefault(name, set()).add(source)
+            if identities.get(module) != {target}:
+                return False
+            parent = Path(target).parent
+            package = module.rpartition(".")[0]
+            while package:
+                initializer_path = (parent / "__init__.py").as_posix()
+                initializer = trees.get(initializer_path)
+                if (not initializer or identities.get(package) != {initializer_path}
                         or not all(isinstance(node, ast.Pass) or isinstance(node, ast.Expr)
                                    and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
                                    for node in initializer.body)):
                     return False
+                parent = parent.parent
+                package = package.rpartition(".")[0]
             if not any(isinstance(node, ast.FunctionDef) and node.name == member for node in trees[target].body):
                 return False
             pending.append((target, False))
@@ -639,20 +652,37 @@ def fenced_python_source(lines):
 
 
 def markdown_indented_blocks(lines):
-    # Container prefixes have already been removed. Preserve the indentation
-    # inside each code block, and preserve blank lines between its statements.
-    start, may_start = None, True
+    # A possible executable snippet can follow arbitrary Markdown, HTML or
+    # another markup dialect. Examine every complete indented run independently
+    # of the preceding prose. The Python analysis checks actual dependencies.
+    start = None
     for end, line in enumerate([*lines, "end"]):
         expanded = line.expandtabs(4)
-        if expanded.strip():
-            if expanded.startswith("    ") and (may_start or start is not None):
-                if start is None:
-                    start = end
-            elif start is not None:
-                yield start, end, [item.expandtabs(4)[4:] for item in lines[start:end]]
-                start = None
-        may_start = (not expanded.strip() or bool(re.match(r"^ {0,3}#{1,6}(?:\s|$)", expanded))
-                     or bool(re.fullmatch(r" {0,3}(?:=+|-+|(?:[-*_]\s*){3,})", expanded)))
+        if expanded.startswith("    ") and expanded.strip():
+            if start is None:
+                start = end
+        elif expanded.strip() and start is not None:
+            yield start, end, [item.expandtabs(4)[4:] for item in lines[start:end]]
+            start = None
+
+
+def potential_indented_examples(source):
+    lines = [markdown_content(line)[0] for line in source.split("\n")]
+    sections = list(markdown_indented_blocks(lines))
+    if sections:
+        try:
+            program = ast.parse(source)
+        except SyntaxError:
+            pass
+        else:
+            # An extensionless or documented file can itself be valid Python.
+            # Its suites have already been examined as a complete program; e.g.
+            # an isolated case clause loses the subject of its match. Multiline
+            # strings can still contain independently runnable examples.
+            strings = [(node.lineno, node.end_lineno) for node in ast.walk(program)
+                       if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.end_lineno > node.lineno]
+            sections = [section for section in sections if any(start <= section[1] and end > section[0] for start, end in strings)]
+    return [fenced_python_source(section) for _, _, section in sections]
 
 
 def prose_with_indented_examples(source):
@@ -673,7 +703,45 @@ def prose_with_indented_examples(source):
     )
 
 
-def markdown_python_examples(source, markers):
+def python_fence(info):
+    label = info.strip().split(None, 1)[0].strip("{.}").casefold() if info.strip() else ""
+    return label in ("", "py", "python", "python3", "pycon")
+
+
+@lru_cache(maxsize=1)
+def commonmark_parser(engine):
+    return engine("commonmark")
+
+
+def rendered_markdown_examples(source):
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError:
+        return None
+    # Token source maps exclude fenced documentation in other languages from
+    # the independent scan for isolated Python imports in the surrounding text.
+    lines = source.split("\n")
+    blocks = []
+    try:
+        tokens = commonmark_parser(MarkdownIt).parse(source)
+    except (ValueError, RecursionError):
+        return None  # Inspect potential source runs if the renderer cannot finish.
+    for token in tokens:
+        if token.type not in ("fence", "code_block"):
+            continue
+        first, end = token.map
+        lines[first:end] = [""] * (end - first)
+        if token.type == "code_block" or python_fence(token.info):
+            blocks.append(fenced_python_source(token.content.split("\n")))
+    blocks.extend(markdown_imports([markdown_content(line)[0] for line in lines]))
+    return "\n".join(blocks)
+
+
+def markdown_python_examples(source, markers, commonmark=True):
+    if commonmark and markers is None:
+        rendered = rendered_markdown_examples(source)
+        if rendered is not None:
+            return rendered
     # Keep the entire document out of Python's tokenizer: a valid Markdown
     # apostrophe or unfinished quotation can terminate lexing before a code block.
     blocks, outside, body = [], [], []
@@ -686,8 +754,7 @@ def markdown_python_examples(source, markers):
             if delimiter is None:
                 outside.append("")
                 delimiter, quotes, fenced = fence, depth, True
-                label = language.strip().split(None, 1)[0].strip("{.}").casefold() if language.strip() else ""
-                python = label in ("", "py", "python", "python3", "pycon")
+                python = python_fence(language)
                 continue
             if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language.strip():
                 if python:
@@ -703,7 +770,9 @@ def markdown_python_examples(source, markers):
     if body:
         blocks.append(fenced_python_source(body))
     if markers is None:
-        blocks.extend(fenced_python_source(lines) for _, _, lines in markdown_indented_blocks(outside))
+        # A fence-looking line could itself be in literal text such as an HTML
+        # comment. Potential indented code must be inspected independently.
+        blocks.extend(potential_indented_examples(source))
         blocks.extend(markdown_imports(outside))
     if fenced or blocks:
         return "\n".join(blocks)
@@ -817,8 +886,10 @@ def plain_python_caller(raw, names, modules, markdown=False):
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        if markdown and prose_with_indented_examples(source):
-            return False  # The independent Markdown pass verifies these blocks.
+        if markdown and (source.lstrip().startswith("<") or prose_with_indented_examples(source)):
+            # A less-than token cannot begin a Python module. Markup and its
+            # executable examples are handled independently of the Python lexer.
+            return False
         return lexical_python_caller(source, names, modules)
     except RecursionError as error:
         raise ValueError("Python program exceeds the analysis depth") from error
@@ -1459,7 +1530,7 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
                     text = decoded_examples(raw).replace("\r\n", "\n").replace("\r", "\n")
                     # A document's text encoding and Markdown grammar are
                     # independent of Python's tokenizer, cookies and string rules.
-                    fenced = markdown_python_examples(text, None)
+                    fenced = markdown_python_examples(text, None, commonmark=path.suffix.lower() == ".md")
                     if fenced and python_code_uses_names(fenced, names, modules, declared=True):
                         warnings.append(f"Python code examples in {relative} are outside Rope's verified references.")
                     prompts = "\n".join(markdown_content(line)[0] for line in text.split("\n"))
@@ -1555,8 +1626,6 @@ def enumerates_changed_bindings(tree, symbol, rows, defining):
     for node, owner in owners.items():
         if isinstance(node, (ast.Name, ast.Attribute)) and observers(node) and node not in called:
             return True
-        if isinstance(node, ast.Attribute) and (node.attr == "f_globals" and tree in changed or node.attr == "f_locals" and owner in changed):
-            return True
         if (isinstance(node, ast.Call) and all(isinstance(arg, ast.Starred) for arg in node.args)
                 and all(kw.arg is None for kw in node.keywords)):
             kinds = observers(node.func)
@@ -1572,6 +1641,13 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defini
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
                for alias in node.names}
+    frame_sources = {
+        "sys": {"_getframe", "_current_frames", "_current_exceptions", "settrace", "setprofile"},
+        "inspect": {"currentframe", "stack", "trace", "getouterframes", "getinnerframes"},
+        "traceback": {"walk_stack", "walk_tb"},
+    }
+    frame_imports = {alias.asname or alias.name: frame_sources[alias.name] for node in nodes if isinstance(node, ast.Import)
+                     for alias in node.names if alias.name in frame_sources}
     dynamic = {"eval", "exec", "compile", "getattr", "setattr", "delattr",
                "hasattr", "__all__", "__dict__", "__import__", "__getattr__", "__getattribute__", "import_module"}
     name_in_text = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
@@ -1594,6 +1670,15 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules, rows, defini
             spelling = node.attr
         else:
             spelling = None
+        # A frame can belong to any caller, including one in another module.
+        # Its dictionaries and code metadata are not tied to this AST scope.
+        if (isinstance(node, ast.ImportFrom) and not node.level and node.module in frame_sources
+                and any(alias.name in frame_sources[node.module] for alias in node.names)):
+            return "Runtime name lookup through a Python frame"
+        if isinstance(node, ast.Attribute) and (
+                node.attr in {"f_locals", "f_globals", "f_back", "f_code", "gi_frame", "ag_frame", "cr_frame", "tb_frame"}
+                or isinstance(node.value, ast.Name) and node.attr in frame_imports.get(node.value.id, ())):
+            return "Runtime name lookup through a Python frame"
         if spelling in dynamic:
             return "Runtime name lookup or code execution"
         if spelling == symbol and (id(node) not in callees or isinstance(node, ast.Attribute)
