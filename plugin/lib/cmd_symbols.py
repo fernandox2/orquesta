@@ -108,10 +108,211 @@ def module_names(paths):
     return {part for path in paths for part in Path(path).with_suffix("").parts if part.isidentifier()}
 
 
-def python_namespace_use(nodes, modules, implicit=False):
+class PythonRenameScope:
+    def __init__(self, paths, primitives=None):
+        self.names = module_names(paths)
+        self.primitives = primitives or {}
+
+
+def static_expression(expr, values, functions):
+    # A literal computation or call to a proven literal-returning local
+    # function cannot observe the spelling of a module binding.
+    nodes = list(ast.walk(expr))
+    callees = {node.func for node in nodes if isinstance(node, ast.Call)}
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in functions or node.keywords:
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id not in values and not (node.id in functions and node in callees):
+                return False
+        elif not isinstance(node, (ast.Constant, ast.Compare, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Load,
+                                   ast.cmpop, ast.operator, ast.unaryop, ast.boolop)):
+            return False
+    return True
+
+
+def static_module_declarations(tree):
+    """Prove import-time statements consist of declarations or literal data."""
+    postponed = any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                    and any(alias.name == "annotations" for alias in node.names) for node in tree.body)
+    values, functions, declared = set(), set(), set()
+    declarations_started = False
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if declarations_started:
+                return False
+            continue
+        if isinstance(node, ast.Pass):
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        declarations_started = True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.decorator_list or getattr(node, "type_params", None):
+                return False
+            args = node.args
+            defaults = [*args.defaults, *(value for value in args.kw_defaults if value is not None)]
+            if any(not isinstance(value, ast.Constant) for value in defaults):
+                return False
+            params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            annotations = [arg.annotation for arg in params if arg] + [node.returns]
+            if not postponed and any(value and not isinstance(value, (ast.Name, ast.Constant)) for value in annotations):
+                return False
+            if node.name in declared:
+                return False
+            declared.add(node.name)
+            parameters = {arg.arg for arg in params if arg}
+            body = node.body
+            if (not isinstance(node, ast.AsyncFunctionDef) and len(body) == 1 and isinstance(body[0], ast.Return)
+                    and body[0].value and static_expression(body[0].value, values | parameters, functions - parameters)):
+                functions.add(node.name)
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if (isinstance(node.value, ast.Constant) and all(isinstance(target, ast.Name) for target in targets)
+                    and (not isinstance(node, ast.AnnAssign) or postponed or isinstance(node.annotation, (ast.Name, ast.Constant)))):
+                for target in targets:
+                    if target.id in declared:
+                        return False
+                    declared.add(target.id)
+                    values.add(target.id)
+                continue
+        if isinstance(node, ast.Assert) and static_expression(node.test, values, functions):
+            if not node.msg or static_expression(node.msg, values, functions):
+                continue
+        return False
+    return True
+
+
+def primitive_exports(path, trees):
+    tree = trees.get(path)
+    if not tree or not static_module_declarations(tree) or not all(trees.values()):
+        return {}
+    relative = Path(path).with_suffix("")
+    if not all(part.isidentifier() for part in relative.parts) or (relative / "__init__.py").as_posix() in trees:
+        return {}  # A package can shadow a same-named module.
+    if any(parent.with_suffix(".py").as_posix() in trees or (parent / "__init__.py").as_posix() not in trees
+           for parent in relative.parents if parent != Path(".")):
+        return {}
+    qualified = ".".join(relative.parts)
+    candidates = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Constant):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                candidates[target.id] = target
+    if not candidates:
+        return {}
+    # Any other binding, deletion or qualified write makes the literal proof
+    # ambiguous. Includes global assignments made later from a function body.
+    for source, other in trees.items():
+        for node in ast.walk(other):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                candidates.pop(node.attr, None)
+            if source != path:
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node is not candidates.get(node.id):
+                candidates.pop(node.id, None)
+            elif isinstance(node, ast.alias):
+                candidates.pop(node.asname or node.name.split(".")[0], None)
+            elif isinstance(node, (ast.Nonlocal, ast.Global)):
+                for name in node.names:
+                    candidates.pop(name, None)
+            else:
+                candidates.pop(getattr(node, "name", None), None)
+    return {qualified: sorted(candidates)} if candidates else {}
+
+
+def harmless_value_calls(nodes):
+    # Only unshadowed builtins that consume/display literal values qualify.
+    names = {"print", "str", "repr", "ascii", "len", "bool"}
+    for node in nodes:
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.discard(node.id)
+        elif isinstance(node, ast.alias):
+            if node.name == "*":
+                return set()
+            names.discard(node.asname or node.name.split(".")[0])
+        else:
+            names.discard(getattr(node, "name", None))
+            names.discard(getattr(node, "arg", None))
+    return {node for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in names and not node.keywords}
+
+
+def module_string_flows(nodes, modules, safe_calls, defining=False):
+    # An opaque callable can resolve a module name using any library. Follow
+    # the value through assignments and compound expressions without executing
+    # the program or naming third-party resolver APIs.
+    calls = {node for node in nodes if isinstance(node, ast.Call) and node not in safe_calls}
+    if not calls or not modules:
+        return False
+    uses, assignments = {}, {}
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    uses.setdefault(node.value, []).append(target.id)
+                    assignments[target.id] = node.value if target.id not in assignments else None
+                else:
+                    # A name stored on an object can escape to another module.
+                    calls.add(node)
+                    uses.setdefault(node.value, []).append(node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            uses.setdefault(node.id, []).append(node)
+        if isinstance(node, (ast.expr, ast.keyword)):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.expr, ast.keyword)):
+                    uses.setdefault(child, []).append(node)
+
+    @lru_cache(None)
+    def literal(node, depth):
+        if depth > 24:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value if len(node.value) <= 512 else None
+        if isinstance(node, ast.Name):
+            return literal(assignments.get(node.id), depth + 1)
+        if isinstance(node, ast.JoinedStr):
+            parts = [literal(item.value if isinstance(item, ast.FormattedValue) and item.conversion == -1
+                             and item.format_spec is None else item, depth + 1) for item in node.values]
+            if all(part is not None for part in parts) and sum(map(len, parts)) <= 512:
+                return "".join(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = literal(node.left, depth + 1), literal(node.right, depth + 1)
+            if left is not None and right is not None and len(left) + len(right) <= 512:
+                return left + right
+        return None
+
+    pending = []
+    for node in nodes:
+        if defining and isinstance(node, ast.Name) and node.id in {"__name__", "__package__", "__spec__"}:
+            pending.append(node)
+        if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)):
+            value = literal(node, 0)
+            if (value and re.fullmatch(r"[.\w]+(?::[.\w]+)?", value)
+                    and not modules.isdisjoint(re.split(r"[.:]", value))):
+                pending.append(node)
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if item in calls:
+            return True
+        if item not in seen:
+            seen.add(item)
+            pending.extend(uses.get(item, ()))
+    return False
+
+
+def python_namespace_use(nodes, scope, implicit=False, defining=False):
     # Imports can bind a whole module under an alias or just a named member.
-    namespaces = set(modules) if implicit else set()
-    members, sys_aliases, registries = set(), set(), set()
+    modules = scope.names
+    namespaces = {name: name for name in modules} if implicit else {}
+    members, primitives, sys_aliases, registries = set(), set(), set(), set()
+    safe_calls = harmless_value_calls(nodes)
+    if module_string_flows(nodes, modules, safe_calls, defining=defining):
+        return True, True
     related = False
     for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -126,10 +327,17 @@ def python_namespace_use(nodes, modules, implicit=False):
                 if parent_related and alias.name == "*":
                     return True, True
                 if not modules.isdisjoint(alias.name.split(".")):
-                    namespaces.add(local)
+                    if isinstance(node, ast.Import):
+                        origin = alias.name if alias.asname else local
+                    else:
+                        origin = None if node.level else ".".join(filter(None, (node.module, alias.name)))
+                    namespaces[local] = origin if namespaces.get(local, origin) == origin else None
                     related = True
                 elif parent_related:
-                    members.add(local)
+                    if not node.level and alias.name in scope.primitives.get(node.module, ()):
+                        primitives.add(local)
+                    else:
+                        members.add(local)
 
     # Reading a specific public member is verifiable. Passing the module itself
     # to any function, matching, iterating or assigning it can expose all names.
@@ -138,8 +346,9 @@ def python_namespace_use(nodes, modules, implicit=False):
     for node in nodes:
         if isinstance(node, ast.Compare):
             direct_uses.update(id(item) for item in (node.left, *node.comparators))
+    safe_arguments = {id(arg) for call in safe_calls for arg in call.args}
     indexed = {id(node.value): node.slice for node in nodes if isinstance(node, ast.Subscript)}
-    namespace_values = set()
+    namespace_values = {}
     for node in reversed(nodes):
         if (isinstance(node, ast.Name) and node.id in registries or isinstance(node, ast.Attribute)
                 and node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id in sys_aliases):
@@ -149,25 +358,45 @@ def python_namespace_use(nodes, modules, implicit=False):
                 return True, True
         member_access = isinstance(node, ast.Attribute) and id(node.value) in namespace_values
         if isinstance(node, ast.Name) and node.id in namespaces or member_access and node.attr in modules:
-            namespace_values.add(id(node))
+            if isinstance(node, ast.Name):
+                origin = namespaces[node.id]
+            else:
+                parent = namespace_values[id(node.value)]
+                origin = parent + "." + node.attr if parent else None
+            namespace_values[id(node)] = origin
             related = True
             if id(node) not in receivers:
                 return True, True
-        elif member_access or isinstance(node, ast.Name) and node.id in members:
+        elif member_access or isinstance(node, ast.Name) and (node.id in members or node.id in primitives):
             # A callback (including inspect.getmodule) can recover the defining
             # module from the imported object. A direct call or comparison doesn't
             # pass the object to another callable for introspection.
-            if id(node) not in direct_uses:
+            literal = (node.attr in scope.primitives.get(namespace_values[id(node.value)], ()) if member_access
+                       else node.id in primitives and node.id not in members)
+            if id(node) not in direct_uses and not (literal and id(node) in safe_arguments):
                 return True, True
     return related, False
 
 
-def python_examples_use_names(tree, names, modules, collected=False, script=False):
+def python_examples_use_names(tree, names, scope, collected=False, script=False, named_output=False):
+    modules = scope.names
     # Aliases and globals survive across prompts in the same document.
     nodes = list(ast.walk(tree))
-    related, escaped = python_namespace_use(nodes, modules, implicit=True)
+    related, escaped = python_namespace_use(nodes, scope, implicit=True)
     if escaped:
         return True
+    if related and named_output:
+        bindings = set(modules)
+        for node in nodes:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                parent = isinstance(node, ast.ImportFrom) and not modules.isdisjoint((node.module or "").split("."))
+                bindings.update(alias.asname or alias.name.split(".")[0] for alias in node.names
+                                if parent or not modules.isdisjoint(alias.name.split(".")))
+        safe = harmless_value_calls(nodes)
+        for call in nodes:
+            if isinstance(call, ast.Call) and call not in safe and call.lineno in named_output:
+                if any(isinstance(name, ast.Name) and name.id in bindings for name in ast.walk(call)):
+                    return True
     loaders = {"eval", "exec", "compile", "__import__", "import_module", "run_module", "run_path",
                "subprocess", "popen", "system", "Popen", "exec_module", "load_module", "EntryPoint"}
     identifier = literal = loader = literal_module = False
@@ -198,25 +427,26 @@ def python_examples_use_names(tree, names, modules, collected=False, script=Fals
 
 
 def markdown_python_examples(source, markers):
-    # Only a marker observed outside strings/comments by the tokenizer counts.
-    # All Python fences share one namespace so setup in an earlier block counts.
+    # Raw Markdown and the script tokenizer are independent inputs. All
+    # Python fences share one namespace so setup in an earlier block counts.
     code, delimiter, python, fenced, prompts = [], None, False, False, False
     for row, line in enumerate(source.split("\n"), 1):
-        marker = re.match(r"^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$", line) if row in markers else None
+        marker = re.match(r"^\s*(`{3,}|~{3,})[ \t]*(.*)$", line) if markers is None or row in markers else None
         if marker:
             fence, language = marker.groups()
             if delimiter is None:
                 delimiter, fenced = fence, True
-                python = language.casefold() in ("", "py", "python", "python3", "pycon")
+                label = language.strip().split(None, 1)[0].strip("{.}").casefold() if language.strip() else ""
+                python = label in ("", "py", "python", "python3", "pycon")
                 continue
-            if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language:
+            if fence[0] == delimiter[0] and len(fence) >= len(delimiter) and not language.strip():
                 delimiter = None
                 continue
         if delimiter is not None:
             if python:
                 code.append(line)
         else:
-            prompts |= row in markers and re.match(r"^\s*>>>(?:\s|$)", line) is not None
+            prompts |= markers is not None and row in markers and re.match(r"^\s*>>>(?:\s|$)", line) is not None
             if re.match(r"^\s*(?:from|import)\s+[.\w]", line):
                 code.append(line)
     if fenced:
@@ -226,7 +456,8 @@ def markdown_python_examples(source, markers):
     return None
 
 
-def lexical_python_caller(source, names, modules, declared=False):
+def lexical_python_caller(source, names, scope, declared=False):
+    modules = scope.names
     # Older hosts tokenize newer grammar such as match and type aliases. Only
     # Python NAME tokens count; triple-quoted docs, comments and prose do not.
     statements, current, markers = [], [], set()
@@ -246,10 +477,9 @@ def lexical_python_caller(source, names, modules, declared=False):
         if current:
             statements.append(current)
 
-    if not declared and markers:
-        code = markdown_python_examples(source, markers)
-        if code is not None:
-            return python_code_uses_names(code, names, modules, declared=True)
+    if not declared and markers and markdown_python_examples(source, markers) is not None:
+        # The documentation pass checks these fences and prompts independently.
+        return False
     identifiers, imports = set(), []
     formatted_name = False
     program = declared
@@ -290,14 +520,14 @@ def lexical_python_caller(source, names, modules, declared=False):
     return not identifiers.isdisjoint({"eval", "exec", "__import__", "import_module", "run_path", "run_module"})
 
 
-def python_code_uses_names(source, names, modules, collected=False, script=False, declared=False):
+def python_code_uses_names(source, names, modules, collected=False, script=False, declared=False, named_output=False):
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return lexical_python_caller(source, names, modules, declared=declared or collected)
     except RecursionError as error:
         raise ValueError("Python program exceeds the analysis depth") from error
-    return python_examples_use_names(tree, names, modules, collected=collected, script=script)
+    return python_examples_use_names(tree, names, modules, collected=collected, script=script, named_output=named_output)
 
 
 def doctest_uses_names(text, names, modules, collected=False):
@@ -309,8 +539,14 @@ def doctest_uses_names(text, names, modules, collected=False):
     except ValueError:
         prompts = "\n".join(line.lstrip()[3:] for line in text.splitlines() if line.lstrip().startswith((">>>", "...")))
         return collected or lexical_python_caller(prompts, names, modules, declared=True)
-    source = "\n".join(item.source for item in examples if not item.options.get(doctest.SKIP))
-    return python_code_uses_names(source, names, modules, collected=collected, declared=True)
+    lines, named_output = [], set()
+    for item in examples:
+        if not item.options.get(doctest.SKIP):
+            first = len(lines) + 1
+            lines.extend(item.source.split("\n"))
+            if names.search(item.want):
+                named_output.update(range(first, len(lines) + 1))
+    return python_code_uses_names("\n".join(lines), names, modules, collected=collected, declared=True, named_output=named_output)
 
 
 def plain_python_caller(raw, names, modules):
@@ -503,7 +739,15 @@ def rope_report(root, request):
                 elif {change.resource.path: change.new_contents for change in planned.changes} != expected:
                     warnings.append("Rope requires edits beyond the references shown in the preview.")
         by_file = grouped(references)
-        affected_modules = module_names(by_file)
+        trees = {}
+        for path in request["files"]:
+            try:
+                trees[path] = ast.parse(source_text(project.get_file(path)), filename=path)
+            except SyntaxError:
+                trees[path] = None
+        defined = definition.resource.path if definition and definition.resource else None
+        primitives = primitive_exports(defined, trees) if name else {}
+        affected_modules = PythonRenameScope(by_file, primitives)
         member = rename.is_method()
         class_occurrence = False
         alias_locations = []
@@ -511,9 +755,8 @@ def rope_report(root, request):
         direct_function = False
         for path in request["files"]:
             text = source_text(project.get_file(path))
-            try:
-                tree = ast.parse(text, filename=path)
-            except SyntaxError:
+            tree = trees[path]
+            if tree is None:
                 warnings.append(f"Cannot inspect symbol bindings in {path}.")
                 continue
             rows = {ref["line"] for ref in by_file.get(path, [])}
@@ -547,13 +790,15 @@ def rope_report(root, request):
                     other_bindings.append(path)
                 if rows and Path(path).name == "__init__.py":
                     warnings.append(f"A package initializer in {path} may export or shadow Python submodules.")
-                if definition and definition.resource and definition.resource.path == path:
+                if defined == path:
+                    if not static_module_declarations(tree):
+                        warnings.append(f"Module initialization in {path} can observe the renamed namespace; inspect the preview.")
                     if is_test(path) or Path(path).name.startswith("test") or Path(path).name == "conftest.py":
                         warnings.append(f"Definitions in a test module ({path}) may be discovered as runner hooks.")
                     direct_function = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                           and node.name == symbol and node.lineno == definition.lineno
                                           and not node.decorator_list for node in tree.body)
-                unsupported = python_apply_boundary(tree, symbol, name, affected_modules)
+                unsupported = python_apply_boundary(tree, symbol, name, affected_modules, defining=defined == path)
                 if unsupported:
                     warnings.append(f"{unsupported} in {path}; inspect the preview.")
             for node in ast.walk(tree):
@@ -595,10 +840,10 @@ def rope_report(root, request):
                 warnings.append(f"The proposed member name already occurs in {path}; a hierarchy collision cannot be ruled out.")
         configuration, collection_context = {}, None
         if name:
-            policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]), symbol, name)
+            policy_warnings, configuration, collection_context = pytest_rename_configuration(root, by_file, set(request["files"]), symbol, name, affected_modules)
             warnings.extend(policy_warnings)
         return {"engine": "rope", "version": rope.VERSION, "symbol": symbol, "references": references,
-                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations,
+                "incomplete": bool(warnings), "warnings": warnings, "unresolved_aliases": alias_locations, "primitive_exports": primitives,
                 "configuration_inputs": configuration, "pytest_collection_context": collection_context}
     except (exceptions.RopeError, SyntaxError) as exc:
         raise policy.WorkflowError(str(exc)) from exc
@@ -812,7 +1057,7 @@ def verified_collection_command(root, entry):
     return plain_pytest_args(args, cwd, root)
 
 
-def pytest_rename_configuration(root, changed, sources, symbol, new_name):
+def pytest_rename_configuration(root, changed, sources, symbol, new_name, modules):
     warnings, inputs = [], {}
     names = re.compile(r"(?<!\w)(?:" + re.escape(symbol) + "|" + re.escape(new_name) + r")(?!\w)")
     try:
@@ -825,7 +1070,6 @@ def pytest_rename_configuration(root, changed, sources, symbol, new_name):
                     warnings.append(f"Cannot verify pytest collection or named entry points in policy command {check['id']}; inspect the preview.")
     except (OSError, ValueError, policy.WorkflowError) as error:
         return [f"Cannot verify project pytest collection settings: {error}"], {}, None
-    modules = module_names(changed)
     directories = {folder for p in changed for folder in Path(p).parents}
     paths = {directory / name for directory in directories for name in (*PYTEST_CONFIG, "conftest.py")}
     paths.update(Path(candidate) for candidate in candidates)
@@ -929,8 +1173,15 @@ def runtime_settings(root, settings, files, names, python, configuration, parsed
             if python and text_input(path):
                 if plain_python_caller(raw, names, modules):
                     warnings.append(f"Python program in {relative} may use the renamed symbol outside Rope's verified references.")
-                if path.suffix.lower() in TEXT_EXAMPLES and doctest_uses_names(decoded_examples(raw), names, modules):
-                    warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
+                if path.suffix.lower() in TEXT_EXAMPLES:
+                    text = decoded_examples(raw).replace("\r\n", "\n").replace("\r", "\n")
+                    # A document's text encoding and Markdown grammar are
+                    # independent of Python's tokenizer, cookies and string rules.
+                    fenced = markdown_python_examples(text, None)
+                    if fenced and python_code_uses_names(fenced, names, modules, declared=True):
+                        warnings.append(f"Python code fences in {relative} are outside Rope's verified references.")
+                    if doctest_uses_names(text, names, modules):
+                        warnings.append(f"Python doctest examples in {relative} are outside Rope's verified references.")
                 continue
             data = raw.decode("utf-8-sig")
             if path.name in NODE_LOCKFILES:
@@ -979,7 +1230,7 @@ def pytest_collection_hook(name):
     })
 
 
-def python_apply_boundary(tree, symbol, new_name, affected_modules):
+def python_apply_boundary(tree, symbol, new_name, affected_modules, defining=False):
     nodes = list(ast.walk(tree))
     callees = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     modules = {alias.asname or alias.name.split(".")[0] for node in nodes if isinstance(node, ast.Import)
@@ -996,7 +1247,7 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules):
             return "Custom pytest collection hook or plugin"
         if ((isinstance(node, ast.ImportFrom) and node.module == "doctest")
                 or isinstance(node, ast.Import) and any(alias.name == "doctest" for alias in node.names)
-                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_uses_names(node.value, example_names, set(), collected=True)):
+                or isinstance(node, ast.Constant) and isinstance(node.value, str) and doctest_uses_names(node.value, example_names, affected_modules, collected=True)):
             return "Python doctest loading or executable examples"
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and name_in_text.search(node.value):
             return "The symbol is also present in runtime string data"
@@ -1015,7 +1266,7 @@ def python_apply_boundary(tree, symbol, new_name, affected_modules):
             return "Dynamically expanded keyword arguments"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in dynamic:
             return "Dynamic Python namespace"
-    _, escaped = python_namespace_use(nodes, affected_modules)
+    _, escaped = python_namespace_use(nodes, affected_modules, defining=defining)
     if escaped:
         return "The affected Python module namespace or an imported member escapes direct use"
     return None
@@ -1424,6 +1675,7 @@ def analyze(command, args):
         report["incomplete"] = True
         report["warnings"].append("Linked sources or type stubs are outside the verified program: " + ", ".join(sorted(linked)))
     configuration = report.pop("configuration_inputs", {})
+    primitives = report.pop("primitive_exports", {})
     edit_snapshots = report.pop("edit_snapshots", {})
     parsed_configs = {str(Path(path)): digest for path, digest in report.pop("parsed_configs", {}).items()}
     collection_context = report.pop("pytest_collection_context", None)
@@ -1434,7 +1686,7 @@ def analyze(command, args):
     by_file = grouped(refs)
     scope = "Static references in Git-visible project sources. Test files are direct references only."
     if command == "rename":
-        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Package exports, test definitions and runner hooks require manual review." if python else
+        scope += (" Apply covers ordinary undecorated module functions with direct calls and imports. Module initialization must be static. Package exports, test definitions and runner hooks require manual review." if python else
                   " Apply covers ordinary module functions and primitive constants, with static named imports or reexports.")
         scope += " Automatic application requires verified test commands and project configurations. Generated files, external callers and runtime registrations require separate review."
     report.update(references=refs, tests=sorted(p for p in by_file if is_test(p)), scope=scope, status="analyzed")
@@ -1452,7 +1704,7 @@ def analyze(command, args):
                 and "node_modules" not in path.relative_to(root).parts):
             settings.add(path.relative_to(root).as_posix())
     try:
-        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs, module_names(by_file))
+        runtime_warnings, policy_context = runtime_settings(root, sorted(settings), set(regular), names, python, configuration, parsed_configs, PythonRenameScope(by_file, primitives))
     except (OSError, ValueError, policy.WorkflowError) as error:
         runtime_warnings, policy_context = [f"Cannot verify runtime configuration: {error}"], None
     if runtime_warnings:
