@@ -2,6 +2,18 @@
 
 Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
 
+## 3.0.0-rc.7 · 2026-12-12
+
+- Required checks must finish successfully before a reviewer starts. Projects can opt into focused Vitest, pytest or unittest diagnostics during retries.
+- `wait-ci --diagnose` identifies a failed GitHub Actions job on the observed head. `tasks` requires a successful check to display green.
+- `impact` reports symbol references using the project's TypeScript service or Rope. `rename` previews a patch before explicit application.
+- The opt-in `review --incremental` and `run --incremental-review` pilot carries checked claims and their evidence forward. `review --full` requests a fresh full review. The paired benchmark covers Python and TypeScript on both providers.
+- `follow` and `resume` share PR status and changes across worktrees and providers and monitor GitHub without a model.
+
+## Codex 0.5.0 · 2026-12-12
+
+- Includes the focused feedback, CI diagnostics, symbol tools, review evidence and PR monitoring described in 3.0.0-rc.7.
+
 ## 3.0.0-rc.6 · 2026-12-10
 
 - `orquesta tasks --all` lists the task worktrees of every repository where Orquesta recorded tasks, from any directory. Worktrees ending in the 2.x `--codex` suffix are no longer hidden.

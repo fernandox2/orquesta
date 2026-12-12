@@ -76,12 +76,16 @@ def parser_for(command):
         parser.add_argument("--timeout", type=positive, default=600, help="seconds per agent invocation")
     if command == "review":
         parser.add_argument("--model")
+        parser.add_argument("--full", action="store_true", help="use full independent review for this round")
+        parser.add_argument("--incremental", action="store_true", help="pilot: collect and compare review evidence across rounds")
         parser.add_argument("--output", type=Path, help="write the review evidence for CI")
     if command == "verify":
         parser.add_argument("--ci", action="store_true", help="verify an unmodified committed checkout")
         parser.add_argument("--review-receipt", type=Path)
         parser.add_argument("--output", type=Path, help="write verification results as JSON")
     if command == "run":
+        parser.add_argument("--fast-feedback", action="store_true", help="try the configured focused tests before full checks")
+        parser.add_argument("--incremental-review", action="store_true", help="pilot: reuse evidence in successive independent reviews")
         parser.add_argument("--retries", type=int, choices=range(4), default=0)
         parser.add_argument("--baseline", action="store_true", help="measure direct implementation and project checks")
         parser.add_argument("--budget", type=positive, help="total seconds available to agents and checks")
@@ -225,17 +229,29 @@ def review_command(args, root, repo, base, data, attached):
     try:
         report = policy.check_change(root, current, data, risk, require_review=False,
                                      cache=checks_cache_enabled(args))
-        failed = [item["id"] for item in report["checks"] if item["status"] == "fail"]
-        if failed:
-            raise policy.WorkflowError(f"Checks failed before review: {', '.join(failed)}")
-        with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + 60):
+        if report["status"] != "pass":
+            blocked = []
+            for item in report["checks"]:
+                if item["status"] != "pass":
+                    detail = item.get("detail") or ", ".join(item.get("paths", []))
+                    blocked.append(f"{item['id']} ({item['status']}{': ' + detail if detail else ''})")
+            state = "failed" if report["status"] == "fail" else "pending"
+            raise policy.WorkflowError(f"Checks {state} before review: {', '.join(blocked)}")
+        cached = {entry["id"] for entry in report["checks"] if entry.get("cached")}
+        witness_seconds = sum(min(entry.get("timeout", 300), args.timeout) for entry in data.get("checks", [])
+                              if args.incremental and not args.full and entry["id"] in cached)
+        with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + witness_seconds + 60):
             receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
-                                             lambda: args.timeout, output=args.output, report=report)
+                                             lambda: args.timeout, output=args.output, report=report,
+                                             variant="full" if args.full else "compact", incremental=args.incremental)
         status = "answered"
         if args.json:
             print_json(receipt)
         else:
             print(f"Independent review · {receipt['model']} · {len(receipt['blocking'])} blocking findings")
+            if receipt.get("comparison"):
+                from orquesta_review_evidence import summary
+                print(summary(receipt["comparison"]))
             for item in receipt["blocking"]:
                 print(f"  {item['path']}:{item['line']} {item['message']}")
         return 1 if receipt["blocking"] else 0
@@ -246,6 +262,10 @@ def review_command(args, root, repo, base, data, attached):
 
 
 def run_command(args, root, repo, base, data, attached):
+    if args.fast_feedback and (args.baseline or args.kind == "query"):
+        raise policy.WorkflowError("--fast-feedback requires a managed code change")
+    if args.incremental_review and (args.baseline or args.kind == "query"):
+        raise policy.WorkflowError("--incremental-review requires a managed code change")
     if args.baseline and (attached or args.explore or getattr(args, "variant", None) not in (None, "full")):
         raise policy.WorkflowError("A direct baseline uses a standalone implementation")
     brief = workflow.brief_from(args.brief)
@@ -271,6 +291,7 @@ def run_command(args, root, repo, base, data, attached):
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
             baseline=args.baseline, budget=args.budget, variant=variant, cache=checks_cache_enabled(args),
             review_variant="full" if requested == "full" else "compact",
+            fast_feedback=args.fast_feedback, incremental_review=args.incremental_review,
         )
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})

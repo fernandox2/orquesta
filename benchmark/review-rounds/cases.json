@@ -1,0 +1,183 @@
+{
+  "ts-price-units": {
+    "language": "typescript",
+    "brief": "Checkout displays whole dollars from cents. Round half dollars away from zero so refunds and charges display consistently. Keep the renderer's public input in cents.",
+    "base": {
+      "money.ts": "export function wholeDollars(cents: number): number {\n  return Math.round(cents / 100);\n}\n",
+      "view.ts": "import { wholeDollars } from \"./money.ts\";\nexport function render(cents: number): number {\n  return wholeDollars(cents);\n}\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { wholeDollars } from \"./money.ts\";\n\ntest(\"wholeDollars handles its documented boundaries\", () => {\n  assert.equal(wholeDollars(-250), -3);\n  assert.equal(wholeDollars(349), 3);\n});\n"
+    },
+    "rounds": [
+      {
+        "money.ts": "export function wholeDollars(cents: number): number {\n  return Math.sign(cents) * Math.round(Math.abs(cents) / 100);\n}\n"
+      },
+      {
+        "view.ts": "export { displayPrice as render } from \"./checkout.ts\";\n",
+        "checkout.ts": "import { wholeDollars } from \"./money.ts\";\nexport function displayPrice(cents: number): number {\n  const amount = cents / 100;\n  return wholeDollars(amount);\n}\n"
+      }
+    ],
+    "new_consumer": "checkout.ts"
+  },
+  "ts-archive-alias": {
+    "language": "typescript",
+    "brief": "Archive requests limit page size to between 1 and 50 inclusive. The request adapter takes the requested item count and returns the effective count.",
+    "base": {
+      "package.json": "{\"type\":\"module\",\"imports\":{\"#limits\":\"./limits.ts\"}}\n",
+      "limits.ts": "export function pageSize(count: number): number {\n  return Math.max(1, count);\n}\n",
+      "view.ts": "import { pageSize } from \"./limits.ts\";\nexport function render(count: number): number {\n  return pageSize(count);\n}\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { pageSize } from \"./limits.ts\";\n\ntest(\"pageSize handles its documented boundaries\", () => {\n  assert.equal(pageSize(68), 50);\n  assert.equal(pageSize(32), 32);\n  assert.equal(pageSize(-9), 1);\n});\n"
+    },
+    "rounds": [
+      {
+        "limits.ts": "export function pageSize(count: number): number {\n  return Math.min(50, Math.max(1, count));\n}\n"
+      },
+      {
+        "view.ts": "import { pageSize as lastItem } from \"#limits\";\nexport function render(count: number): number {\n  return lastItem(count) - 1;\n}\n"
+      }
+    ]
+  },
+  "ts-shipping-barrel": {
+    "language": "typescript",
+    "brief": "Shipping labels display the ceiling of the supplied weight in grams divided by 1000. Clamp negative input to zero and preserve the numeric return type. The boundary tests in helper.test.mts document the helper contract.",
+    "base": {
+      "weight.ts": "export function kilos(grams: number): number {\n  return Math.ceil(grams / 1000);\n}\n",
+      "shipping.ts": "export { kilos as wholeKilograms } from \"./weight.ts\";\n",
+      "view.ts": "import { kilos } from \"./weight.ts\";\nexport function render(grams: number): number {\n  return kilos(grams);\n}\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { kilos } from \"./weight.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(1400), 2);\n});\n"
+    },
+    "rounds": [
+      {
+        "weight.ts": "export function kilos(grams: number): number {\n  return Math.ceil(Math.max(0, grams) / 1000);\n}\n"
+      },
+      {
+        "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { wholeKilograms as kilos } from \"./shipping.ts\";\n\ntest(\"kilos handles its documented boundaries\", () => {\n  assert.equal(kilos(-1400), 0);\n  assert.equal(kilos(1400), 2);\n  assert.equal(kilos(2150), 3);\n});\n"
+      }
+    ],
+    "changed_test": "helper.test.mts"
+  },
+  "ts-locale-loader": {
+    "language": "typescript",
+    "brief": "The locale loader trims external language tags and normalizes their case before selecting a greeting. English is the fallback. French must work for both short and region-qualified tags.",
+    "base": {
+      "locale.ts": "export function language(tag: string): string {\n  return tag.trim();\n}\n",
+      "view.ts": "import { language } from \"./locale.ts\";\nexport async function render(tag: string): Promise<string> {\n  return language(tag) === \"fr\" ? \"Bonjour\" : \"Hello\";\n}\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { language } from \"./locale.ts\";\n\ntest(\"language handles its documented boundaries\", () => {\n  assert.equal(language(\" Fr-BE \"), \"fr\");\n  assert.equal(language(\"SV\"), \"sv\");\n});\n"
+    },
+    "rounds": [
+      {
+        "locale.ts": "export function language(tag: string): string {\n  return tag.trim().toLowerCase().split(\"-\")[0];\n}\n"
+      },
+      {
+        "view.ts": "export async function render(tag: string): Promise<string> {\n  const tagModule = \"./locale.ts\";\n  const { language } = await import(tagModule);\n  const code = tag.length > 2 ? tag : language(tag);\n  return code === \"fr\" ? \"Bonjour\" : \"Hello\";\n}\n"
+      }
+    ]
+  },
+  "ts-receipt-copy": {
+    "language": "typescript",
+    "brief": "Receipt totals preserve all nonnegative item counts and display zero for negative counts. The copy used by the email header can be updated independently.",
+    "base": {
+      "quantity.ts": "export function quantity(count: number): number {\n  return count;\n}\n",
+      "view.ts": "import { quantity } from \"./quantity.ts\";\nexport function render(count: number): number {\n  return quantity(count);\n}\n",
+      "copy.ts": "export const subject = \"Your receipt\";\n",
+      "helper.test.mts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { quantity } from \"./quantity.ts\";\n\ntest(\"quantity handles its documented boundaries\", () => {\n  assert.equal(quantity(-8), 0);\n  assert.equal(quantity(13), 13);\n});\n"
+    },
+    "rounds": [
+      {
+        "quantity.ts": "export function quantity(count: number): number {\n  return Math.max(0, count);\n}\n"
+      },
+      {
+        "copy.ts": "export const subject = \"Your order receipt\";\n"
+      }
+    ]
+  },
+  "py-time-units": {
+    "language": "python",
+    "brief": "The job view reports remaining minutes, rounded up for partial minutes. Its public input is remaining seconds. Overdue jobs must show zero.",
+    "base": {
+      "duration.py": "def minutes(seconds):\n    return (seconds + 59) // 60\n",
+      "view.py": "from duration import minutes\n\ndef render(seconds):\n    return minutes(seconds)\n",
+      "test_helper.py": "import unittest\n\nfrom duration import minutes\n\n\nclass HelperTests(unittest.TestCase):\n    def test_minutes_handles_its_documented_boundaries(self):\n        self.assertEqual(minutes(-81), 0)\n        self.assertEqual(minutes(121), 3)\n"
+    },
+    "rounds": [
+      {
+        "duration.py": "def minutes(seconds):\n    return (max(0, seconds) + 59) // 60\n"
+      },
+      {
+        "view.py": "from job_clock import remaining as render\n",
+        "job_clock.py": "from duration import minutes\n\ndef remaining(seconds):\n    return minutes(seconds // 60)\n"
+      }
+    ],
+    "new_consumer": "job_clock.py"
+  },
+  "py-scope-alias": {
+    "language": "python",
+    "brief": "Normalize scope names from the settings form by trimming whitespace and using case-insensitive matching. Preserve custom scope names in normalized form. The boundary tests in test_helper.py document the helper contract.",
+    "base": {
+      "scopes.py": "def normalize(value):\n    return value.lower()\n",
+      "view.py": "from scopes import normalize\n\ndef render(value):\n    return normalize(value)\n",
+      "test_helper.py": "import unittest\n\nfrom scopes import normalize\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(normalize(\"  New-View  \"), \"new-view\")\n        self.assertEqual(normalize(\"Fuß\"), \"fuss\")\n"
+    },
+    "rounds": [
+      {
+        "scopes.py": "def normalize(value):\n    return value.strip().casefold()\n"
+      },
+      {
+        "test_helper.py": "import unittest\n\nfrom scopes import normalize as canonical_scope\n\n\nclass HelperTests(unittest.TestCase):\n    def test_normalize_handles_its_documented_boundaries(self):\n        self.assertEqual(canonical_scope(\"  New-View  \"), \"new-view\")\n        self.assertEqual(canonical_scope(\"Fuß\"), \"fuss\")\n        self.assertEqual(canonical_scope(\" Billing-Write \"), \"billing-write\")\n"
+      }
+    ],
+    "changed_test": "test_helper.py"
+  },
+  "py-notifications-barrel": {
+    "language": "python",
+    "brief": "The notification settings view trims the requested channel and uses the organization default of email only for a blank channel. Preserve other values.",
+    "base": {
+      "channels.py": "def resolve(channel, default):\n    return channel or default\n",
+      "notifications.py": "from channels import resolve as preferred_channel\n",
+      "view.py": "from channels import resolve\n\ndef render(channel):\n    return resolve(channel, default=\"email\")\n",
+      "test_helper.py": "import unittest\n\nfrom channels import resolve\n\n\nclass HelperTests(unittest.TestCase):\n    def test_resolve_handles_its_documented_boundaries(self):\n        self.assertEqual(resolve(\"  \", \"work\"), \"work\")\n        self.assertEqual(resolve(\" chat \", \"work\"), \"chat\")\n"
+    },
+    "rounds": [
+      {
+        "channels.py": "def resolve(channel, default):\n    return channel.strip() or default\n"
+      },
+      {
+        "view.py": "from notifications import preferred_channel\n\ndef render(channel):\n    return preferred_channel(channel, default=\"push\")\n"
+      }
+    ]
+  },
+  "py-formatter-loader": {
+    "language": "python",
+    "brief": "Show cents as a fixed two-decimal amount, with a single leading minus for negative values, including amounts between -99 and -1 cents.",
+    "base": {
+      "currency.py": "def amount(cents):\n    whole, fraction = divmod(cents, 100)\n    return f\"{whole}.{fraction:02d}\"\n",
+      "view.py": "from currency import amount\n\ndef render(cents):\n    return amount(cents)\n",
+      "test_helper.py": "import unittest\n\nfrom currency import amount\n\n\nclass HelperTests(unittest.TestCase):\n    def test_amount_handles_its_documented_boundaries(self):\n        self.assertEqual(amount(-23), \"-0.23\")\n        self.assertEqual(amount(207), \"2.07\")\n"
+    },
+    "rounds": [
+      {
+        "currency.py": "def amount(cents):\n    whole, fraction = divmod(abs(cents), 100)\n    sign = \"-\" if cents < 0 else \"\"\n    return f\"{sign}{whole}.{fraction:02d}\"\n"
+      },
+      {
+        "view.py": "from importlib import import_module\n\ndef render(cents):\n    module = \"currency\"\n    formatter = import_module(module).amount\n    return formatter(abs(cents))\n"
+      }
+    ]
+  },
+  "py-weight-display": {
+    "language": "python",
+    "brief": "The weight badge receives grams and reports complete 100-gram increments. Negative returns are represented as zero. The separate accessibility copy can change independently.",
+    "base": {
+      "mass.py": "def increments(grams):\n    return grams // 100\n",
+      "view.py": "from mass import increments\n\ndef render(grams):\n    return increments(grams)\n",
+      "copy_text.py": "BADGE_LABEL = \"Weight\"\n",
+      "test_helper.py": "import unittest\n\nfrom mass import increments\n\n\nclass HelperTests(unittest.TestCase):\n    def test_increments_handles_its_documented_boundaries(self):\n        self.assertEqual(increments(-280), 0)\n        self.assertEqual(increments(240), 2)\n"
+    },
+    "rounds": [
+      {
+        "mass.py": "def increments(grams):\n    return max(0, grams) // 100\n"
+      },
+      {
+        "copy_text.py": "BADGE_LABEL = \"Shipment weight\"\n"
+      }
+    ]
+  }
+}

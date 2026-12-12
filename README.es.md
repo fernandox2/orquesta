@@ -219,10 +219,8 @@ Claude revisa un cambio de lógica en modo compacto cuando sus controles
 pasan: una sola petición sin herramientas lleva el encargo, los controles, el
 parche y la guía que Claude Code no carga por su cuenta, que es el `AGENTS.md`
 de la raíz y la guía de los directorios cambiados. Un archivo binario, un
-enlace simbólico o un submódulo, un parche o una guía de más de 16 KB, o
-controles que no pasaron llevan a la revisión completa, que lee los archivos
-por su cuenta. También lleva a ella un revisor compacto que pide más
-contexto. Los cambios críticos y Codex siempre usan la revisión completa, y
+enlace simbólico o un submódulo, o un parche o una guía de más de 16 KB llevan a la revisión completa, que lee los archivos por su cuenta. Un control obligatorio fallido o pendiente detiene la revisión. También lleva a ella un revisor compacto que pide más
+contexto. Los cambios críticos y las revisiones ordinarias de Codex usan la revisión completa, y
 `--variant full` la solicita. `run`, `review` y `verify` reutilizan un
 control que pasó en la última hora con la misma base, contenido y política,
 y un reintento recibe el final de la salida de cada control fallido.
@@ -250,12 +248,22 @@ resultados. Al actualizar la política, los controles vigentes provienen de la
 revisión base. Los cambios de política entran en vigor al integrarlos.
 
 Exporta evidencia con `orquesta review --base <sha> --output <evidencia> --brief -`.
+Si `run --json` ya aceptó el cambio, exporta su evidencia con
+`jq -e '.verification.review' run.json > "$RECEIPT"`. Guarda ambos archivos fuera del checkout.
 En CI usa un checkout limpio y
 `orquesta verify --ci --base <sha> --review-receipt <evidencia> --json` con el
 mismo plugin, que ignora la política local y la caché de controles. Entrega la evidencia fuera del checkout desde un proceso de
 revisión en el que confíe el equipo. Un CI requerido hace vinculante el veredicto
 para integrar. `orquesta wait-ci --require <check>` espera un resultado exitoso
 del control indicado.
+
+## Diagnóstico y continuidad durante un cambio
+
+- `run --fast-feedback --retries 1 --brief -` puede devolverle al implementador una prueba fallida antes de correr la suite completa. Agrega `"fast_feedback": "vitest"`, `"pytest"` o `"unittest"` al control correspondiente en la política base. Si el comando no se reconoce, se usa el control del proyecto. Los controles obligatorios deben pasar antes de iniciar la revisión. La [medición de reintentos](benchmark/fast-feedback.md) incluye el coste del intento que pasa.
+- `wait-ci 42 --require unit --diagnose` localiza el job de Actions que falló en el commit observado. Si GitHub lo proporciona, muestra el paso o prueba que falló y un enlace al log.
+- `impact src/price.ts:8:12` busca referencias al símbolo de esa línea y columna, contadas desde uno. `rename src/price.ts:8:12 --to unitPrice` muestra el parche. Revísalo y añade `--apply` en el worktree de la tarea para escribirlo. TypeScript usa la instalación del proyecto y su tsconfig. Python usa Rope desde el `.venv` del proyecto o el entorno Python del launcher. Ejecuta los controles del proyecto después de aplicar el cambio.
+- Para probar la reutilización de evidencia, usa `review --incremental` o `run --incremental-review` y conserva el worktree, la base del PR y el encargo. Orquesta contrasta la evidencia previa con la revisión actual. `review --full --base <sha> --brief -` solicita una revisión nueva de todo el cambio. El [benchmark de Python y TypeScript](benchmark/review-rounds.md) compara tres estrategias de revisión.
+- `follow 42 --until approval --require unit` inicia el seguimiento local en segundo plano. Desde cualquiera de los dos plugins, `resume 42` muestra el SHA actual, qué cambió desde la última consulta y la siguiente acción. `--once` hace una sola lectura. `resume 42 --stop` detiene el seguimiento. Si GitHub no responde, resume indica la fecha de la última lectura y sale con código 3. El [piloto de seguimiento](benchmark/follow.md) mide aciertos y tiempo para retomar la tarea.
 
 ## Medir el ahorro de la versión nueva
 

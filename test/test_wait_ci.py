@@ -38,7 +38,11 @@ class WaitCiTests(OrquestaTestCase):
             sequence = options[ARGV[1]]
             item = sequence[min(seen, len(sequence)) - 1]
             if ARGV[1] == "view":
-                print(json.dumps({{"headRefOid": item}}))
+                sample = options["checks"][-1] if options["checks"] else []
+                rollup = [{{"name": c["name"], "detailsUrl": c["link"],
+                            "conclusion": {{"fail":"FAILURE","pass":"SUCCESS","pending":None}}.get(c["bucket"]),
+                            "status":"IN_PROGRESS" if c["bucket"]=="pending" else "COMPLETED"}} for c in sample]
+                print(json.dumps({{"headRefOid": item, "statusCheckRollup":rollup, "url":"https://github.com/test/repo/pull/7"}}))
             else:
                 print(json.dumps(item))
                 buckets = {{check["bucket"] for check in item}}
@@ -78,7 +82,59 @@ class WaitCiTests(OrquestaTestCase):
         self.scenario(checks=[FAILED], heads=["aaaaaaaaaaaa1111"] * 2 + ["bbbbbbbbbbbb2222"])
         result = self.wait_ci("--sha", "bbbbbbb")
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.queries(), ["view"] * 3 + ["checks"])
+        self.assertEqual(self.queries(), ["view"] * 3)
+
+    def test_diagnosis_uses_only_the_failed_job_on_the_snapshot_head(self):
+        link = "https://github.com/test/repo/actions/runs/12/job/23"
+        self.fake("gh", f"""
+            if ARGV[:2] == ["pr", "view"]:
+                print(json.dumps({{"headRefOid":"abcdef", "url":"https://github.com/test/repo/pull/7",
+                    "statusCheckRollup":[{{"name":"unit","conclusion":"FAILURE","detailsUrl":{link!r}}}]}}))
+            elif ARGV[0] == "api":
+                print(json.dumps({{"head_sha":os.getenv("TEST_JOB_SHA","abcdef"),"run_id":12,
+                                  "steps":[{{"name":"Run tests","number":3,"conclusion":"failure"}}]}}))
+            elif ARGV[:2] == ["run","view"]:
+                print("PRIVATE-VALUE")
+                print("FAILED tests/test_prices.py::TestRounding::test_zero - AssertionError: PRIVATE-VALUE")
+                print("src/order.ts(4,2): error TS2345: PRIVATE-VALUE")
+            """)
+        result = self.wait_ci("--diagnose", "--sha", "abc", minutes="0")
+        self.assertEqual(result.returncode, 1)
+        for expected in ("abcdef", link + "#step:3:1", "Run tests", "tests/test_prices.py::TestRounding::test_zero", "TS2345"):
+            self.assertIn(expected, result.stdout)
+        self.assertNotIn("PRIVATE-VALUE", result.stdout)
+        self.env["TEST_JOB_SHA"] = "fedcba"
+        stale = self.wait_ci("--diagnose", minutes="0")
+        self.assertEqual(stale.returncode, 1)
+        self.assertNotIn("Run tests", stale.stdout)
+        self.assertEqual(sum(call["argv"][0] == "run" for call in self.fake_calls("gh")), 1)
+
+    def test_readable_pr_does_not_mask_repeated_check_api_errors(self):
+        self.fake("gh", """
+            if ARGV[1] == "view":
+                print(json.dumps({"headRefOid":"abc"}))
+            else:
+                print("HTTP 403: forbidden", file=sys.stderr)
+                sys.exit(1)
+            """)
+        result = self.wait_ci()
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("HTTP 403", result.stderr)
+
+    def test_paginated_snapshot_rejects_a_failed_check_after_the_first_hundred(self):
+        self.fake("gh", """
+            passed = {"name":"unit", "conclusion":"SUCCESS"}
+            if ARGV[:2] == ["pr","view"]:
+                print(json.dumps({"headRefOid":"abc", "url":"https://github.com/test/repo/pull/7",
+                                  "statusCheckRollup":[passed]*100}))
+            elif ARGV[:2] == ["api","graphql"] and "oid=abc" in ARGV and "--paginate" in ARGV:
+                def page(checks):
+                    return {"data":{"repository":{"object":{"statusCheckRollup":{"contexts":{"nodes":checks}}}}}}
+                print(json.dumps([page([passed]*100), page([{"context":"external","state":"FAILURE"}])]))
+            """)
+        result = self.wait_ci("--sha", "abc", minutes="0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("1 of 101 checks failed", result.stdout)
 
     def test_timeout_reports_unmatched_head(self):
         self.scenario(checks=[GREEN], heads=["aaaaaaaaaaaa1111"])

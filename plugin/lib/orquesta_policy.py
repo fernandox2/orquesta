@@ -121,6 +121,8 @@ def validate_policy(policy):
                 raise WorkflowError(f"{name} must run inside the repository")
             if entry.get("minimum_risk", "mechanical") not in RISKS:
                 raise WorkflowError(f"{name} has an invalid minimum risk")
+            if "fast_feedback" in entry and (field != "checks" or entry["fast_feedback"] not in ("vitest", "pytest", "unittest")):
+                raise WorkflowError(f"{name} fast_feedback must name a supported test runner (vitest, pytest or unittest)")
             if field == "benchmarks":
                 ratio = entry.get("max_ratio")
                 if not number(ratio) or ratio <= 0:
@@ -329,7 +331,7 @@ def selected(entries_, paths, risk):
     ]
 
 
-def run_check(root, entry, deadline=None):
+def run_check(root, entry, deadline=None, include_stderr=False):
     cwd = (root / entry.get("cwd", ".")).resolve()
     start = time.monotonic()
     if cwd != root and root not in cwd.parents:
@@ -353,7 +355,7 @@ def run_check(root, entry, deadline=None):
             [executable, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
             timeout=timeout, encoding="utf-8", errors="replace",
         )
-        output = result.stdout if result.returncode == 0 else (result.stdout + "\n" + result.stderr)
+        output = (result.stdout + "\n" + result.stderr) if include_stderr or result.returncode else result.stdout
         return result.returncode, output, round(time.monotonic() - start, 3)
     except subprocess.TimeoutExpired:
         return None, "check timed out", round(time.monotonic() - start, 3)
@@ -456,6 +458,8 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         code, output, seconds = run_check(root, entry, deadline)
         result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
+        if code is None:
+            result["detail"] = output
         if code != 0 and output.strip():
             print(f"[{entry['id']}] {output.rstrip()}", file=sys.stderr)
         if result["status"] == "fail" and failures is not None:

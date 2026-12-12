@@ -219,9 +219,8 @@ Claude reviews a logic change in compact mode when its checks pass: one
 request without tools carries the requirements, the check results, the patch
 and the guidance Claude Code does not load by itself, which is `AGENTS.md` at
 the root and the guidance files of the changed directories. A binary file,
-symlink or submodule, a patch or guidance over 16 KB, or checks that did not
-pass lead to a full review, which reads files itself. So does a compact
-reviewer that asks for more context. Critical changes and Codex always use
+symlink or submodule, or a patch or guidance over 16 KB leads to a full review, which reads files itself. Failed or pending required checks stop review. So does a compact
+reviewer that asks for more context. Critical changes and ordinary Codex reviews use
 the full review, and `--variant full` requests it. `run`, `review` and
 `verify` reuse a check that passed in the last hour for the same base,
 content and policy, and a retry receives the end of each failed check's output.
@@ -252,6 +251,8 @@ For an existing repository, the base's policy supplies the checks and routing
 rules. Review policy changes before adopting them on the default branch.
 
 Generate a receipt with `orquesta review --base <sha> --output <receipt> --brief -`.
+If `run --json` already accepted the change, export its existing receipt with
+`jq -e '.verification.review' run.json > "$RECEIPT"`. Keep both files outside the checkout.
 Use the same base and a clean committed checkout for
 `orquesta verify --ci --base <sha> --review-receipt <receipt> --json`, which
 ignores the local policy and the checks cache. Supply the
@@ -260,6 +261,14 @@ same provider's executable in CI. Evidence matches the base revision and the
 changed content. Running the command through a required CI job enforces its
 result at merge time. For local monitoring, `orquesta wait-ci --require <check>`
 expects the named check to pass.
+
+## Faster feedback while working on a change
+
+- `run --fast-feedback --retries 1 --brief -` can return a focused test failure to the implementer before running a full suite. Set `"fast_feedback": "vitest"`, `"pytest"` or `"unittest"` on the corresponding check in the base policy. Unrecognized commands fall back to the project's check. The full required checks must pass before review. The [paired retry measurements](benchmark/fast-feedback.md) include the cost of the successful retry.
+- `wait-ci 42 --require unit --diagnose` locates the failed Actions job on the observed commit. When available, it shows the failed step or test and a link to its log.
+- `impact src/price.ts:8:12` lists references to the symbol at the one-based position. `rename src/price.ts:8:12 --to unitPrice` previews the edits. Inspect the patch and add `--apply` in a task worktree to write it. TypeScript uses the project's TypeScript installation and tsconfig. Python uses Rope in the project's `.venv` or the launcher's Python environment. Run the project's checks after applying.
+- To try evidence reuse, use `review --incremental` or `run --incremental-review` and keep the same worktree, PR base and brief so Orquesta can check earlier claims against the new revision. Use `review --full --base <sha> --brief -` to request a fresh review of the whole change. Compare full-PR review, latest-diff review and reusable evidence with the [Python and TypeScript benchmark](benchmark/review-rounds.md).
+- `follow 42 --until approval --require unit` starts a local background watcher. `resume 42` shows the current head, changes since the last visit and the next action from either provider. `--once` takes a single observation. `resume 42 --stop` stops the watcher. When GitHub is unreachable, resume labels the last observation with its time and exits with code 3. The [follow pilot](benchmark/follow.md) measures decision accuracy and time to resume work.
 
 ## Measuring the new workflow
 

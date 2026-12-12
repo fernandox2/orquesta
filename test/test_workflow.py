@@ -62,7 +62,11 @@ elif "Implement" in role:
         assert "Start with these files" in brief and '"code.py"' in brief
         assert "Orquesta will run the listed project checks" in brief
     fail_first = os.environ.get("ORQUESTA_TEST_FAIL_FIRST") and "Fix the current diff" not in brief
-    Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
+    if os.environ.get("ORQUESTA_TEST_EDIT"):
+        patch = os.environ["ORQUESTA_TEST_BROKEN" if fail_first else "ORQUESTA_TEST_FIXED"]
+        Path(os.environ["ORQUESTA_TEST_EDIT"]).write_bytes(Path(patch).read_bytes())
+    else:
+        Path("code.py").write_bytes(b"ANSWER = 41\n" if fail_first else b"ANSWER = 42\n")
     if os.environ.get("ORQUESTA_TEST_NEW_FILE"):
         Path("new.py").write_bytes(b"NEW = True\n")
     result = "Implemented."
@@ -454,13 +458,46 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("Checks failed before review: unit", failed.stderr)
         self.assertEqual((len(self.fake_calls("claude")), executions()), (calls, 2))
 
-    def test_review_with_a_pending_check_runs_the_full_review(self):
+    def test_pending_checks_stop_before_any_review_or_receipt(self):
         self.policy["checks"][0]["command"] = ["not-a-real-executable"]
         self.commit_policy()
         write_file(self.root / "code.py", "ANSWER = 42\n")
-        receipt = self.payload("review", "--json", "--brief", "-", input="Set the answer")
-        self.assertEqual((receipt["mode"], receipt["reason"]), ("full", "checks-not-passing"))
-        self.assertEqual(self.review_outcomes(), [["full:checks-not-passing"]])
+        failed = self.call("review", "--brief", "-", input="Set the answer", status=1)
+        self.assertIn("unit (pending: not-a-real-executable is missing)", failed.stderr)
+        self.assertFalse(self.fake_calls("claude"))
+        self.assertFalse((self.root / ".git" / "orquesta" / "review.json").exists())
+
+    def feedback_suite(self, unrelated_fails=False):
+        counter = Path(self.tmp) / "full-suite"
+        write_file(self.root / "tests" / "test_code.py",
+                   "import code, unittest\nclass Answer(unittest.TestCase):\n"
+                   "    def test_answer(self): self.assertEqual(code.ANSWER, 42)\n")
+        write_file(self.root / "tests" / "test_other.py",
+                   "import unittest\nfrom pathlib import Path\nclass Independent(unittest.TestCase):\n"
+                   f"    def test_other(self):\n        with Path({str(counter)!r}).open('a') as f: f.write('x')\n"
+                   f"        self.assertTrue({not unrelated_fails!r})\n")
+        self.policy["checks"][0].update(command=["python", "-m", "unittest", "discover", "-s", "tests"],
+                                         fast_feedback="unittest")
+        self.commit_policy()
+        return counter
+
+    def test_focused_failure_retries_before_full_checks_and_review(self):
+        counter = self.feedback_suite()
+        result = self.payload("run", "--fast-feedback", "--retries", "1", "--json", input="Set the answer",
+                              env_extra={"ORQUESTA_TEST_FAIL_FIRST": "1"})
+        self.assertEqual(result["status"], "accepted")
+        feedback = result["verification"]["fast_feedback"]
+        self.assertEqual([(row["attempt"], row["status"]) for row in feedback], [(1, "fail"), (2, "pass")])
+        self.assertEqual(counter.read_text(), "x")
+        self.assertEqual(len(self.fake_calls("claude")), 3)
+
+    def test_passing_focused_test_cannot_accept_an_unrelated_regression(self):
+        self.feedback_suite(unrelated_fails=True)
+        result = self.payload("run", "--fast-feedback", "--json", input="Set the answer", status=1)
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["verification"]["fast_feedback"][0]["status"], "pass")
+        self.assertEqual(self.check_status(result["verification"])["status"], "fail")
+        self.assertEqual(len(self.fake_calls("claude")), 1)
 
     def test_review_reserves_the_slot_for_a_compact_review_and_its_full_fallback(self):
         self.passing_check()

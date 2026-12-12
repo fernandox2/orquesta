@@ -336,6 +336,8 @@ def review_totals(rows):
     for task in rows:
         for attempt in task["attempts"]:
             mode, _, reason = (attempt.get("review") or "").partition(":")
+            if mode == "delta" and mode not in groups:
+                groups[mode] = {"attempts": 0, "tokens": 0, "reasons": {}}
             if mode not in groups:
                 continue
             group = groups[mode]

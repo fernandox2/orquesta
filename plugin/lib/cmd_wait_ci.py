@@ -1,12 +1,15 @@
 import json
 import math
+import re
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.parse import urlsplit
 
 from orquesta_platform import which
 
-USO = """usage: orquesta wait-ci <pr> [--sha <sha>] [--require <check>] [--interval <s>] [--max-minutes <m>]
+USO = """usage: orquesta wait-ci <pr> [--sha <sha>] [--require <check>] [--diagnose] [--interval <s>] [--max-minutes <m>]
 
 exit codes:
   0   the checks pass
@@ -23,11 +26,15 @@ BUCKETS_FALLIDOS = ("fail", "cancel")
 def leer_argumentos(argumentos):
     if not argumentos or argumentos[0].startswith("-"):
         return None
-    opciones = {"pr": argumentos[0], "sha": None, "intervalo": 30.0, "max_min": 60.0, "required": []}
+    opciones = {"pr": argumentos[0], "sha": None, "intervalo": 30.0, "max_min": 60.0, "required": [], "diagnose": False}
     resto = argumentos[1:]
     conversores = {"--sha": str, "--interval": float, "--max-minutes": float}
     claves = {"--sha": "sha", "--interval": "intervalo", "--max-minutes": "max_min"}
     while resto:
+        if resto[0] == "--diagnose" and not opciones["diagnose"]:
+            opciones["diagnose"] = True
+            resto = resto[1:]
+            continue
         if len(resto) >= 2 and resto[0] == "--require" and resto[1].strip():
             opciones["required"].append(resto[1])
             resto = resto[2:]
@@ -52,21 +59,28 @@ class GhFalla(Exception):
     pass
 
 
-def ejecutar_gh(argumentos):
+def ejecutar_gh(argumentos, timeout=30):
     gh = which("gh")
     if not gh:
         raise GhAusente("gh is not installed or not on PATH")
     try:
         resultado = subprocess.run(
             [gh, *argumentos], capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+            timeout=timeout,
         )
     except OSError as error:
         raise GhAusente(f"cannot run gh: {error}") from error
+    except subprocess.TimeoutExpired as error:
+        raise GhFalla("gh request timed out") from error
     try:
-        return json.loads(resultado.stdout)
+        contenido = json.loads(resultado.stdout)
     except ValueError:
         detalle = resultado.stderr.strip() or resultado.stdout.strip()
         raise GhFalla(detalle or f"gh exited with code {resultado.returncode}") from None
+    if resultado.returncode and not (argumentos[:2] == ["pr", "checks"] and isinstance(contenido, list)
+                                     and resultado.returncode in (1, 8)):
+        raise GhFalla(resultado.stderr.strip() or f"gh exited with code {resultado.returncode}")
+    return contenido
 
 
 def head_del_pr(pr):
@@ -80,21 +94,78 @@ def head_del_pr(pr):
 def checks_del_pr(pr):
     try:
         contenido = ejecutar_gh(["pr", "checks", pr, "--json", "name,state,bucket,link"])
-    except GhFalla:
-        return None
-    return contenido if isinstance(contenido, list) and all(isinstance(check, dict) for check in contenido) else None
+    except GhFalla as error:
+        head_del_pr(pr)
+        if "no checks reported" in str(error).lower():
+            return []
+        raise
+    if not isinstance(contenido, list) or not all(isinstance(check, dict) for check in contenido):
+        raise GhFalla("unexpected output from gh pr checks")
+    return contenido
+
+
+def rollup_check(item):
+    if not isinstance(item, dict):
+        raise GhFalla("unexpected check in PR rollup")
+    state = item.get("conclusion") or item.get("state") or item.get("status")
+    if state == "SUCCESS":
+        bucket = "pass"
+    elif state in ("SKIPPED", "NEUTRAL"):
+        bucket = "skipping"
+    elif state in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
+        bucket = "fail"
+    else:
+        bucket = "pending"
+    return {"name": item.get("name") or item.get("context"), "bucket": bucket,
+            "link": item.get("detailsUrl") or item.get("targetUrl")}
+
+
+def snapshot_checks(pr):
+    value = ejecutar_gh(["pr", "view", pr, "--json", "headRefOid,statusCheckRollup,url"])
+    if (not isinstance(value, dict) or not isinstance(value.get("headRefOid"), str)
+            or "statusCheckRollup" not in value or not isinstance(value.get("statusCheckRollup"), (type(None), list))
+            or not isinstance(value.get("url"), str)):
+        raise GhFalla("unexpected output from gh pr view")
+    head, url = value["headRefOid"], value["url"]
+    raw = value["statusCheckRollup"] or []
+    return head, url, [rollup_check(item) for item in complete_rollup(raw, head, url)]
+
+
+def complete_rollup(raw, head, url):
+    # gh pr view requests only the first 100 contexts. Fetch later pages on the immutable commit.
+    if len(raw) >= 100:
+        parsed = urlsplit(url)
+        project = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/pull/\d+/?", parsed.path)
+        if not parsed.hostname or not project:
+            raise GhFalla("cannot resolve the repository of the PR")
+        query = """query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) {
+          repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit {
+            statusCheckRollup { contexts(first:100,after:$endCursor) { pageInfo {hasNextPage endCursor}
+              nodes { ... on CheckRun {name status conclusion detailsUrl} ... on StatusContext {context state targetUrl} }
+            } }
+          } } }
+        }"""
+        pages = ejecutar_gh(["api", "graphql", "--hostname", parsed.hostname, "--paginate", "--slurp", "-f",
+                             "query=" + query, "-f", "owner=" + project[1], "-f", "repo=" + project[2], "-f", "oid=" + head])
+        try:
+            raw = [check for page in pages for check in
+                   page["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"]]
+        except (TypeError, KeyError):
+            raise GhFalla("incomplete check rollup for the PR head") from None
+        if len(raw) < 100:
+            raise GhFalla("incomplete check rollup for the PR head")
+    return raw
 
 
 def evaluar(opciones):
-    head = None
-    if opciones["sha"]:
-        head = head_del_pr(opciones["pr"])
-        if not head.startswith(opciones["sha"]):
+    if opciones["sha"] or opciones.get("diagnose"):
+        head, pr_url, checks = snapshot_checks(opciones["pr"])
+        if opciones["sha"] and not head.startswith(opciones["sha"]):
             return None, f"PR head is {head[:9]}, waiting for {opciones['sha'][:9]}"
-    checks = checks_del_pr(opciones["pr"])
+        opciones["snapshot"] = head, pr_url
+    else:
+        checks = checks_del_pr(opciones["pr"])
     if not checks:
-        if checks is None and head is None:
-            head_del_pr(opciones["pr"])
         return None, "PR has no checks yet"
     pendientes = [c for c in checks if c.get("bucket") == "pending"]
     if pendientes:
@@ -111,14 +182,74 @@ def evaluar(opciones):
     return checks, None
 
 
-def informar(checks):
+LOG_EVIDENCE = re.compile(
+    r"(?:FAILED\s+[\w./\\:-]+\.py(?:::[\w.-]+)*|(?:FAIL|ERROR): test\w* \([\w.]+\)"
+    r"|(?:FAIL|Error:)\s+[\w./\\:-]+\.(?:test|spec)\.[cm]?[jt]sx?"
+    r"|[\w./\\:-]+\.[cm]?tsx?(?:\(\d+,\d+\)|:\d+(?::\d+)?)[ :-]+(?:error )?TS\d+"
+    r"|(?:Assertion|Type|Import|ModuleNotFound)Error\b)"
+)
+
+
+def log_evidence(repo, run, job):
+    # Restrict output to test identifiers, compiler diagnostics and exception types.
+    gh = which("gh")
+    if not gh:
+        return []
+    with tempfile.TemporaryFile() as log:
+        try:
+            result = subprocess.run([gh, "run", "view", run, "--repo", repo, "--job", job, "--log-failed"],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if result.returncode:
+            return []
+        log.seek(max(0, log.tell() - 256 * 1024))
+        content = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log.read().decode("utf-8", "replace"))
+        return list(dict.fromkeys(match.group()[:240] for match in LOG_EVIDENCE.finditer(content)))[:3]
+
+
+def diagnose(check, head, pr_url):
+    try:
+        link = urlsplit(check.get("link") or "")
+        pr = urlsplit(pr_url)
+    except ValueError:
+        return
+    project = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/pull/\d+/?", pr.path)
+    job = re.fullmatch(r"/([\w.-]+)/([\w.-]+)/actions/runs/(\d+)/job/(\d+)/?", link.path)
+    if (not project or not job or not pr.hostname or link.scheme != "https" or link.netloc != pr.netloc
+            or project.groups() != job.groups()[:2]):
+        return
+    owner, repository, run, job_id = job.groups()
+    try:
+        details = ejecutar_gh(["api", "--hostname", pr.hostname, f"repos/{owner}/{repository}/actions/jobs/{job_id}"], timeout=12)
+    except (GhFalla, GhAusente):
+        return
+    if not isinstance(details, dict) or details.get("head_sha") != head or str(details.get("run_id")) != run:
+        return
+    if not isinstance(details.get("steps"), list):
+        return
+    for step in details["steps"]:
+        if isinstance(step, dict) and step.get("conclusion") in ("failure", "timed_out", "cancelled"):
+            number = step.get("number")
+            name = " ".join(str(step.get("name") or "unknown step").split())[:180]
+            location = link._replace(query="", fragment=f"step:{number}:1").geturl() if type(number) is int else check["link"]
+            print(f"  {name} · {location}")
+    for line in log_evidence(f"{pr.hostname}/{owner}/{repository}", run, job_id):
+        print(f"  {line}")
+
+
+def informar(checks, snapshot=None):
     fallidos = [c for c in checks if c.get("bucket") in BUCKETS_FALLIDOS]
     if not fallidos:
         print(f"Green: {len(checks)} checks")
         return 0
     print(f"{len(fallidos)} of {len(checks)} checks failed:")
-    for check in fallidos:
+    if snapshot:
+        print(f"PR head: {snapshot[0]}")
+    for index, check in enumerate(fallidos):
         print(f"- {check.get('name')}: {check.get('link') or 'no link'}")
+        if snapshot and index < 3:
+            diagnose(check, *snapshot)
     return 1
 
 
@@ -146,7 +277,7 @@ def main(argumentos):
                 return SALIDA_GH
             checks, motivo = None, f"gh failed: {error}"
         if checks is not None:
-            return informar(checks)
+            return informar(checks, opciones.get("snapshot") if opciones["diagnose"] else None)
         remaining = limite - time.monotonic()
         if remaining <= 0:
             print(f"orquesta wait-ci: timed out after {opciones['max_min']:g} min: {motivo}", file=sys.stderr)

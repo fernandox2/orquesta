@@ -1,0 +1,151 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+function analyze(input) {
+  const root = fs.realpathSync(process.cwd());
+  const target = path.resolve(root, input.file);
+  let library;
+  for (let dir = path.dirname(target); ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, "node_modules", "typescript");
+    if (fs.existsSync(path.join(candidate, "package.json"))) {
+      library = candidate;
+      break;
+    }
+    if (dir === root) break;
+  }
+  if (!library) throw Error("TypeScript is unavailable. Use the project's installed typescript package.");
+  const ts = require(library);
+  const files = input.files.map(p => path.resolve(root, p));
+  const key = p => {
+    const value = path.resolve(p).split(path.sep).join("/");
+    return ts.sys.useCaseSensitiveFileNames ? value : value.toLowerCase();
+  };
+  const editable = new Set(files.map(key));
+  const warnings = [];
+  let incomplete = false;
+  let options = { allowJs: true, allowImportingTsExtensions: true, noEmit: true,
+    module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext };
+  let roots = files;
+  const config = ts.findConfigFile(path.dirname(target), p =>
+    (key(p) === key(root) || key(p).startsWith(key(root) + "/")) && fs.existsSync(p));
+  if (config) {
+    const loaded = ts.readConfigFile(config, ts.sys.readFile);
+    if (loaded.error) throw Error("Cannot read " + path.relative(root, config));
+    const parsed = ts.parseJsonConfigFileContent(loaded.config, ts.sys, path.dirname(config), {}, config);
+    if (parsed.errors.length) throw Error(ts.flattenDiagnosticMessageText(parsed.errors[0].messageText, " "));
+    roots = parsed.fileNames;
+    options = parsed.options;
+    if (!roots.some(p => key(p) === key(target))) throw Error("The selected file is outside its TypeScript configuration.");
+    // The Language Service covers one compiler project. Unloaded consumers may use an exported symbol.
+    const configured = new Set(roots.map(key));
+    if (parsed.projectReferences?.length || files.some(p => !configured.has(key(p)))) {
+      incomplete = true;
+      warnings.push("Other source files or referenced projects are outside this TypeScript configuration.");
+    }
+  }
+  const host = {
+    ...ts.sys,
+    getCompilationSettings: () => options,
+    getScriptFileNames: () => roots,
+    getScriptVersion: () => "0",
+    getScriptSnapshot: p => {
+      const text = ts.sys.readFile(p);
+      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+    },
+    getCurrentDirectory: () => root,
+    getDefaultLibFileName: opts => ts.getDefaultLibFilePath(opts),
+  };
+  const service = ts.createLanguageService(host);
+  try {
+    const program = service.getProgram();
+    const source = program.getSourceFile(target);
+    if (!source) throw Error("The TypeScript language service could not open this file.");
+    const lines = source.text.split(/\r?\n/);
+    const line = lines[input.line - 1];
+    if (line === undefined || input.column > [...line].length) throw Error("Position is outside the file.");
+    const offset = source.getPositionOfLineAndCharacter(input.line - 1, [...line].slice(0, input.column - 1).join("").length);
+    const info = service.getRenameInfo(target, offset);
+    if (!info.canRename || info.fileToRename) throw Error(info.localizedErrorMessage || "This is not a renameable symbol.");
+    const span = info.triggerSpan;
+    if (offset < span.start || offset >= span.start + span.length) throw Error("Place the cursor inside the identifier.");
+    const name = source.text.slice(span.start, span.start + span.length);
+    if (!ts.isIdentifierText(name, ts.ScriptTarget.Latest)) throw Error("Only named identifiers are supported.");
+    if (input.to) {
+      const token = ts.stringToToken(input.to);
+      if (!ts.isIdentifierText(input.to, ts.ScriptTarget.Latest) ||
+          (token >= ts.SyntaxKind.FirstKeyword && token <= ts.SyntaxKind.LastKeyword)) {
+        throw Error("Choose a valid TypeScript identifier.");
+      }
+    }
+    const locations = service.findRenameLocations(target, offset, false, false, true) || [];
+    const definitions = service.getDefinitionAtPosition(target, offset) || [];
+    const references = [];
+    for (const loc of locations) {
+      if (!editable.has(key(loc.fileName))) {
+        incomplete = true;
+        warnings.push("The symbol has a reference outside editable project files.");
+        continue;
+      }
+      const file = program.getSourceFile(loc.fileName);
+      const start = loc.textSpan.start;
+      if (!file || file.text.slice(start, start + loc.textSpan.length) !== name) {
+        throw Error("The language service returned a reference that could not be validated.");
+      }
+      const { line: row } = file.getLineAndCharacterOfPosition(start);
+      const column = [...file.text.slice(file.getPositionOfLineAndCharacter(row, 0), start)].length + 1;
+      references.push({path: path.relative(root, loc.fileName).split(path.sep).join("/"), line: row + 1, column,
+        kind: definitions.some(d => d.fileName === loc.fileName && d.textSpan.start === start) ? "definition" : "reference",
+        prefix: loc.prefixText || "", suffix: loc.suffixText || ""});
+    }
+    const checker = program.getTypeChecker();
+    const isSelectedProperty = property => {
+      if (!property) return false;
+      if (property.flags & ts.SymbolFlags.Alias) property = checker.getAliasedSymbol(property);
+      return (property.declarations || []).some(d => d.name && definitions.some(def =>
+        def.fileName === d.getSourceFile().fileName && def.textSpan.start === d.name.getStart()));
+    };
+    // c["get" + "Item"] is a runtime consumer even when findRenameLocations only sees the declaration.
+    for (const file of program.getSourceFiles()) {
+      if (!editable.has(key(file.fileName)) || !file.text.includes("[") && !file.text.includes("Reflect")) continue;
+      function visit(node) {
+        let receiver, key;
+        if (ts.isElementAccessExpression(node)) {
+          receiver = node.expression;
+          key = node.argumentExpression;
+        } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+                   && node.expression.expression.getText(file) === "Reflect"
+                   && ["get", "set", "has", "deleteProperty"].includes(node.expression.name.text)) {
+          [receiver, key] = node.arguments;
+        }
+        if (receiver && key && !ts.isStringLiteralLike(key)) {
+          const keyType = checker.getTypeAtLocation(key);
+          const property = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), name);
+          if (!(keyType.isStringLiteral() && keyType.value !== name) && isSelectedProperty(property)) {
+            incomplete = true;
+            const row = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+            warnings.push(`Runtime property lookup at ${path.relative(root, file.fileName)}:${row} needs manual review.`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(file);
+    }
+    const globalScope = definitions.some(d => {
+      const file = program.getSourceFile(d.fileName);
+      return file && !ts.isExternalModule(file);
+    });
+    return { engine: "typescript", version: ts.version, symbol: name, references, global_scope: globalScope,
+      warnings: [...new Set(warnings)], incomplete };
+  } finally {
+    service.dispose();
+  }
+}
+
+try {
+  console.log(JSON.stringify(analyze(JSON.parse(fs.readFileSync(0, "utf8")))));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

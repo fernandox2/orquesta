@@ -1,0 +1,323 @@
+"""Persist PR decisions in the Git common directory for both Orquesta plugins."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+import uuid
+
+from cmd_wait_ci import GhAusente, GhFalla, complete_rollup
+from orquesta_platform import pid_alive, which
+from orquesta_policy import git_path, repo_root, WorkflowError
+
+
+FIELDS = "number,url,headRefOid,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup"
+FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
+PENDING = {"EXPECTED", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+TARGETS = ("checks", "approval", "merge")
+SCHEMA = """CREATE TABLE IF NOT EXISTS follows (
+    url TEXT PRIMARY KEY, number INTEGER NOT NULL, goal TEXT NOT NULL, required TEXT NOT NULL,
+    snapshot TEXT NOT NULL, seen TEXT, observed REAL NOT NULL, selected REAL NOT NULL,
+    monitor INTEGER NOT NULL, interval INTEGER NOT NULL, owner TEXT, expires REAL NOT NULL DEFAULT 0
+)"""
+
+
+def parse(command, argv):
+    parser = argparse.ArgumentParser(prog="orquesta " + command)
+    parser.add_argument("pr", nargs=None if command == "follow" else "?", help="PR number or URL")
+    parser.add_argument("--json", action="store_true")
+    if command == "follow":
+        parser.add_argument("--until", choices=TARGETS, default="checks")
+        parser.add_argument("--require", action="append", default=[], metavar="CHECK")
+        parser.add_argument("--interval", type=int, default=30, metavar="SECONDS")
+        parser.add_argument("--once", action="store_true", help="record the PR without a background monitor")
+    else:
+        parser.add_argument("--stop", action="store_true", help="stop monitoring and keep the last observation")
+    args = parser.parse_args(argv)
+    if args.pr and not (re.fullmatch(r"[1-9][0-9]*", args.pr) or pr_url(args.pr)):
+        parser.error("expected a PR number or an HTTPS pull request URL")
+    if command == "follow" and (not 1 <= args.interval <= 3600 or any(not s.strip() for s in args.require)):
+        parser.error("expected an interval of 1–3600 seconds and nonempty check names")
+    return args
+
+
+def pr_url(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return False
+    return (url.scheme == "https" and url.hostname and not url.username and not url.password
+            and not url.query and not url.fragment and re.fullmatch(r"/[^/]+/[^/]+/pull/[1-9][0-9]*/?", url.path))
+
+
+def observe(pr):
+    gh = which("gh")
+    if not gh:
+        raise WorkflowError("gh is not installed or is not on PATH")
+    try:
+        result = subprocess.run([gh, "pr", "view", pr, "--json", FIELDS], timeout=20,
+                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkflowError(f"cannot read GitHub: {exc}") from exc
+    if result.returncode:
+        raise WorkflowError(result.stderr.strip() or "gh could not read this pull request")
+    try:
+        record = json.loads(result.stdout)
+        url, head, number = record["url"], record["headRefOid"], record["number"]
+        if (not pr_url(url) or not isinstance(number, int) or int(url.rstrip("/").rsplit("/", 1)[1]) != number
+                or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head)
+                or record["state"] not in ("OPEN", "CLOSED", "MERGED")
+                or not isinstance(record["statusCheckRollup"], (type(None), list))
+                or not isinstance(record["isDraft"], bool)):
+            raise ValueError("incomplete PR observation")
+        if (pr.isdigit() and int(pr) != number) or (pr_url(pr) and pr.rstrip("/").lower() != url.rstrip("/").lower()):
+            raise ValueError("GitHub returned a different PR")
+        # gh obtains the rollup and head in one query. Preserve workflow names
+        # for duplicate check names and keep unknown conclusions non-passing.
+        checks = []
+        for item in complete_rollup(record["statusCheckRollup"] or [], head, url):
+            name = item.get("name") or item.get("context")
+            if not isinstance(name, str) or not name:
+                raise ValueError("check has no name")
+            status = item.get("status")
+            state = (item.get("conclusion") if status == "COMPLETED" else status) or item.get("state") or "UNKNOWN"
+            checks.append({"name": name, "workflow": item.get("workflowName") or "", "state": state,
+                           "link": item.get("detailsUrl") or item.get("targetUrl") or ""})
+        return {"url": url, "number": number, "sha": head, "state": record["state"], "draft": record["isDraft"],
+                "review": record["reviewDecision"] or "", "merge": record["mergeStateStatus"],
+                "checks": sorted(checks, key=lambda c: (c["workflow"], c["name"], c["link"], c["state"]))}
+    except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise WorkflowError(f"invalid GitHub PR observation: {exc}") from exc
+
+
+def decision(snap, goal, required):
+    checks = snap["checks"]
+    failed = [item["name"] for item in checks if item["state"] in FAILED]
+    states = {item["state"] for item in checks}
+    required_pending = [name for name in required if not any(c["name"] == name for c in checks)
+                        or any(c["state"] != "SUCCESS" for c in checks if c["name"] == name)]
+    if snap["state"] == "MERGED":
+        return "merged", "PR merged", True
+    if snap["state"] == "CLOSED":
+        return "closed", "PR closed without merging", True
+    checks_passed = "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} and not required_pending
+    done = (goal == "checks" and checks_passed or
+            goal == "approval" and snap["review"] == "APPROVED" and not required_pending)
+    if failed:
+        return "failed", "Inspect failed checks: " + ", ".join(failed), done
+    if snap["review"] == "CHANGES_REQUESTED":
+        return "changes-requested", "Address the requested changes", done
+    if snap["merge"] == "DIRTY":
+        return "conflict", "Resolve the branch conflict", done
+    if required_pending:
+        return "waiting-checks", "Await successful required checks: " + ", ".join(required_pending), done
+    if states & PENDING:
+        return "waiting-checks", "Wait for checks in progress", done
+    if states - {"SUCCESS", "NEUTRAL", "SKIPPED"} or "SUCCESS" not in states:
+        return "unknown-checks", "Check coverage is incomplete or no successful check was observed", done
+    if snap["draft"]:
+        return "draft", "Observed checks passed; PR is a draft", done
+    if snap["review"] == "REVIEW_REQUIRED":
+        return "waiting-approval", "Observed checks passed; human approval is required", done
+    if goal == "approval" and snap["review"] != "APPROVED":
+        return "waiting-approval", "Await recorded human approval", done
+    if snap["merge"] in ("BEHIND", "BLOCKED"):
+        return "blocked", "Inspect the remaining GitHub merge requirements", done
+    if goal == "merge":
+        return "waiting-merge", "Wait for the PR to be merged", done
+    return "goal-met", "Approval recorded" if goal == "approval" else "Observed checks passed", True
+
+
+def differences(previous, current):
+    if not previous:
+        return ["Tracking started"]
+    changes = []
+    if previous["sha"] != current["sha"]:
+        changes.append(f"New head {current['sha'][:12]} replaces {previous['sha'][:12]}; previous checks belong to the old head")
+    for key in ("state", "review", "merge", "draft"):
+        if previous[key] != current[key]:
+            changes.append(f"{key}: {previous[key] or 'unset'} → {current[key] or 'unset'}")
+    if previous["checks"] != current["checks"]:
+        changes.append("Check results changed")
+    return changes
+
+
+def connect(path):
+    db = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def select(db, ref):
+    if ref is None:
+        row = db.execute("SELECT * FROM follows ORDER BY selected DESC, url LIMIT 1").fetchone()
+    elif ref.isdigit():
+        rows = db.execute("SELECT * FROM follows WHERE number=?", (int(ref),)).fetchall()
+        if len(rows) > 1:
+            raise WorkflowError("more than one tracked PR has this number; use its URL")
+        row = rows[0] if rows else None
+    else:
+        row = db.execute("SELECT * FROM follows WHERE lower(url)=lower(?)", (ref.rstrip("/"),)).fetchone()
+    if row is None:
+        raise WorkflowError("no matching followed PR; run orquesta follow <pr>")
+    return row
+
+
+def worker(path, url, owner):
+    process_owner = f"{os.getpid()}:{owner}"
+    with closing(connect(path)) as db:
+        if not db.execute("UPDATE follows SET owner=? WHERE url=? AND owner=?",
+                          (process_owner, url, owner)).rowcount:
+            return
+    owner = process_owner
+    while True:
+        with closing(connect(path)) as db:
+            row = select(db, url)
+            if row["owner"] != owner or not row["monitor"]:
+                return
+            interval = row["interval"]
+            try:
+                snap = observe(url)
+            except WorkflowError:
+                snap = None
+                interval = max(interval, 30)
+            db.execute("BEGIN IMMEDIATE")
+            latest = select(db, url)
+            if latest["owner"] != owner:
+                return
+            if snap and latest["observed"] == row["observed"]:
+                payload = json.dumps(snap)
+                done = decision(snap, row["goal"], json.loads(row["required"]))[2]
+                if payload != row["snapshot"]:
+                    db.execute("INSERT INTO transitions(url,observation) VALUES(?,?)", (url, payload))
+                    db.execute("""DELETE FROM transitions WHERE url=? AND id NOT IN
+                                (SELECT id FROM transitions WHERE url=? ORDER BY id DESC LIMIT 30)""", (url, url))
+                db.execute("UPDATE follows SET snapshot=?, observed=?,owner=? WHERE url=?",
+                           (payload, time.time(), None if done else owner, url))
+                if done:
+                    db.commit()
+                    return
+            db.execute("UPDATE follows SET expires=? WHERE url=?", (time.time() + interval + 45, url))
+            db.commit()
+        time.sleep(interval)
+
+
+def start_worker(path, url, owner):
+    options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+               if os.name == "nt" else {"start_new_session": True})
+    subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), str(path), url, owner],
+                     cwd=str(path.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, **options)
+
+
+def run(command, args):
+    path = git_path(repo_root(), "--git-common-dir") / "orquesta" / "follow.sqlite3"
+    if command == "resume" and not path.is_file():
+        raise WorkflowError("no followed PRs in this repository")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    owner = None
+    problem = None
+    with closing(connect(path)) as db:
+        db.execute(SCHEMA)
+        db.execute("""CREATE TABLE IF NOT EXISTS transitions(
+                   id INTEGER PRIMARY KEY, url TEXT NOT NULL, observation TEXT NOT NULL)""")
+        ref = args.pr if command == "follow" else select(db, args.pr)["url"]
+        started = time.time()
+        try:
+            snap = observe(ref)
+            url = snap["url"]
+        except WorkflowError as exc:
+            if command == "follow":
+                raise
+            url, problem = ref, str(exc)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM follows WHERE url=?", (url,)).fetchone()
+        if row and (problem or row["observed"] > started):
+            snap = json.loads(row["snapshot"])
+        seen = row["seen"] if row else None
+        current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)
+        if command == "follow":
+            goal, required, interval = args.until, sorted(set(args.require)), args.interval
+            monitor = not args.once
+            if row and interval != row["interval"]:
+                current_owner = None
+        else:
+            goal, required, interval = row["goal"], json.loads(row["required"]), row["interval"]
+            monitor = row["monitor"] and not args.stop
+        if current_owner and ":" in current_owner:
+            pid, _, _token = current_owner.partition(":")
+            if pid.isdigit() and not pid_alive(int(pid)):
+                current_owner = None
+        now = time.time()
+        state, action, done = decision(snap, goal, required)
+        watching = monitor and (not done or problem is not None)
+        if watching and (not current_owner or expires <= now):
+            owner = current_owner = uuid.uuid4().hex
+            expires = now + interval + 45
+        if not watching:
+            current_owner, expires = None, 0
+        payload = json.dumps(snap)
+        observed = row["observed"] if problem else now
+        history = [json.loads(e[0]) for e in db.execute(
+            "SELECT observation FROM transitions WHERE url=? ORDER BY id", (url,))]
+        if not problem:
+            db.execute("DELETE FROM transitions WHERE url=?", (url,))
+        result = {"fresh": problem is None, "observed_at": observed, "goal": goal, "required": required,
+                  "monitoring": bool(watching), "decision": state, "next": action,
+                  "history": history,
+                  "changes": differences(json.loads(seen) if seen else None, snap), **snap}
+        if problem:
+            result["error"] = problem
+        db.execute("""INSERT OR REPLACE INTO follows
+                    (url,number,goal,required,snapshot,seen,observed,selected,monitor,interval,owner,expires)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (url, snap["number"], goal, json.dumps(required), payload, seen if problem else payload, observed,
+                    now, int(monitor), interval, current_owner, expires))
+        db.commit()
+    if owner:
+        try:
+            start_worker(path, url, owner)
+        except OSError as exc:
+            with closing(connect(path)) as db:
+                db.execute("UPDATE follows SET owner=NULL,expires=0 WHERE url=? AND owner=?", (url, owner))
+            raise WorkflowError(f"saved PR; cannot start monitor: {exc}") from exc
+    return result
+
+
+def main(command, argv):
+    args = parse(command, argv)
+    try:
+        result = run(command, args)
+    except (OSError, sqlite3.Error, WorkflowError) as exc:
+        print(f"orquesta {command}: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True))
+    else:
+        print(f"{result['url']} @ {result['sha'][:12]}")
+        if not result["fresh"]:
+            stamp = datetime.fromtimestamp(result["observed_at"], timezone.utc).isoformat(timespec="seconds")
+            print(f"Last observed {stamp}. GitHub refresh failed: {result['error']}")
+        for snapshot in result["history"]:
+            _, message, _ = decision(snapshot, result["goal"], result["required"])
+            print(f"Observed {snapshot['sha'][:12]} · {message}")
+        for change in result["changes"]:
+            print(change)
+        print(result["next"])
+        for check in result["checks"]:
+            label = (check["workflow"] + " / ") if check["workflow"] else ""
+            print(f"  {label}{check['name']} · {check['state']} {check['link']}".rstrip())
+    return 0 if result["fresh"] else 3
+
+
+if __name__ == "__main__":
+    worker(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

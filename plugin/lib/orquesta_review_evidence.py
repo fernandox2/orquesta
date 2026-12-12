@@ -1,0 +1,404 @@
+"""File and project-check witnesses for a second independent review."""
+
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path, PureWindowsPath
+
+import orquesta_policy as policy
+from orquesta_usage import json_object, process_output
+
+MAX_CLAIMS = 6
+MAX_LINKS = 6
+MAX_FILES = 64
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_CONTEXT_BYTES = 8192
+ROLES = ("source", "test", "consumer")
+CLAIM_INSTRUCTIONS = (
+    ' Optionally report up to six specific claims examined in a "claims" array. Each has a short "statement" '
+    'and "dependencies": [{"role":"source|test|consumer","path":"relative/path","symbol":"optional name"}]. '
+    'Link the actual files examined, including callers/tests where relevant. A claim or blocker may include '
+    'a "check" (one supplied project check ID) and "input" (a concrete example as text). '
+    'Blockers may also have dependencies. Cite only evidence available to you.'
+)
+
+
+def context_key(brief, data):
+    encoded = json.dumps([brief, data], sort_keys=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def short_text(value, limit):
+    return isinstance(value, str) and 0 < len(value.strip()) <= limit
+
+
+def valid_path(value):
+    if not short_text(value, 512) or "\\" in value or "\0" in value or PureWindowsPath(value).drive:
+        return False
+    return not Path(value).is_absolute() and all(part not in ("", ".", "..", ".git") for part in value.split("/"))
+
+
+def digest(root, path, allowed):
+    if path not in allowed:
+        return None
+    file = root / path
+    try:
+        if file.resolve() != file or not file.is_file() or file.stat().st_size > MAX_FILE_BYTES:
+            return None
+        with file.open("rb") as stream:
+            content = stream.read(MAX_FILE_BYTES + 1)
+    except (OSError, RuntimeError):
+        return None
+    return hashlib.sha256(content).hexdigest() if len(content) <= MAX_FILE_BYTES else None
+
+
+def file_digests(root, current, paths):
+    names = {name for name in paths if valid_path(name)}
+    if not names:
+        return {}
+    tracked = policy.git(root, "--literal-pathspecs", "ls-files", "--cached", "-z", "--", *sorted(names))
+    allowed = set(policy.split_paths(tracked)) | set(current["untracked"])
+    return {name: digest(root, name, allowed) for name in sorted(names)}
+
+
+def claim(raw, kind):
+    if not isinstance(raw, dict):
+        return None
+    statement = raw.get("message") if kind == "finding" else raw.get("statement")
+    if not short_text(statement, 600):
+        return None
+    links = raw.get("dependencies", [])
+    if not isinstance(links, list) or len(links) > MAX_LINKS:
+        return None
+    if kind == "finding":
+        links = [{"role": "source", "path": raw.get("path"), "line": raw.get("line")}, *links]
+    result = {"kind": kind, "statement": statement, "dependencies": []}
+    for link in links:
+        if not isinstance(link, dict) or link.get("role") not in ROLES or not valid_path(link.get("path")):
+            return None
+        location = {"path": link["path"], "role": link["role"]}
+        if short_text(link.get("symbol"), 128):
+            location["symbol"] = link["symbol"]
+        if type(link.get("line")) is int and link["line"] > 0:
+            location["line"] = link["line"]
+        if location not in result["dependencies"]:
+            if len(result["dependencies"]) >= MAX_LINKS:
+                return None
+            result["dependencies"].append(location)
+    if not result["dependencies"]:
+        return None
+    for name, limit in (("check", 128), ("input", 256)):
+        if short_text(raw.get(name), limit):
+            result[name] = raw[name]
+    return result
+
+
+def capture(root, current, data, brief, response, report):
+    findings = response["blocking"][:MAX_CLAIMS]
+    claims = response.get("claims", [])
+    entries = [claim(item, "finding") for item in findings]
+    if isinstance(claims, list):
+        entries.extend(claim(item, "claim") for item in claims[:MAX_CLAIMS - len(findings)])
+    entries = [item for item in entries if item]
+    selected = {item["id"] for item in (report or {}).get("checks", [])}
+    trusted = selected & {entry["id"] for entry in data.get("checks", [])}
+    paths = current["paths"][:MAX_FILES]
+    files = file_digests(root, current, paths + [link["path"] for item in entries for link in item["dependencies"]])
+    for item in entries:
+        if item.get("check") not in trusted:
+            item.pop("check", None)
+        for link in item["dependencies"]:
+            link["sha256"] = files[link["path"]]
+    return {"evidence_key": context_key(brief, data), "claims": entries,
+            "reviewed_files": {path: files.get(path) for path in paths},
+            "files_truncated": len(current["paths"]) > MAX_FILES,
+            "claims_truncated": (len(response["blocking"]) + (len(claims) if isinstance(claims, list) else 0)
+                                 > len(entries))}
+
+
+def compare(root, current, data, brief, previous, report, time_left):
+    if (previous.get("version") != 1 or previous.get("risk") not in ("logic", "critical")
+            or previous.get("provider") not in ("claude", "codex")
+            or previous.get("base") != current["base"] or not previous.get("session")
+            or previous.get("evidence_key") != context_key(brief, data)):
+        return None
+    old = previous.get("reviewed_files")
+    raw_claims = previous.get("claims")
+    if not isinstance(old, dict) or len(old) > MAX_FILES or not isinstance(raw_claims, list):
+        return None
+    claims = []
+    for raw in raw_claims[:MAX_CLAIMS]:
+        if not isinstance(raw, dict) or raw.get("kind") not in ("claim", "finding"):
+            continue
+        item = claim(raw, "claim")
+        if not item or len(item["dependencies"]) != len(raw["dependencies"]):
+            continue
+        item["kind"] = raw["kind"]
+        for link, saved in zip(item["dependencies"], raw["dependencies"]):
+            link["previous"] = saved.get("sha256")
+        claims.append(item)
+    names = set(old) | set(current["paths"][:MAX_FILES])
+    names.update(link["path"] for item in claims for link in item["dependencies"])
+    now = file_digests(root, current, names)
+    current_paths = set(current["paths"][:MAX_FILES])
+    delta = sorted(set(old) ^ current_paths)
+    unknown = []
+    if previous.get("fingerprint") != current["fingerprint"]:
+        for path in sorted(set(old) & current_paths):
+            if old[path] != now.get(path):
+                delta.append(path)
+            elif not now.get(path):
+                unknown.append(path)
+    checks = {item["id"]: item for item in (report or {}).get("checks", [])}
+    configured = {item["id"]: item for item in data.get("checks", [])}
+    witnesses = {}
+    for item in claims:
+        for link in item["dependencies"]:
+            saved = link.pop("previous")
+            actual = now.get(link["path"])
+            link["state"] = ("unavailable" if not actual or not saved else "unchanged" if actual == saved else "changed")
+        states = {link["state"] for link in item["dependencies"]}
+        item["state"] = ("invalidated" if "changed" in states else
+                         "unavailable" if "unavailable" in states else "dependencies-match")
+        name = item.get("check")
+        if not name or name in witnesses or name not in configured:
+            continue
+        observed = checks.get(name, {})
+        if observed.get("status") != "pass":
+            witnesses[name] = observed.get("status", "not-selected")
+        elif not observed.get("cached"):
+            witnesses[name] = "passed"
+        else:
+            code, detail, _ = policy.run_check(root, configured[name], deadline=time.monotonic() + time_left())
+            if code != 0:
+                cache_file = policy.checks_cache_file(root)
+                if cache_file:
+                    cache = policy.load_checks_cache(cache_file)
+                    if cache.get(name, {}).get("fingerprint") == current["fingerprint"]:
+                        del cache[name]
+                        policy.save_checks_cache(cache_file, cache)
+                raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
+            witnesses[name] = "replayed"
+    return {"previous_fingerprint": previous.get("fingerprint"), "previous_head": previous.get("head"),
+            "previous_provider": previous["provider"],
+            "changed_paths": sorted(delta), "unavailable_paths": unknown,
+            "partial": bool(previous.get("files_truncated") or len(current["paths"]) > MAX_FILES),
+            "claims": claims, "witness_checks": witnesses}
+
+
+def prompt(comparison):
+    # Keep full evidence in the receipt even when only a subset fits in the next review.
+    def encoded(value):
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+    shown = dict(comparison)
+    for field in ("changed_paths", "unavailable_paths", "claims"):
+        shown[field] = list(comparison[field])
+    while len(encoded(shown)) > MAX_CONTEXT_BYTES:
+        shown["partial"] = True
+        if shown["changed_paths"]:
+            shown["changed_paths"].pop()
+        elif shown["unavailable_paths"]:
+            shown["unavailable_paths"].pop()
+        elif shown["claims"]:
+            shown["claims"].pop()
+        else:
+            break
+    return encoded(shown)
+
+
+def summary(comparison):
+    changed = ", ".join(comparison["changed_paths"]) or "none recorded"
+    witnesses = ", ".join(f"{name} {state}" for name, state in comparison["witness_checks"].items()) or "none linked"
+    affected = sum(claim["state"] != "dependencies-match" for claim in comparison["claims"])
+    suffix = " (incomplete)" if comparison["partial"] or comparison["unavailable_paths"] else ""
+    return (f"Previous review ({comparison['previous_provider']}, {comparison['scope']}, {comparison['reason']})"
+            f" · {affected}/{len(comparison['claims'])} claims with changed or unavailable evidence"
+            f" · changed files: {changed}{suffix} · checks: {witnesses}")
+
+
+DYNAMIC = re.compile(r"\b(?:eval|exec|getattr|globals|__import__|import_module|require|import)\s*\(|\bReflect\.")
+IMPORT_OR_FIXTURE = re.compile(r"^\s*(?:from\s|import\s|export\s|@|(?:async\s+)?def\s+(?:setUp|tearDown))")
+
+
+def excerpt(root, link):
+    path = link["path"]
+    if Path(path).suffix.lower() not in (".py", ".ts", ".tsx", ".mts", ".cts"):
+        return None
+    try:
+        file = root / path
+        if file.resolve() != file or not file.is_file():
+            return None
+        with file.open("rb") as stream:
+            content = stream.read(MAX_FILE_BYTES + 1)
+        if len(content) > MAX_FILE_BYTES:
+            return None
+        lines = content.decode("utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    if DYNAMIC.search(content.decode("utf-8")):
+        return None
+    line = link.get("line")
+    if not line:
+        symbol = link.get("symbol")
+        if not symbol:
+            return None
+        locations = [i + 1 for i, text in enumerate(lines) if re.search(r"\b" + re.escape(symbol) + r"\b", text)]
+        if len(locations) != 1:
+            return None
+        line = locations[0]
+    if line > len(lines):
+        return None
+    if link.get("symbol") and not re.search(r"\b" + re.escape(link["symbol"]) + r"\b", lines[line - 1]):
+        return None
+    start = max(0, line - 3)
+    snippet = "\n".join(lines[start:line + 2])
+    if len(snippet) > 1000:
+        return None
+    return {"path": path, "line": start + 1, "text": snippet}
+
+
+def test_file(path):
+    name = Path(path).name.lower()
+    return (name.endswith("_test.py") or name.startswith("test_") and name.endswith(".py")
+            or re.search(r"\.(?:test|spec)\.(?:ts|tsx|mts|cts)$", name) is not None)
+
+
+def new_symbol_links(root, comparison, time_left):
+    """Annotate an expanded review with direct references in newly affected files."""
+    known = {link["path"] for claim in comparison["claims"] for link in claim["dependencies"]}
+    extra = {p for p in comparison["changed_paths"] if p not in known and Path(p).suffix in (".py", ".ts", ".tsx", ".mts", ".cts")}
+    if not extra:
+        return
+    status = {"status": "unknown", "reason": "no-unchanged-symbol-location"}
+    comparison["symbol_lookup"] = status
+    for item in comparison["claims"]:
+        for link in item["dependencies"]:
+            if (link["role"] != "source" or link["state"] != "unchanged" or not link.get("line")
+                    or not link.get("symbol") or not link["symbol"].isidentifier()):
+                continue
+            source = excerpt(root, link)
+            if not source:
+                continue
+            index = link["line"] - source["line"]
+            text = source["text"].splitlines()[index]
+            sites = list(re.finditer(r"\b" + re.escape(link["symbol"]) + r"\b", text))
+            if len(sites) != 1:
+                continue
+            # Keep the optional local lookup within the remaining review budget.
+            timeout = min(2.0, time_left() / 10)
+            if timeout < 0.1:
+                status["reason"] = "time-budget"
+                return
+            location = f"{link['path']}:{link['line']}:{sites[0].start() + 1}"
+            args = [sys.executable, "-B", str(Path(__file__).with_name("orquesta_main.py")), "impact", location, "--json"]
+            try:
+                code, output, _ = process_output(args, root, "", timeout, os.environ)
+            except OSError:
+                code, output = 1, ""
+            analysis = json_object(output) if code == 0 and len(output) <= 512 * 1024 else {}
+            if (analysis.get("symbol") != link["symbol"] or analysis.get("engine") not in ("rope", "typescript")
+                    or not isinstance(analysis.get("references"), list)):
+                status["reason"] = "timeout" if code == 124 else "engine-unavailable-or-unresolved"
+                return
+            references = []
+            for ref in analysis["references"]:
+                if (isinstance(ref, dict) and ref.get("path") in extra and ref.get("kind") == "reference"
+                        and type(ref.get("line")) is int and ref["line"] > 0
+                        and type(ref.get("column")) is int and ref["column"] > 0):
+                    references.append({"path": ref["path"], "line": ref["line"], "column": ref["column"],
+                                       "role": "test" if ref["path"] in analysis.get("tests", []) else "consumer"})
+            item["new_references"] = references[:MAX_LINKS]
+            comparison["symbol_lookup"] = {
+                "symbol": link["symbol"], "engine": analysis["engine"], "location": location,
+                "status": "observed" if references else "unknown", "reference_count": len(references),
+                "partial": bool(analysis.get("incomplete") or len(references) > MAX_LINKS),
+            }
+            return
+
+
+def commit_fingerprint(root, base, commit, data):
+    raw = policy.split_paths(policy.git(root, "diff", "--raw", "--no-abbrev", "-z", "--no-renames",
+                                        "--no-ext-diff", "--no-textconv", base, commit, "--"))
+    entries = []
+    for header, path in zip(raw[::2], raw[1::2]):
+        _, mode, _, blob, _ = header.split()
+        if mode not in ("100644", "100755"):
+            return None
+        entries.append((path, mode, blob))
+    return hashlib.sha256(json.dumps([base, data, sorted(entries)], sort_keys=True).encode()).hexdigest()
+
+
+def delta_context(root, current, data, previous, comparison, report):
+    """Narrow to known test edits only when the previous revision and the witnesses can be reproduced."""
+    commit = previous.get("reviewed_commit")
+    if (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit)
+            or commit != previous.get("head")
+            or policy.git(root, "merge-base", "--is-ancestor", commit, "HEAD", required=False) is None):
+        return None, "previous-tree-unavailable"
+    if commit_fingerprint(root, current["base"], commit, data) != previous.get("fingerprint"):
+        return None, "previous-fingerprint-mismatch"
+    if (previous.get("risk") != "logic" or previous.get("blocking") or previous.get("claims_truncated")
+            or comparison["partial"] or comparison["unavailable_paths"] or not comparison["claims"]
+            or not report or any(row["status"] != "pass" for row in report["checks"]
+                                 if row["id"] != "independent-review")):
+        return None, "incomplete-evidence"
+
+    # Only test bodies already covered by a claim can be scoped. Runtime contracts,
+    # consumer changes, imports, fixtures and previously unseen paths need the full PR.
+    links = {}
+    for item in comparison["claims"]:
+        if comparison["witness_checks"].get(item.get("check")) not in ("passed", "replayed"):
+            return None, "missing-witness"
+        if {link["role"] for link in item["dependencies"]} != set(ROLES):
+            return None, "unknown-dependencies"
+        for link in item["dependencies"]:
+            if link["state"] == "unavailable":
+                return None, "dependency-unavailable"
+            if link["state"] == "changed" and link["role"] != "test":
+                return None, "contract-or-consumer-changed"
+            links.setdefault(link["path"], []).append(link)
+    if any(path not in links for path in previous["reviewed_files"]):
+        return None, "unknown-dependencies"
+    altered = comparison["changed_paths"]
+    if any(not test_file(path) or path not in links or any(link["role"] != "test" for link in links[path])
+           for path in altered):
+        return None, "scope-expanded"
+    if current["untracked"]:
+        return None, "scope-expanded"
+    status = policy.split_paths(policy.git(root, "diff", "--name-status", "-z", "--no-renames", commit, "--"))
+    if any(value != "M" for value in status[::2]) or set(status[1::2]) != set(altered):
+        return None, "scope-expanded"
+    if any(entry.startswith(":") and entry.split()[0][1:] != entry.split()[1]
+           for entry in policy.split_paths(policy.git(root, "diff", "--raw", "-z", "--no-renames", commit, "--"))[::2]):
+        return None, "file-mode-changed"
+    patch = policy.git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+                       "--unified=3", commit, "--")
+    if len(patch) > MAX_CONTEXT_BYTES or b"Binary files " in patch:
+        return None, "large-or-binary-delta"
+    try:
+        patch = patch.decode("utf-8")
+    except UnicodeError:
+        return None, "non-text-delta"
+    edits = [row[1:] for row in patch.splitlines() if row.startswith(("+", "-")) and not row.startswith(("---", "+++"))]
+    if any(DYNAMIC.search(row) or IMPORT_OR_FIXTURE.match(row) for row in edits):
+        return None, "dependency-surface-changed"
+
+    excerpts = []
+    for dependencies in links.values():
+        for link in dependencies:
+            section = excerpt(root, link)
+            if not section:
+                return None, "witness-context-unavailable"
+            if link["state"] == "unchanged" and section not in excerpts:
+                excerpts.append(section)
+    sections = json.dumps(excerpts, ensure_ascii=True)
+    if len(sections) > MAX_CONTEXT_BYTES:
+        return None, "large-witness-context"
+    checks = json.dumps(comparison["witness_checks"])
+    return (f"Fingerprint: {current['fingerprint']}\nChecks: {checks}\n"
+            f"Previous independently reviewed commit: {commit}\nCurrent excerpts from its unchanged witnesses:\n"
+            f"{sections}\nChanges since that commit:\n{patch or '(no changed lines)'}"), "validated-delta"

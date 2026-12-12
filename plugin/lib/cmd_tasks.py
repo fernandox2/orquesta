@@ -120,7 +120,7 @@ def estado_del_ci(pr):
         return "red"
     if valores & PENDIENTES:
         return "running"
-    return "green" if valores else None
+    return "green" if "SUCCESS" in valores and valores <= {"SUCCESS", "NEUTRAL", "SKIPPED"} else None
 
 
 def construir_fila(worktree, base, prs, uso, repo=None):
