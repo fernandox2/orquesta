@@ -182,6 +182,7 @@ def observe(pr, confirm_approval=False):
         if (pr.isdigit() and int(pr) != number) or (pr_url(pr) and pr.rstrip("/").lower() != url.rstrip("/").lower()):
             raise ValueError("GitHub returned a different PR")
         checks, retired = [], []
+        checks_unreadable = False
         review, merge = None, None
         if details_error is None:
             review, merge = record["reviewDecision"] or "", record["mergeStateStatus"]
@@ -193,10 +194,13 @@ def observe(pr, confirm_approval=False):
                     if record["state"] in TERMINAL:
                         checks = [c for c in checks if "uncertainty" not in c]
             except (GhAusente, GhFalla, KeyError, TypeError, ValueError, AttributeError) as error:
-                if record["state"] not in TERMINAL:
-                    raise
+                # The initial PR read established identity and state. A missing
+                # page cannot establish the latest outcomes for that head.
+                checks_unreadable = True
                 details_error = str(error)
         evidence = {"checks_complete": details_error is None}
+        if checks_unreadable:
+            evidence["checks_unreadable"] = True
         if details_error is not None:
             evidence["checks_error"] = details_error
         if record.get("updatedAt"):
@@ -281,7 +285,8 @@ def differences(previous, current):
 
 
 def unreadable_evidence(snapshot):
-    return snapshot.get("reviews_complete") is False or any(check.get("resolution") == "unreadable" for check in snapshot["checks"])
+    return (snapshot.get("checks_unreadable", False) or snapshot.get("reviews_complete") is False
+            or any(check.get("resolution") == "unreadable" for check in snapshot["checks"]))
 
 
 def connect(path):
@@ -339,6 +344,7 @@ def current_observation(db, ref, allow_cached, goal=None):
     # GitHub does not supply an ordering token for reads. When overlapping
     # reads disagree, reread after the competing observation has committed.
     where = "number=?" if ref.isdigit() else "lower(url)=lower(?)"
+    reopen_probe = None
     while True:
         rows = list(db.execute("SELECT url, observed, snapshot, goal FROM follows WHERE " + where, (ref.rstrip("/"),)))
         before = {r["url"]: (r["observed"], r["snapshot"]) for r in rows}
@@ -358,18 +364,36 @@ def current_observation(db, ref, allow_cached, goal=None):
         saved = json.loads(row["snapshot"])
         if problem:
             return saved, row, problem
+        reopening = saved["state"] == "CLOSED" and snap["state"] == "OPEN"
+        probe = (row["observed"], saved["sha"], snap["sha"]) if reopening else None
         if before.get(row["url"]) != (row["observed"], row["snapshot"]) and snap != saved:
+            reopen_probe = probe
             db.rollback()
             continue
+        if saved["state"] == "MERGED" and (snap["state"] != "MERGED" or saved["sha"] != snap["sha"]):
+            return saved, row, "GitHub returned a conflicting observation for an already merged PR"
+        old_time, new_time = saved.get("pr_updated_at"), snap.get("pr_updated_at")
+        if old_time is not None and new_time is not None:
+            if new_time < old_time and (reopening or snap["sha"] != saved["sha"]):
+                return saved, row, "GitHub returned an older PR update"
+        if reopening and (old_time is None or new_time is None or old_time == new_time):
+            # Legacy receipts and second-resolution timestamps may not order the
+            # events. Require two reads of the same reopened head after closure.
+            if reopen_probe != probe:
+                if reopen_probe is not None and reopen_probe[0] == probe[0]:
+                    return saved, row, "PR changed while confirming its reopening"
+                reopen_probe = probe
+                db.rollback()
+                continue
         checked = exclude_retired_jobs(saved, snap)
-        removed_retired = len(checked["checks"]) != len(snap["checks"])
-        snap = reconcile_versions(saved, checked) if allow_cached else checked
-        if (allow_cached and snap["sha"] != saved["sha"] and snap.get("pr_updated_at", 0)
-                and snap["pr_updated_at"] < saved.get("pr_updated_at", 0)):
-            return saved, row, "GitHub returned an older PR update for a different head"
-        if (allow_cached and removed_retired and saved.get("checks_complete", True)
-                and not supersedes_finished(saved, snap)):
-            return saved, row, snap.get("checks_error") or "Only superseded Actions jobs were available"
+        weak = (saved["sha"] == snap["sha"] and saved.get("checks_complete", True)
+                and not checked.get("checks_complete", True) and bool(confirmed_check_results(saved)))
+        if weak:
+            checked = {**checked, "checks": [c for c in checked["checks"] if c.get("attempt_evidence") != "rollup"]}
+        removed = len(checked["checks"]) != len(snap["checks"])
+        snap = reconcile_versions(saved, checked)
+        if removed and saved.get("checks_complete", True) and not supersedes_finished(saved, snap):
+            return saved, row, snap.get("checks_error") or "Current Actions job membership could not be confirmed"
         return snap, row, None
 
 
@@ -405,7 +429,7 @@ def supersedes_finished(saved, current):
     if current["sha"] != saved["sha"]:
         return True  # Check evidence belongs exclusively to its own head.
     if current["state"] != saved["state"]:
-        return current["state"] in TERMINAL
+        return True  # The shared read path already validated the transition under the write lock.
     if current["state"] != "OPEN":
         return False
     # A complete review connection can confirm revocation as well as approval.
@@ -436,11 +460,6 @@ def worker(path, url, owner):
             if not latest["monitor"] or latest["lease_epoch"] != epoch or latest["owner"] not in (None, owner):
                 return
             saved = json.loads(latest["snapshot"])
-            if (not problem and saved["sha"] == snap["sha"] and saved.get("checks_complete", True)
-                    and not snap.get("checks_complete", True)):
-                # Rollup-only failures are useful on a first read. They cannot
-                # displace a stronger check receipt at this head during handoff.
-                snap = {**snap, "checks": [c for c in snap["checks"] if c.get("attempt_evidence") != "rollup"]}
             if latest["owner"] is None:
                 # Under the write lock, reconcile the post-commit GitHub read
                 # only within the lease generation that actually made that read.
@@ -496,14 +515,14 @@ def run(command, args):
         seen = row["seen"] if row else None
         current_owner, expires = (row["owner"], row["expires"]) if row else (None, 0)
         epoch = row["lease_epoch"] if row else 0
-        if command == "follow":
+        if command == "follow" and not problem:
             goal, required, interval = args.until, sorted(set(args.require)), args.interval
             monitor = not args.once
             if row and interval != row["interval"]:
                 current_owner = None
         else:
             goal, required, interval = row["goal"], json.loads(row["required"]), row["interval"]
-            monitor = row["monitor"] and not args.stop
+            monitor = row["monitor"] and not (command == "resume" and args.stop)
         if current_owner and ":" in current_owner:
             pid, _, _token = current_owner.partition(":")
             if pid.isdigit() and not pid_alive(int(pid)):

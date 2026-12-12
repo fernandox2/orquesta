@@ -194,17 +194,27 @@ class WaitCiTests(OrquestaTestCase):
         self.fake("gh", f"""
             if ARGV[:2] == ["pr","view"]:
                 snap = {snap!r}
+                if os.getenv("TEST_BOTH_JOBS"):
+                    # A second active job has a fresh ID; job 76 was already superseded.
+                    snap["statusCheckRollup"][1].update(detailsUrl=snap["statusCheckRollup"][1]["detailsUrl"].replace("/76", "/107"),
+                                                       startedAt={late!r})
                 if os.getenv("TEST_DROPPED"):
                     snap["statusCheckRollup"] = [dict(r, conclusion="SUCCESS") for r in snap["statusCheckRollup"]]
                     snap["statusCheckRollup"].append({lint!r})
                 print(json.dumps(snap))
             elif ARGV[0] == "api" and any("/runs/17/jobs?filter=" in v for v in ARGV):
                 history = any("filter=all" in v for v in ARGV)
-                current = {jobs!r} if os.getenv("TEST_BOTH_JOBS") else {jobs!r}[:1]
+                all_jobs = {jobs!r}
+                current = all_jobs[:1]
+                if os.getenv("TEST_BOTH_JOBS"):
+                    new = dict(id=107, name="unit", head_sha="a" * 40, run_id=17, run_attempt=2)
+                    current.append(new)
+                    all_jobs.append(new)
                 if os.getenv("TEST_DROPPED"):
                     current = [dict(id=93, name="lint", head_sha="a" * 40, run_id=17, run_attempt=3)]
+                    all_jobs.extend(current)
                 if history:
-                    current = {jobs!r} + ([current[0]] if os.getenv("TEST_DROPPED") else [])
+                    current = all_jobs
                 print(json.dumps([dict(total_count=len(current), jobs=current)]))
             """)
         self.assertEqual(self.wait_ci("--diagnose", minutes="0").returncode, 0)

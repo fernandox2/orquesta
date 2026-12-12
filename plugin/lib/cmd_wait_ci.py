@@ -215,12 +215,11 @@ def actions_attempts(items, job_ids, url, head, run):
             history = jobs_for_run(parsed.hostname, repo, run, head, "all")
             if active.keys() <= observed.keys() and len(observed) == len(items) and retired_jobs_confirmed(active, observed, history):
                 current = [{**item, "attempt_evidence": "history"} for key, item in observed.items() if key in active]
-                # An older execution of the same job cannot become a new failure for this SHA.
-                if active.keys() != history.keys():
-                    earliest = {name: min(history[key] for key in group) for name, group in jobs_by_name(active).items()}
-                    retired = [job_id for (name, job_id), attempt in history.items() if attempt < earliest.get(name, 0)]
-                    if retired:
-                        current[0]["retired_job_ids"] = sorted(retired)
+                # retired_jobs_confirmed verified every historical omission, including
+                # matrix jobs whose names no longer exist in the latest execution.
+                retired = sorted(job_id for _, job_id in history.keys() - active.keys())
+                if retired:
+                    current[0]["retired_job_ids"] = retired
                 return current
         if active:
             reason = "The PR rollup and Actions disagree about the current attempt"

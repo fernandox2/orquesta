@@ -72,6 +72,10 @@ class FollowTests(OrquestaTestCase):
     def set_state(self, value):
         write_file(str(self.feed), json.dumps(value) if isinstance(value, dict) else value)
 
+    def independent_history(self):
+        # Each table entry can describe a different PR using the same synthetic URL.
+        (self.repo / ".git" / "orquesta" / "follow.sqlite3").unlink(missing_ok=True)
+
     def cli(self, *args, code=0, cwd=None):
         result = self.run_orquesta(*args, "--json", cwd=cwd or self.repo)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
@@ -92,6 +96,7 @@ class FollowTests(OrquestaTestCase):
         ]
         for final, expected in cases:
             with self.subTest(expected=expected):
+                self.independent_history()
                 self.set_state(observation())
                 self.cli("follow", "7", "--once")
                 self.set_state(final)
@@ -328,6 +333,7 @@ class FollowTests(OrquestaTestCase):
         self.install_actions_feed()
         for first, state, confirmed, final_state, foreground, replaced, decision, head in cases:
             with self.subTest(first=first, state=state, final_state=final_state, foreground=foreground, replaced=replaced):
+                self.independent_history()
                 self.set_state(observation(status="IN_PROGRESS"))
                 self.cli("follow", "7", "--once")
                 with closing(cmd_follow.connect(dbfile)) as db:
@@ -440,6 +446,7 @@ class FollowTests(OrquestaTestCase):
 
     def reconcile_during_poll(self, goal, foreground, behind):
         """Commit a competing foreground observation between the first read and its retry."""
+        self.independent_history()
         dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
         self.set_state(observation(status="IN_PROGRESS", reviewDecision="REVIEW_REQUIRED"))
         self.cli("follow", "7", "--until", goal, "--once")
@@ -566,6 +573,95 @@ class FollowTests(OrquestaTestCase):
                 cached = self.reconcile_during_poll("approval", observation(review_rows=[review("yes")]), restricted)
                 self.assertEqual((cached["sha"], cached["decision"], cached["reviews_complete"]), (TWO, expected, False))
 
+    def test_all_writers_use_the_same_head_and_reopening_order(self):
+        early = "2026-12-12T09:00:00Z"
+        later = "2026-12-12T09:01:00Z"
+        cases = [
+            (observation(ONE, state="CLOSED", updatedAt=early), observation(ONE, status="FAILURE", updatedAt=later), "failed", True),
+            (observation(ONE, state="CLOSED", updatedAt=early), observation(TWO, status="FAILURE", updatedAt=later), "failed", True),
+            (observation(ONE, state="CLOSED", updatedAt=later), observation(ONE, updatedAt=early), "closed", False),
+            (observation(ONE, state="MERGED", updatedAt=early), observation(ONE, updatedAt=later), "merged", False),
+            (observation(ONE, state="MERGED", updatedAt=early), observation(TWO, state="CLOSED", updatedAt=later), "merged", False),
+            (observation(TWO, updatedAt=later), observation(ONE, status="FAILURE", updatedAt=early), "goal-met", False),
+        ]
+        for saved, candidate, expected, fresh in cases:
+            for command in ("follow", "resume", "worker"):
+                with self.subTest(command=command, saved=saved["state"], expected=expected, sha=candidate["headRefOid"]):
+                    expected_sha = (candidate if fresh else saved)["headRefOid"]
+                    if command == "worker":
+                        cached = self.reconcile_during_poll("checks", saved, candidate)
+                        self.assertEqual((cached["decision"], cached["sha"]), (expected, expected_sha))
+                        continue
+                    self.independent_history()
+                    self.set_state(saved)
+                    original = self.cli("follow", "7", "--once")
+                    self.set_state(candidate)
+                    args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                    current = self.cli(*args, code=0 if fresh else 3)
+                    self.assertEqual((current["sha"], current["decision"], current["fresh"]), (expected_sha, expected, fresh))
+                    if not fresh:
+                        self.assertEqual(current["observed_at"], original["observed_at"])
+
+    def test_rejected_follow_preserves_the_existing_goal_and_worker(self):
+        self.set_state(observation(TWO, reviewDecision="REVIEW_REQUIRED", updatedAt="2026-12-12T09:04:00Z"))
+        self.cli("follow", "7", "--until", "approval", "--require", "unit", "--once")
+        dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
+        with closing(cmd_follow.connect(dbfile)) as db:
+            db.execute("UPDATE follows SET monitor=1,owner='active',expires=?", (time.time() + 100,))
+        self.set_state(observation(ONE, updatedAt="2026-12-12T09:02:00Z"))
+        stale = self.cli("follow", "7", "--once", code=3)
+        self.assertEqual((stale["sha"], stale["goal"], stale["required"], stale["monitoring"]),
+                         (TWO, "approval", ["unit"], True))
+        with closing(cmd_follow.connect(dbfile)) as db:
+            self.assertEqual(cmd_follow.select(db, URL)["owner"], "active")
+
+    def test_pagination_denial_preserves_new_head_without_crediting_the_prefix(self):
+        self.install_actions_feed()
+        prefix = [dict(context="status-" + str(i), state="SUCCESS") for i in range(100)]
+        partial = observation(TWO, statusCheckRollup=prefix, check_pages="forbidden")
+        for command in ("follow", "resume", "worker"):
+            with self.subTest(command=command):
+                if command == "worker":
+                    result = self.reconcile_during_poll("checks", observation(), partial)
+                else:
+                    self.independent_history()
+                    self.set_state(observation())
+                    self.cli("follow", "7", "--once")
+                    self.set_state(partial)
+                    args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                    result = self.cli(*args)
+                    self.assertTrue(result["fresh"])
+                self.assertEqual((result["sha"], result["decision"], result["checks_complete"]), (TWO, "unknown-checks", False))
+                self.assertEqual(result["checks"], [])
+                self.assertTrue(cmd_follow.unreadable_evidence(result))
+                self.assertIn("403", result["checks_error"])
+
+    def test_retired_matrix_name_is_remembered_across_credentials_and_commands(self):
+        self.install_actions_feed()
+        base = "https://github.com/example/project/actions/runs/42/job/"
+        dropped = dict(id=51, name="windows", run_id=42, run_attempt=1, head_sha=ONE)
+        active = dict(id=66, name="linux", run_id=42, run_attempt=2, head_sha=ONE)
+        def check(job, outcome):
+            return dict(name=job["name"], status="COMPLETED", conclusion=outcome, detailsUrl=base + str(job["id"]))
+        old_failure = check(dropped, "FAILURE")
+        green = observation(statusCheckRollup=[old_failure, check(active, "SUCCESS")], latest_jobs=[active], all_jobs=[dropped, active])
+        restricted = observation(statusCheckRollup=[old_failure], latest_jobs="forbidden")
+        for command in ("follow", "resume", "worker"):
+            with self.subTest(command=command):
+                if command == "worker":
+                    saved = self.reconcile_during_poll("checks", green, restricted)
+                else:
+                    self.independent_history()
+                    self.set_state(green)
+                    original = self.cli("follow", "7", "--once")
+                    self.set_state(restricted)
+                    args = ["follow", "7", "--once"] if command == "follow" else ["resume", "7"]
+                    saved = self.cli(*args, code=3)
+                    self.assertEqual(saved["observed_at"], original["observed_at"])
+                self.assertEqual((saved["decision"], saved["retired_action_job_ids"]), ("goal-met", [51]))
+                self.assertEqual([c["name"] for c in saved["checks"]], ["linux"])
+                self.assertFalse(saved["fresh"])
+
     def test_session_with_working_credentials_replaces_the_failed_worker(self):
         self.set_state(observation(status="IN_PROGRESS"))
         self.cli("follow", "7", "--once")
@@ -658,6 +754,7 @@ class FollowTests(OrquestaTestCase):
         ]
         for aggregate, reviews, expected in cases:
             with self.subTest(aggregate=aggregate, reviews=[r["id"] for r in reviews]):
+                self.independent_history()
                 self.set_state(observation(reviewDecision=aggregate, review_rows=reviews))
                 result = self.cli("follow", "7", "--until", "approval", "--once")
                 self.assertEqual(result["decision"], expected)
@@ -713,6 +810,7 @@ class FollowTests(OrquestaTestCase):
         """)
         for state in ("MERGED", "CLOSED"):
             with self.subTest(state=state):
+                self.independent_history()
                 self.set_state(observation(reviewDecision="REVIEW_REQUIRED"))
                 self.cli("follow", "7", "--until", "approval", "--once")
                 dbfile = self.repo / ".git" / "orquesta" / "follow.sqlite3"
@@ -792,6 +890,9 @@ class FollowTests(OrquestaTestCase):
                     print("HTTP 403: review history is unavailable", file=sys.stderr)
                     sys.exit(1)
                 print(json.dumps(data["pages"]))
+            elif ARGV[:2] == ["api", "graphql"] and data.get("check_pages") == "forbidden":
+                print("HTTP 403: cannot read later check pages", file=sys.stderr)
+                sys.exit(1)
             elif ARGV[0] == "api" and any("/jobs?filter=" in arg for arg in ARGV):
                 key = "all_jobs" if any("filter=all" in arg for arg in ARGV) else "latest_jobs"
                 jobs = data[key]
@@ -914,6 +1015,7 @@ class FollowTests(OrquestaTestCase):
                     self.assertEqual(result["decision"], outcome)
                     self.assertEqual(wait("0").returncode, {"waiting-checks": 2, "failed": 1, "goal-met": 0}[outcome])
         # These fresh IDs have no previously witnessed retirement at this head.
+        self.independent_history()
         first, second, third = job("unit", 40, 1), job("unit", 50, 2), job("lint", 60, 3)
         # A competing result of the same name prevents attributing the failure to the current attempt.
         for repeat, expected in ((False, 1), (True, 3)):
@@ -926,7 +1028,7 @@ class FollowTests(OrquestaTestCase):
                 self.assertEqual(failure.returncode, expected, failure.stderr)
                 if not repeat:
                     self.assertIn(rows[0]["detailsUrl"], failure.stdout)
-                    self.assertEqual(self.cli("resume")["decision"], "failed")
+                    self.assertEqual(self.cli("follow", "7", "--once")["decision"], "failed")
         rows = [check(first, "FAILURE"), check(third, "SUCCESS")]
         for selected, expected in ((first, 1), (third, 3)):
             with self.subTest(history_forbidden_latest=selected["id"]):
