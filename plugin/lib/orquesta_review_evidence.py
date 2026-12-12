@@ -197,6 +197,7 @@ def compare(root, current, data, brief, previous, report, deadline=None):
     executed_tests = {}
     executions = {}
     unverified_tests = {}
+    observer_failures = {}
     for item in claims:
         for link in item["dependencies"]:
             saved = link.pop("previous")
@@ -215,7 +216,9 @@ def compare(root, current, data, brief, previous, report, deadline=None):
         if observed.get("status") != "pass":
             witnesses[name] = observed.get("status", "not-selected")
         elif not observed.get("cached"):
-            witnesses[name] = "passed"
+            if observed.get("observer_failure"):
+                observer_failures[name] = observed["observer_failure"]
+            witnesses[name] = observed.get("test_observation", "passed")
             executed = observed.get("executed_test_file")
             reported_name = observed.get("executed_test_name")
             calls = observed.get("observed_calls", [])
@@ -226,16 +229,22 @@ def compare(root, current, data, brief, previous, report, deadline=None):
             if deadline is not None and deadline - time.monotonic() < policy.test_replay_timeout(configured[name]):
                 witnesses[name] = "insufficient-budget"
                 continue
-            code, detail, _, executed, reported_name, calls = policy.run_test_check(root, configured[name], deadline)
-            if not policy.verification_state_matches(root, data, current, report["head"]):
-                raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
-            if code is None or code < 0:
-                witnesses[name] = "replay-unavailable"
-                continue
-            if code != 0:
+            observation_status = {}
+            code, detail, _, executed, reported_name, calls = policy.run_test_check(
+                root, configured[name], deadline, observation_status)
+            # None means Orquesta could not obtain a process result. A negative
+            # return code is an observed OS signal on the required process.
+            if code is not None and code != 0:
                 policy.invalidate_cached_check(root, name, current["fingerprint"])
                 raise policy.WorkflowError(f"Review witness {name} did not pass: {detail[-500:].strip()}")
-            witnesses[name] = "replayed"
+            if not policy.verification_state_matches(root, data, current, report["head"]):
+                raise policy.WorkflowError(f"Change was modified during replay of review witness {name}")
+            if code is None:
+                witnesses[name] = "replay-unavailable"
+                continue
+            if observation_status.get("observer_failure"):
+                observer_failures[name] = observation_status["observer_failure"]
+            witnesses[name] = observation_status.get("test_observation", "replayed")
         if not isinstance(executed, str) or not executed:
             continue
         proof = observed_test(root, current, report, configured[name], executed, reported_name, calls)
@@ -250,6 +259,7 @@ def compare(root, current, data, brief, previous, report, deadline=None):
             "partial": bool(previous.get("files_truncated") or len(current["paths"]) > MAX_FILES),
             "claims": claims, "witness_checks": witnesses, "executed_test_files": executed_tests,
             "test_executions": executions,
+            **({"observer_failures": observer_failures} if observer_failures else {}),
             **({"unverified_test_files": unverified_tests} if unverified_tests else {})}
 
 

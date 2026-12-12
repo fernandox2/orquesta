@@ -1101,6 +1101,73 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(self.payload("verify", "--base", base, "--json")["status"], "pass")
         self.assertEqual(calls.read_text(), "xxxx")
 
+    def test_saved_verification_must_cover_the_rerouted_risk_and_all_required_gates(self):
+        # Existing installations can still have the original proof table without a risk column.
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        with sqlite3.connect(str(dbfile)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS task_verifications(task TEXT PRIMARY KEY, head TEXT, generations TEXT)")
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.policy["checks"].append({"id": "critical-unit", "minimum_risk": "critical", "paths": ["code.py"],
+                                      "command": ["python", "-c", "pass"]})
+        self.policy["benchmarks"] = [{"id": "cpu", "minimum_risk": "critical", "paths": ["code.py"],
+                                      "command": ["python", "-c", "print(1)"], "max_ratio": 1}]
+        self.commit_policy()
+        base = self.git("rev-parse", "HEAD", cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        cases = [
+            ("mechanical", "critical", None, "unverified"),
+            ("logic", "critical", None, "unverified"),
+            ("mechanical", "mechanical", None, "accepted"),
+            ("critical", "critical", "critical-unit", "unverified"),
+            ("critical", "critical", "benchmark:cpu", "unverified"),
+            ("logic", "logic", "review", "unverified"),
+            ("critical", "critical", "review", "unverified"),
+            ("critical", "logic", None, "accepted"),
+            ("critical", "critical", "risk", "unverified"),
+        ]
+        for i, (initial, destination, missing, expected) in enumerate(cases):
+            with self.subTest(initial=initial, destination=destination, missing=missing):
+                event = json.dumps({"cwd": str(self.root), "session_id": f"proof-{i}"})
+                ctx = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+                task = ctx.split()[6].strip(".")
+                route = ["route", "--task", task, "--base", base, "--kind"]
+                self.payload(*route, initial, "--json")
+                if initial != "mechanical":
+                    self.call("review", "--task", task, "--brief", "-", input="Verify the constant")
+                verified = self.payload("verify", "--task", task, "--json")
+                self.assertEqual(verified["risk"], initial)
+                if missing == "risk":
+                    with sqlite3.connect(str(dbfile)) as db:
+                        db.execute("UPDATE task_verifications SET risk=NULL WHERE task=?", (task,))
+                elif missing:
+                    generations = verified["check_generations"]
+                    key = f"review:{task}:{verified['fingerprint']}" if missing == "review" else missing
+                    del generations[key]
+                    with sqlite3.connect(str(dbfile)) as db:
+                        db.execute("UPDATE task_verifications SET generations=? WHERE task=?", (json.dumps(generations), task))
+                self.payload(*route, destination, "--json")
+                self.call("track", "stop", input=event)
+                rows = self.payload("metrics", "report", "--json")["tasks"]
+                self.assertEqual(next(row["status"] for row in rows if row["id"] == task), expected)
+
+    def test_reroute_during_native_stop_cannot_accept_the_old_route(self):
+        import cmd_workflow as cli
+        import orquesta_ledger as ledger
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        event = json.dumps({"cwd": str(self.root), "session_id": "closing"})
+        context = self.payload("track", "prompt", input=event)["hookSpecificOutput"]["additionalContext"]
+        task = context.split()[6].strip(".")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        with patch.dict(os.environ, self.env):
+            closing = ledger.active_task("claude", "closing")
+            self.payload("route", "--task", task, "--kind", "critical", "--json")
+            cli.close_native(closing, "stop", None)
+        rows = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual(next(row["status"] for row in rows if row["id"] == task), "unverified")
+
     def test_new_blocking_review_revokes_only_its_own_task_and_content(self):
         write_file(self.root / "code.py", "ANSWER = 42\n")
         tasks = {}

@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -128,6 +129,61 @@ class SuccessiveReviewTests(unittest.TestCase):
         self.assertEqual(len(fixture.fake_calls("claude")), 2)
         failed = fixture.payload("verify", "--json", "--risk", "logic", status=1, env_extra={"FAIL_WITNESS": "yes"})
         self.assertEqual(next(row["status"] for row in failed["checks"] if row["id"] == "unit"), "fail")
+
+    def test_fresh_and_cached_checks_leave_the_budget_for_full_review_when_python_observation_cannot_fit(self):
+        fixture, source, _, _, _ = self.checkout("claude")
+        log = Path(fixture.tmp) / "test-executions"
+        file = fixture.root / source
+        write_file(file, f"def quantity():\n    with open({str(log)!r}, 'a') as stream:\n"
+                   "        stream.write('observed\\n' if sys.getprofile() else 'plain\\n')\n"
+                   "    if sys.getprofile(): time.sleep(10)\n    return 2\nimport sys, time\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Reviewed function", cwd=fixture.root)
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                result = fixture.payload("run", "--kind", "logic", "--incremental-review", "--budget", "7",
+                                         "--base", fixture.review_base, "--brief", "-", "--json",
+                                         input="Make quantity return two", env_extra={
+                                             "ORQUESTA_TEST_EDIT":"code.py", "ORQUESTA_TEST_FIXED":"code.py"})
+                self.assertEqual(result["status"], "accepted")
+                report = result["verification"]
+                check = next(row for row in report["checks"] if row["id"] == "unit")
+                self.assertEqual((check["exit_code"], check.get("cached", False)), (0, cached))
+                review = report["review"]
+                self.assertEqual((review["mode"], review["test_executions"]), ("full", {}))
+                if cached:
+                    self.assertEqual(review["comparison"]["witness_checks"], {"unit": "insufficient-budget"})
+                else:
+                    self.assertEqual(check["test_observation"], "insufficient-budget")
+                    self.assertNotIn("comparison", review)
+                self.assertEqual(log.read_text().splitlines(), ["plain"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal return codes")
+    def test_required_process_signal_revokes_a_cached_pass_but_observer_signal_only_removes_evidence(self):
+        fixture, source, _, _, _ = self.checkout("claude")
+        file = fixture.root / source
+        write_file(file, "def quantity():\n"
+                   "    if os.getenv('KILL_REQUIRED') or os.getenv('KILL_OBSERVER') and sys.getprofile():\n"
+                   "        os.kill(os.getpid(), signal.SIGTERM)\n    return 2\nimport os, signal, sys\n")
+        fixture.git("add", "-A", cwd=fixture.root)
+        fixture.git("commit", "-qm", "Function used by the required check", cwd=fixture.root)
+        self.review(fixture)
+        observation = self.review(fixture, env_extra={"KILL_OBSERVER":"1"})
+        self.assertEqual((observation["mode"], observation["test_executions"]), ("full", {}))
+        self.assertEqual(observation["comparison"]["witness_checks"], {"unit": "replayed"})
+        self.assertEqual(observation["comparison"]["observer_failures"],
+                         {"unit": {"status": "signaled", "signal": int(signal.SIGTERM)}})
+        failure = fixture.run_orquesta("review", "--incremental", "--base", fixture.review_base,
+                                      "--brief", "-", cwd=fixture.root, input="Make quantity return two",
+                                      env_extra={"KILL_REQUIRED":"1"})
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn(f"Process terminated by signal {int(signal.SIGTERM)}", failure.stderr)
+        self.assertEqual(len(fixture.fake_calls("claude")), 2)
+        fresh = fixture.payload("verify", "--base", fixture.review_base, "--json", status=1,
+                                env_extra={"KILL_REQUIRED":"1"})
+        check = next(row for row in fresh["checks"] if row["id"] == "unit")
+        self.assertEqual((check["status"], check["exit_code"], check.get("cached", False)),
+                         ("fail", -int(signal.SIGTERM), False))
 
     def test_a_cached_witness_uses_the_project_timeout_independently_of_the_reviewer(self):
         fixture, source, _, _, _ = self.checkout("claude")

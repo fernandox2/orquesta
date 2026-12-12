@@ -363,6 +363,9 @@ def run_check(root, entry, deadline=None, include_stderr=False):
             timeout=timeout, encoding="utf-8", errors="replace",
         )
         output = (result.stdout + "\n" + result.stderr) if include_stderr or result.returncode else result.stdout
+        if result.returncode < 0:
+            message = f"Process terminated by signal {-result.returncode}"
+            output = f"{output.rstrip()}\n{message}" if output.strip() else message
         return result.returncode, output, round(time.monotonic() - start, 3)
     except subprocess.TimeoutExpired:
         return None, "check timed out", round(time.monotonic() - start, 3)
@@ -601,7 +604,7 @@ def test_replay_timeout(entry):
     return runs * entry.get("timeout", 300)
 
 
-def run_test_check(root, entry, deadline=None):
+def run_test_check(root, entry, deadline=None, observation_status=None):
     target = explicit_test_file(entry)
     # The project gate always runs verbatim, including on cache replay. An optional
     # observation has no authority over its exit status, diagnostics or cache.
@@ -628,8 +631,21 @@ def run_test_check(root, entry, deadline=None):
                     settings = (str(root), executable, str(root / target), *method, str(proof))
                     observer.write_text("SETTINGS = " + ascii(settings) + "\n" + PYTHON_TEST_OBSERVER, encoding="utf-8")
                     command = [executable, *args[:args.index("-m")], str(observer), args[-1]]
+                    if deadline is not None and deadline - time.monotonic() < entry.get("timeout", 300):
+                        if observation_status is not None:
+                            observation_status["test_observation"] = "insufficient-budget"
+                        return code, detail, seconds, None, None, []
                     status, observed, extra = run_check(root, {**entry, "command": command}, deadline, include_stderr=True)
                     seconds = round(seconds + extra, 3)
+                    if status != 0 and observation_status is not None:
+                        if status is None:
+                            reason = "timed-out" if observed == "check timed out" else "unavailable"
+                            failure = {"status": reason}
+                        elif status < 0:
+                            failure = {"status": "signaled", "signal": -status}
+                        else:
+                            failure = {"status": "failed", "exit_code": status}
+                        observation_status["observer_failure"] = failure
                     if status == 0 and proof.is_file() and proof.stat().st_size <= 16384:
                         calls = json.loads(proof.read_text("ascii"))
                         if isinstance(calls, list) and passed_single_test(target, observed, name, True):
@@ -803,11 +819,12 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
             results.append({"id": entry["id"], "exit_code": 0, "seconds": 0, "status": "pass", "cached": True})
             continue
         test_file = name = None
+        observation_status = {}
         if observe_tests:
-            code, output, seconds, test_file, name, calls = run_test_check(root, entry, deadline)
+            code, output, seconds, test_file, name, calls = run_test_check(root, entry, deadline, observation_status)
         else:
             code, output, seconds = run_check(root, entry, deadline)
-        result = {"id": entry["id"], "exit_code": code, "seconds": seconds,
+        result = {"id": entry["id"], "exit_code": code, "seconds": seconds, **observation_status,
                   "status": "pending" if code is None else ("pass" if code == 0 else "fail")}
         if test_file:
             result.update(executed_test_file=test_file, executed_test_name=name, observed_calls=calls)

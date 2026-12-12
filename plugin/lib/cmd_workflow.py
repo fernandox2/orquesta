@@ -426,17 +426,17 @@ def close_native(row, event, transcript):
                     data = policy.read_policy(root, base)
                     current = policy.snapshot(root, base, data)
                     risk = policy.risk_for(current["paths"], data, row["kind"])
+                    checks = policy.selected(data.get("checks", []), current["paths"], risk)
                     benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
-                    required = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
-                    # Older saved proofs predate these gates. A recorded failure since then revokes that proof.
-                    observed = {key: None for key in required.values()}
+                    extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, row["fingerprint"])
+                    required = {check["id"] for check in checks} | set(extra.values())
                     saved = json.loads(row["checked_generations"])
-                    if not isinstance(saved, dict):
-                        raise policy.WorkflowError("Invalid stored verification state")
-                    observed.update(saved)
-                    if (current["fingerprint"] == row["fingerprint"]
+                    if (row.get("checked_risk") in policy.RISKS
+                            and policy.RISKS.index(row["checked_risk"]) >= policy.RISKS.index(risk)
+                            and isinstance(saved, dict) and required.issubset(saved)
+                            and current["fingerprint"] == row["fingerprint"]
                             and policy.git_text(root, "rev-parse", "HEAD") == row["checked_head"]
-                            and not policy.invalidated_checks(root, observed)):
+                            and not policy.invalidated_checks(root, saved)):
                         state = "accepted"
                 except (OSError, ValueError, policy.WorkflowError):
                     pass

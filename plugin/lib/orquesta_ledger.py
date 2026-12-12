@@ -8,7 +8,7 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from orquesta_policy import WorkflowError
+from orquesta_policy import RISKS, WorkflowError
 from orquesta_registro import directorio_de_datos, resolve_data_dir
 
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS tasks_repo ON tasks (provider, repo, started);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_session
     ON tasks (provider, session) WHERE status = 'open' AND session IS NOT NULL;
 CREATE TABLE IF NOT EXISTS task_verifications (
-    task TEXT PRIMARY KEY REFERENCES tasks(id), head TEXT NOT NULL, generations TEXT NOT NULL
+    task TEXT PRIMARY KEY REFERENCES tasks(id), head TEXT NOT NULL, generations TEXT NOT NULL, risk TEXT
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), role TEXT NOT NULL,
@@ -75,13 +75,14 @@ def connect():
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(SCHEMA)
-        if ATTEMPT_COLUMNS.keys() - {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                existing = {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}
-                for name, sql_type in ATTEMPT_COLUMNS.items():
-                    if name not in existing:
-                        db.execute(f"ALTER TABLE attempts ADD COLUMN {name} {sql_type}")
+        for table, columns in (("attempts", ATTEMPT_COLUMNS), ("task_verifications", {"risk": "TEXT"})):
+            if columns.keys() - {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                    for name, sql_type in columns.items():
+                        if name not in existing:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
         yield db
 
 
@@ -118,7 +119,8 @@ def start_task(provider, repo, root, kind, variant="workflow", session=None, tra
 
 def active_task(provider, session):
     with connect() as db:
-        row = db.execute("""SELECT tasks.*, proof.head AS checked_head, proof.generations AS checked_generations
+        row = db.execute("""SELECT tasks.*, proof.head AS checked_head, proof.generations AS checked_generations,
+                                   proof.risk AS checked_risk
                             FROM tasks LEFT JOIN task_verifications AS proof ON proof.task=tasks.id
                             WHERE provider=? AND session=? AND status='open'""",
                          (provider, session)).fetchone()
@@ -235,10 +237,10 @@ def record_check(task, provider, result):
         )
         if updated.rowcount != 1:
             raise WorkflowError("Cannot record verification for an inactive task")
-        if passed and result.get("head") and isinstance(result.get("check_generations"), dict):
-            db.execute("""INSERT OR REPLACE INTO task_verifications(task, head, generations)
-                          SELECT id, ?, ? FROM tasks WHERE id=? AND session IS NOT NULL""",
-                       (result["head"], json.dumps(result["check_generations"], sort_keys=True), task))
+        if passed and result.get("head") and result.get("risk") in RISKS and isinstance(result.get("check_generations"), dict):
+            db.execute("""INSERT OR REPLACE INTO task_verifications(task, head, generations, risk)
+                          SELECT id, ?, ?, ? FROM tasks WHERE id=? AND session IS NOT NULL""",
+                       (result["head"], json.dumps(result["check_generations"], sort_keys=True), result["risk"], task))
         else:
             db.execute("DELETE FROM task_verifications WHERE task=?", (task,))
 
@@ -254,6 +256,13 @@ def finish_task(task, provider, status):
 def finish_session(row, status, event, result):
     now = time.time()
     with connect() as db, db:
+        if status == "accepted":
+            # A reroute can finish after the stop hook reads the proof. Compare its constraints under the write lock.
+            db.execute("BEGIN IMMEDIATE")
+            latest = db.execute("SELECT kind, root, route FROM tasks WHERE id=?", (row["id"],)).fetchone()
+            if latest and (latest["kind"] != row["kind"] or latest["root"] != row["root"]
+                           or json.loads(latest["route"] or "{}").get("base") != json.loads(row["route"]).get("base")):
+                status = "unverified"
         updated = db.execute("""UPDATE tasks SET status=CASE WHEN ?='accepted' AND checks!=? THEN 'unverified'
                                 ELSE ? END, ended=? WHERE id=? AND status='open'""",
                              (status, row["checks"], status, now, row["id"]))

@@ -32,7 +32,7 @@ def python_command(entry, folder, changes, files):
             else:
                 pattern = args[1]
             args = args[2:]
-        if args:
+        if args or ".." in start.parts or (start != folder and folder not in start.parents):
             return None
     elif any(arg not in ("-q", "-v", "-x", "--disable-warnings") for arg in args):
         return None

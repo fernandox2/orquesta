@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -16,6 +17,25 @@ class FeedbackTests(TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
+
+    def test_unittest_discovery_in_sibling_directory_keeps_the_project_start(self):
+        src, tests = self.root / "src", self.root / "tests"
+        src.mkdir()
+        tests.mkdir()
+        source = src / "thing.py"
+        source.touch()
+        target = tests / "test_thing.py"
+        target.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
+        for start in (str(tests), "../tests"):
+            with self.subTest(start=start):
+                full = [sys.executable, "-m", "unittest", "discover", "-s", start, "-p", "test_*.py"]
+                entry = {"fast_feedback": "unittest", "command": full}
+                focused = feedback.python_command(entry, src, [source], [target])
+                command = focused if focused is not None else full
+                self.assertEqual(command[command.index("-s") + 1], start)
+                result = subprocess.run(command, cwd=src, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Ran 1 test", result.stderr)
 
     def test_pytest_preserves_default_collection_and_unrelated_tests_are_excluded(self):
         source = self.root / "code.py"

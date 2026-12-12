@@ -255,6 +255,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     instructions = ""
     delta = None
     collect = incremental and risk in ("logic", "critical")
+    skipped_observation = collect and any(
+        row.get("test_observation") == "insufficient-budget" for row in report["checks"])
     if collect:
         history_file = review_path(root).with_name("review-evidence.json")
         if variant != "full":
@@ -268,6 +270,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         if comparison:
             if risk == "critical":
                 why = "critical"
+            elif skipped_observation:
+                why = "witness-insufficient-budget"
             else:
                 delta, why = review_evidence.delta_context(root, current, data, previous, comparison, report)
                 if delta:
@@ -308,6 +312,8 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
             reason = risk
         elif comparison and comparison["scope"] == "full":
             reason = comparison["reason"]
+        elif skipped_observation:
+            reason = "witness-insufficient-budget"
         elif "compact" not in provider.REVIEW_VARIANTS:
             outcome = "full"
         else:
