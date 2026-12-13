@@ -88,9 +88,10 @@ def validate(rows, provider):
     held_out = {row["case"] for row in rows if row["split"] == "holdout"}
     if train & held_out:
         raise WorkflowError("Calibration and holdout must use different cases")
-    for case, trials in by_case(rows).items():
-        if len({row.get("stratum") for row in trials}) > 1:
-            raise WorkflowError(f"Pairs of {case} declare different strata")
+    for mode in ("managed", "e2e"):
+        for case, trials in by_case([row for row in rows if row.get("mode", "managed") == mode]).items():
+            if len({row.get("stratum") for row in trials}) > 1:
+                raise WorkflowError(f"Pairs of {case} declare different strata")
 
 
 def by_case(rows):

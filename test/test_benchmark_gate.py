@@ -174,7 +174,11 @@ class BenchmarkGateTests(unittest.TestCase):
         self.assertEqual((managed["qualifies"], managed["pairs"]), (False, 0))
         self.assertIn("no end-to-end pairs", managed["reasons"])
         rows = [{**row, "mode": "e2e"} for row in pairs()]
-        costly = [{**row, "trial": f"managed-{row['trial']}", "workflow": arm(9.0)} for row in pairs()]
+        costly = []
+        for row in pairs():
+            managed = {**row, "trial": f"managed-{row['trial']}", "workflow": arm(9.0)}
+            del managed["stratum"]
+            costly.append(managed)
         release = load(rows + costly)["release"]
         self.assertEqual((release["qualifies"], release["pairs"], release["reasons"]), (True, 24, []))
 
