@@ -7,6 +7,7 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 - **Adoption levels.** A new installation only measures. Hooks record usage, with no rules, routing guidance or edit guard. `git config orquesta.route true` turns on routing. `git config orquesta.isolate block` or `ask`, or `"isolation": "worktree"` in `.orquesta.json`, requires a worktree before edits in a shared checkout. Accounts set up with `orquesta configure` before 3.1 keep routing and blocking, and each account shows its level once.
 - **`orquesta configure` changes only what you choose.** `--statusline`, `--explore`, `--subagent-model` and `--terminal` each apply one change, `--all` applies the previous default, and with none of them nothing changes. `/orquesta:configure` asks about each change. `--no-explore` is deprecated.
 - `orquesta run` requires a linked worktree only when the guard blocks.
+- The end-to-end plugin arm runs `orquesta configure --subagent-model --explore` and turns on routing and blocking in its repository.
 - **Policy schema.** `schema/orquesta.schema.json` describes `.orquesta.json`, and `orquesta prepare` links it so editors validate the file. `prepare` also detects checks for .NET, Deno, Ruby, PHP and Make.
 - **Project policies.** `SECURITY.md` explains how to report a vulnerability privately, `CONTRIBUTING.md` how to propose changes, and the README a stability policy for the public interface.
 
