@@ -92,10 +92,15 @@ Each arm runs in its own temporary directory, deleted before the next arm
 starts. Its repository has a local `origin`, as most real repositories do, so
 the plugin's checkout guard behaves as it does in real use. The `workflow` arm loads a copy of the plugin without its evals.
 
-Each arm starts with an empty `HOME` and a `PATH` without other Orquesta
-installations, so your shell startup files cannot swap the code under test. The
-`workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner stops if
-removing those directories would also hide `claude`.
+Each arm starts with an empty `HOME` and `TMPDIR` and a `PATH` without other
+Orquesta installations, so your shell startup files cannot swap the code under
+test. The `workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner
+stops if removing those directories would also hide `claude`. From your shell,
+the arms keep only `CLAUDE_CODE_OAUTH_TOKEN` and the locale, terminal, user,
+shell, proxy and certificate variables: API keys, base URLs, model aliases and
+other Claude Code settings cannot change one arm and not the other. Both arms
+run with `DISABLE_AUTOUPDATER=1`. Tools that find themselves through `HOME`, such
+as pyenv or asdf shims, need their real directories on `PATH`.
 
 Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
 `CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner

@@ -98,13 +98,18 @@ class EndToEndTests(unittest.TestCase):
 
     def test_environment_keeps_only_the_token_from_the_outer_session(self):
         env = e2e_env({
-            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
-            "ANTHROPIC_MODEL": "other", "ORQUESTA_MANAGED": "1", "ORQUESTA_DATOS": "old", "CLAUDE_CONFIG_DIR": "mine",
-            "PWD": "repo", "OLDPWD": "repo", "HOME": "mine", "ZDOTDIR": "mine", "BASH_ENV": "mine", "ENV": "mine",
-        }, "config", "data", "home")
+            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "LANG": "C.UTF-8", "HTTPS_PROXY": "proxy",
+            "GIT_CONFIG_GLOBAL": os.devnull, "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
+            "ANTHROPIC_MODEL": "other", "ANTHROPIC_API_KEY": "key", "ANTHROPIC_BASE_URL": "url",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "other", "MAX_THINKING_TOKENS": "1", "DISABLE_PROMPT_CACHING": "1",
+            "ORQUESTA_MANAGED": "1", "ORQUESTA_BENCHMARK": "1", "CLAUDE_CONFIG_DIR": "mine", "GOCACHE": "shared",
+            "PWD": "repo", "OLDPWD": "repo", "HOME": "mine", "TMPDIR": "shared", "ZDOTDIR": "mine",
+            "BASH_ENV": "mine", "ENV": "mine",
+        }, "config", "data", "home", "tmp")
         self.assertEqual(env, {
-            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CONFIG_DIR": "config",
-            "ORQUESTA_DATA": "data", "ORQUESTA_BENCHMARK": "1", "HOME": "home",
+            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "LANG": "C.UTF-8", "HTTPS_PROXY": "proxy",
+            "GIT_CONFIG_GLOBAL": os.devnull, "CLAUDE_CONFIG_DIR": "config", "ORQUESTA_DATA": "data",
+            "HOME": "home", "TMPDIR": "tmp", "DISABLE_AUTOUPDATER": "1",
         })
 
     def installation(self, folder, name="orquesta"):
@@ -120,8 +125,8 @@ class EndToEndTests(unittest.TestCase):
         clean = self.folder / "clean"
         clean.mkdir()
         path = os.pathsep.join(map(str, (installed, clean, windows)))
-        baseline = e2e_env({"PATH": path}, "config", "data", "home")
-        workflow = e2e_env({"PATH": path}, "config", "data", "home", Path("copy"))
+        baseline = e2e_env({"PATH": path}, "config", "data", "home", "tmp")
+        workflow = e2e_env({"PATH": path}, "config", "data", "home", "tmp", Path("copy"))
         self.assertEqual(baseline["PATH"], str(clean))
         self.assertEqual(workflow["PATH"].split(os.pathsep), [str(Path("copy") / "bin"), str(clean)])
 
@@ -156,7 +161,7 @@ class EndToEndTests(unittest.TestCase):
 
         args = Namespace(director_model="opus", budget=60, launcher="orquesta", save_patches=False)
         with patch("benchmark.process_output", side_effect=director), patch("benchmark.subprocess.run", run):
-            env = e2e_env(GIT_ENV, "config", "data", self.folder)
+            env = e2e_env(GIT_ENV, "config", "data", self.folder, self.folder)
             return run_e2e_arm(args, project, env, base, case, "Set VALUE to 2", "baseline", 5)
 
     def test_usd_and_tokens_exclude_the_director_attempts(self):
@@ -252,6 +257,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertNotIn(key, env)
             home = Path(env["HOME"])
             self.assertEqual((home.parent, list(home.iterdir())), (project.parent, []))
+            self.assertEqual(Path(env["TMPDIR"]).parent, project.parent)
             self.assertEqual(project.name, "project")
             self.assertTrue(project.parent.name.startswith("repo-"))
             for value in env.values():

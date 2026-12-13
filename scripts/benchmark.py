@@ -178,13 +178,16 @@ def run_arm(args, project, env, base, case, task, name, settings):
     }
 
 
-def e2e_env(env, config_dir, data_dir, home, plugin=None):
-    clean = {
-        key: value for key, value in env.items()
-        if key == "CLAUDE_CODE_OAUTH_TOKEN"
-        or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_"))
-        and key not in ("CLAUDECODE", "ANTHROPIC_MODEL", "PWD", "OLDPWD", "ZDOTDIR", "BASH_ENV", "ENV")
-    }
+E2E_PASSTHROUGH = (
+    "CLAUDE_CODE_OAUTH_TOKEN", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME", "SHELL",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+)
+
+
+def e2e_env(env, config_dir, data_dir, home, tmp, plugin=None):
+    kept = {key: env[key] for key in E2E_PASSTHROUGH if key in env}
     path = [
         folder for folder in env.get("PATH", os.defpath).split(os.pathsep)
         if not any(os.path.isfile(launcher) and os.access(launcher, os.X_OK)
@@ -192,8 +195,8 @@ def e2e_env(env, config_dir, data_dir, home, plugin=None):
     ]
     if plugin:
         path.insert(0, str(plugin / "bin"))
-    return {**clean, "PATH": os.pathsep.join(path), "HOME": str(home), "CLAUDE_CONFIG_DIR": str(config_dir),
-            "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
+    return {**kept, "PATH": os.pathsep.join(path), "HOME": str(home), "TMPDIR": str(tmp),
+            "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "DISABLE_AUTOUPDATER": "1"}
 
 
 def configure_arm(launcher, project, env):
@@ -350,7 +353,9 @@ def run_case(args, case, iteration, collection, campaign=None):
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))
                     home = arm_root / "home"
                     home.mkdir()
-                    arm_env = e2e_env(env, config_dir, arm_root / "measurements", home, plugin)
+                    tmp = arm_root / "tmp"
+                    tmp.mkdir()
+                    arm_env = e2e_env(env, config_dir, arm_root / "measurements", home, tmp, plugin)
                     if shutil.which("claude", path=env.get("PATH")) and not shutil.which("claude", path=arm_env["PATH"]):
                         raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
                     measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
