@@ -14,7 +14,7 @@ from support import ROOT
 
 sys.path.insert(0, str(Path(ROOT) / "scripts"))
 from benchmark import (
-    attempts_for, config_offenses, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
+    attempts_for, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
     select_tree, validate_solution,
 )
 
@@ -193,21 +193,31 @@ class EndToEndTests(unittest.TestCase):
             (self.add_tree(project, name) / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
         self.assertEqual(select_tree(project, GIT_ENV, base, False), (None, None, {}, False))
 
-    def campaign(self, costs, cap):
+    def campaign(self, costs, cap, managed=()):
         case = make_case(self.folder)
-        budgets = []
+        budgets, spends = [], iter(managed)
+        self.output = io.StringIO()
 
         def arm(args, project, env, base, case, prompt, name, budget_usd, plugin):
             budgets.append(budget_usd)
             return {"usd": costs[len(budgets) - 1], "status": "completed", "tokens": 1, "seconds": 1,
-                    "grader": {"status": "pass"}}
+                    "grader": {"status": "pass"}, "managed": {"usd": next(spends, 0) if plugin else 0}}
 
         args = Namespace(e2e=True, offline=False, variant=None, runs=3, split="calibration", budget=60, retries=0,
-                         max_cost_usd=cap, max_run_usd=2.0, config_dir=None, results=self.folder / "results.json")
+                         max_cost_usd=cap, max_run_usd=2.0, results=self.folder / "results.json")
         data = {"version": 1, "pairs": []}
-        with patch("benchmark.run_e2e_arm", side_effect=arm), contextlib.redirect_stdout(io.StringIO()):
+        with patch("benchmark.run_e2e_arm", side_effect=arm), contextlib.redirect_stdout(self.output):
             run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
         return budgets, data["pairs"]
+
+    def test_the_reserve_grows_with_the_largest_managed_spend(self):
+        budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 14.9, managed=[3.0, 1.0])
+        self.assertEqual((len(budgets), len(written)), (4, 2))
+        self.assertIn("Stopped after 8.00 USD: the next pair reserves 7 USD", self.output.getvalue())
+
+    def test_a_pair_that_exactly_fits_the_reserve_still_runs(self):
+        budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 15.0, managed=[3.0, 1.0])
+        self.assertEqual((len(budgets), len(written)), (6, 3))
 
     def test_both_arms_get_the_full_budget_and_the_cap_stops_before_a_pair(self):
         budgets, written = self.campaign([1.5, 1.0, 0.5, 9.0], 6.5)
@@ -273,12 +283,12 @@ class EndToEndTests(unittest.TestCase):
             return [], {"attempts": 0, "usd": 0, "tokens": 0, "retries": 0}
 
         args = Namespace(e2e=True, offline=False, variant=None, runs=1, split="calibration", budget=60, retries=0,
-                         max_cost_usd=10, max_run_usd=2.0, config_dir=None, director_model="opus", save_patches=True,
+                         max_cost_usd=10, max_run_usd=2.0, director_model="opus", save_patches=True,
                          launcher=repository / "plugin" / "bin" / "orquesta", results=self.folder / "results.json")
         data = {"version": 1, "pairs": []}
         outer = {key: str(repository) for key in ("PWD", "OLDPWD", "ZDOTDIR", "BASH_ENV", "ENV")}
         with patch.dict(os.environ, outer), \
-                patch("benchmark.process_output", side_effect=director), \
+                patch("benchmark.process_output", side_effect=director), patch("benchmark.configure_arm"), \
                 patch("benchmark.managed_usage", side_effect=usage), contextlib.redirect_stdout(io.StringIO()):
             run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
         self.assertEqual([arm["name"] for arm in arms], ["baseline", "workflow"])
@@ -292,45 +302,61 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(pair[name]["grader"]["status"], "pass")
             self.assertIn("+VALUE = 2", pair[name]["change"]["patch"])
 
-    def rejection(self, config_dir):
-        argv = ["benchmark.py", "--e2e", "--config-dir", str(config_dir), "--max-cost-usd", "1",
-                "--results", str(self.folder / "results.json")]
+    @unittest.skipIf(os.name == "nt", "configure changes the user PATH on Windows")
+    def test_only_the_workflow_config_is_set_up_before_its_director(self):
+        case = make_case(self.folder)
+        seen = {}
+
+        def director(argv, project, prompt, timeout, env):
+            config = Path(env["CLAUDE_CONFIG_DIR"])
+            settings = config / "settings.json"
+            explore = config / "agents" / "Explore.md"
+            seen["workflow" if "--plugin-dir" in argv else "baseline"] = (
+                json.loads(settings.read_text(encoding="utf-8"))["env"] if settings.exists() else None,
+                explore.read_bytes() if explore.exists() else None,
+            )
+            return 0, json.dumps({"subtype": "success", "total_cost_usd": 1}), ""
+
+        args = Namespace(e2e=True, offline=False, variant=None, runs=1, split="calibration", budget=60, retries=0,
+                         max_cost_usd=10, max_run_usd=2.0, director_model="opus", save_patches=False,
+                         launcher=Path(ROOT) / "plugin" / "bin" / "orquesta", results=self.folder / "results.json")
+        usage = ([], {"attempts": 0, "usd": 0, "tokens": 0, "retries": 0})
+        with patch("benchmark.process_output", side_effect=director), \
+                patch("benchmark.managed_usage", return_value=usage), contextlib.redirect_stdout(io.StringIO()):
+            run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, {"version": 1, "pairs": []})
+        explore = (Path(ROOT) / "plugin" / "extras" / "Explore.md").read_bytes()
+        self.assertEqual(seen, {
+            "baseline": (None, None),
+            "workflow": ({"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}, explore),
+        })
+
+    def test_a_failing_configure_stops_the_arm_before_the_director(self):
+        plugin = self.folder / "copy"
+        self.installation(plugin / "bin", "orquesta.cmd" if os.name == "nt" else "orquesta")
+        failed = subprocess.CompletedProcess([], 1, stdout="partial setup\n", stderr="disk full\n")
+        with patch("benchmark.subprocess.run", return_value=failed), \
+                patch("benchmark.process_output") as director, \
+                self.assertRaisesRegex(RuntimeError, "partial setup\ndisk full"):
+            run_e2e_arm(Namespace(director_model="opus"), self.folder, {"PATH": str(plugin / "bin")}, "base",
+                        Path("case"), "Fix", "workflow", 5, plugin)
+        director.assert_not_called()
+
+    def rejection(self, *extra):
+        argv = ["benchmark.py", "--e2e", "--max-cost-usd", "1",
+                "--results", str(self.folder / "results.json"), *extra]
         errors = io.StringIO()
-        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+        with patch.object(sys, "argv", argv), patch("benchmark.run_campaign") as campaign, \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
             main()
+        campaign.assert_not_called()
         return errors.getvalue()
 
-    def test_a_config_dir_with_user_content_is_rejected(self):
-        settings = {
-            "enabledPlugins.mine@market": {"enabledPlugins": {"mine@market": True, "off@market": False}},
-            "hooks": {"hooks": {"Stop": []}},
-            "statusLine": {"statusLine": {"type": "command", "command": "status"}},
-        }
-        for index, (item, content) in enumerate(settings.items()):
-            config_dir = self.folder / f"settings-{index}"
-            config_dir.mkdir()
-            (config_dir / "settings.json").write_text(json.dumps(content), encoding="utf-8")
-            message = self.rejection(config_dir)
-            self.assertIn(f"settings.json {item}", message)
-            self.assertNotIn("off@market", message)
-        for item in ("CLAUDE.md", "agents/", "skills/", "commands/"):
-            config_dir = self.folder / item.strip("/")
-            path = config_dir / item / "mine.md" if item.endswith("/") else config_dir / item
-            path.parent.mkdir(parents=True)
-            path.write_text("mine", encoding="utf-8")
-            self.assertIn(item, self.rejection(config_dir))
+    def test_config_dir_is_no_longer_accepted(self):
+        self.assertIn("unrecognized arguments: --config-dir", self.rejection("--config-dir", str(self.folder)))
 
-    def test_every_offending_item_is_named_and_an_unused_config_dir_is_clean(self):
-        config_dir = self.folder / "config"
-        (config_dir / "agents").mkdir(parents=True)
-        (config_dir / "settings.json").write_text(json.dumps(
-            {"enabledPlugins": {"mine@market": False}, "hooks": {}, "statusLine": None},
-        ), encoding="utf-8")
-        self.assertEqual(config_offenses(config_dir), [])
-        (config_dir / "CLAUDE.md").write_text("mine", encoding="utf-8")
-        (config_dir / "settings.json").write_text("{", encoding="utf-8")
-        message = self.rejection(config_dir)
-        self.assertIn("settings.json (unreadable), CLAUDE.md", message)
+    def test_live_runs_are_refused_on_windows(self):
+        with patch("benchmark.IS_WINDOWS", True):
+            self.assertIn("not supported on Windows", self.rejection())
 
     def test_a_good_solution_passes_offline_validation(self):
         validate_solution(make_case(self.folder, "VALUE = 2\n"), GIT_ENV, 60)

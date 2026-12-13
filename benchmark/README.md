@@ -92,30 +92,32 @@ Each arm runs in its own temporary directory, deleted before the next arm
 starts. Its repository has a local `origin`, as most real repositories do, so
 the plugin's checkout guard behaves as it does in real use. The `workflow` arm loads a copy of the plugin without its evals.
 
-Each arm runs with an empty `HOME` and a `PATH` without other Orquesta
+Each arm starts with an empty `HOME` and a `PATH` without other Orquesta
 installations, so your shell startup files cannot swap the code under test. The
 `workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner stops if
 removing those directories would also hide `claude`.
 
-Each arm starts with an empty `CLAUDE_CONFIG_DIR`. `--config-dir` uses an
-existing one for both arms instead. The runner refuses it if it has enabled
-plugins, hooks or a status line in `settings.json`, a `CLAUDE.md`, or anything
-in `agents/`, `skills/` or `commands/`.
+Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
+`CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
+runs the plugin copy's `orquesta configure` in that arm, as installation
+requires: subagents without a model use Sonnet, and the Orquesta `Explore` agent
+is installed. The `baseline` arm gets neither. Live `--e2e` runs are not
+supported on Windows, where `configure` would change your user `PATH`;
+`--offline` works everywhere.
 
 `--max-run-usd` (default 5) caps only the director session, through Claude
-Code's `--max-budget-usd`. Managed runs are bounded by their time budget and
-counted once the arm ends. Each pair reserves twice `--max-run-usd` so that both
-arms share the same `--max-budget-usd`: the campaign stops before a pair when the
-spent total plus that reserve would pass `--max-cost-usd`. Managed runs are
-outside the reserve, so they can push the total past the cap. The campaign also
-stops when a cost is unknown. `--director-model` defaults
-to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and fixtures
-before a live campaign.
+Code's `--max-budget-usd`, so both arms share it. Managed runs are bounded by
+their time budget and counted once the arm ends. Before each pair the runner
+reserves twice `--max-run-usd` plus the largest managed spend of any `workflow`
+arm so far in the campaign (0 at the start). The cap guarantees only this: the
+campaign stops before a pair when the spent total plus that reserve would pass
+`--max-cost-usd`. A pair whose managed runs cost more than any earlier pair's
+can still exceed the cap by that difference, and the final line reports the
+total spent. The campaign also stops when a cost is unknown. `--director-model`
+defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
+fixtures before a live campaign.
 
-Use the empty configuration with `CLAUDE_CODE_OAUTH_TOKEN` for release
-evidence. With `--config-dir`, both arms share the directory where Claude Code
-saves conversations, so the second arm could read the first one's session. The
-arms run with `bypassPermissions` and are not sandboxed: separate directories,
+The arms run with `bypassPermissions` and are not sandboxed: separate directories,
 the plugin copy and the cleared `PWD` keep the answers out of their way, but an
 agent that searched the whole disk could still find this repository.
 
