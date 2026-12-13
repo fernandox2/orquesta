@@ -10,35 +10,30 @@ Each plugin assigns a director, an implementer and a model for investigations.
 Logic and critical changes receive independent review from a new session.
 Orquesta measures coordination, verification, review, retries and failed attempts.
 
-## Historical measurements from Orquesta 2.x
+## Available versions
 
-Two sources, both small. Read them as a first indication, not a benchmark.
+**Orquesta 3.0.0** is the stable release for Claude Code as of December 13, 2026. It includes the changes from 3.0.0-rc.7. The same tag contains **Orquesta for Codex 0.5.0**, available as a local preview. [Release notes](CHANGELOG.md#300--2026-12-13)
 
-**Director evals.** Four small tasks in a sample repo: fix a bug that a test catches, add a function with tests, answer a question that spans several files, and rename a function in three files. Each ran 3 times with and without the plugin, with Opus as the director. Graders check that the work is done.
+With 3.0 you can run related tests first during a retry, locate the CI job that failed on the PR commit, and check a rename before applying it. You can also resume a PR in another session with `follow` and `resume`, and try reusing evidence between reviews. [Commands and examples](#faster-feedback-while-working-on-a-change)
 
-| | 1.0.0 | 2.0 |
-|---|---|---|
-| Runs that pass every grader, with the plugin | 11 of 12 | 12 of 12 |
-| Runs that pass every grader, without the plugin | 11 of 12 | 12 of 12 |
-| Cost with the plugin, compared with without | +31% | +31% |
-| Duration with the plugin, compared with without | +54% | +52% |
+## Recent measurements
 
-- Orquesta does not save on tasks this small. The rules, skills, and agents add about 1,500 tokens of context, and the director follows the delegation table: in 2.0 it hands even the three-file rename to Sonnet, which costs more than doing it directly.
-- Delegation saves Opus on larger work. In the director case that adds JSDoc to 11 files, 2.0 runs that delegated to Sonnet cost the same in total as runs where the director wrote the comments itself, with 28% less spent on Opus at API prices (10 and 6 runs).
-- The savings Orquesta is built for come from normal and hard implementations handed to Sonnet or Codex, and from reading with Haiku. Those tasks are too long and variable for this eval budget, and Codex does not run in evals.
-- With 3 runs per case, a difference of one run is noise.
+**Claude with default settings.** On five held-out Python tasks, Claude Code 2.1.346 ran each task once per route at commit `82576c5`. The direct CLI used Opus 5.5. Orquesta used Sonnet 5.5 for implementation and Opus 5.5 for independent review.
 
-**Language.** The 13 director cases ran 2 times each, and a model judged the language of the final reply. Evals cannot set Claude Code's `language` setting, so the runner adds the same text to the system prompt.
+| Outcome | Direct CLI | Orquesta |
+|---|---:|---:|
+| Changes accepted on the first attempt | 5/5 | 5/5 |
+| Escaped defects | 0 | 0 |
+| Median time per accepted change | 30.7 s | 20.3 s |
+| Tokens per accepted change | 55,720 | 52,714 |
 
-| Prompt | 1.0.0 | 2.0 |
-|---|---|---|
-| Spanish | 25 of 26 | 26 of 26 |
-| Spanish, with `language` set to Spanish | — | 26 of 26 |
-| English | 11 of 13 (1 run each) | 25 of 26 |
+Median time fell **33.8%** (paired 95% interval 23.97% to 49.26%). Observed token savings were **5.4%**, with an interval from −4.19% to +13.92%. With the token result inconclusive and both routes tied on escaped defects, the maintainer promoted 3.0.0 by exception for this release. [Release benchmark report](https://github.com/fernandox2/orquesta/releases/download/orquesta--v3.0.0-rc.7/claude-holdout-82576c5-summary.json)
 
-The last two 2.0 rows ran on the release candidate, before the rules gained two lines about small changes and worktrees. With `language` set to Spanish and a project guide that asks for English, the commit and the code comment were in English and the reply in Spanish in every run, on both versions, with and without the plugin.
-
-**Retired 2.x comparison workflow.** From the maintainer's `orquesta metrics report` for November 7 to December 7, 2026: 12 closed tasks (3 implemented by Codex and 9 by Sonnet) and 6 paired comparisons. Codex won 2 and lost 4, with 0.19 times the tokens Sonnet used on the same brief (tokens of different models, which do not cost the same). A Codex implementation used about 1% of the Codex weekly quota, and a Codex review about 104,000 tokens and less than 0.1%. The director's Claude account peaked at 58% of its weekly quota. This is one person's work, too little to draw conclusions from.
+| Other measurement | Observed result |
+|---|---|
+| Compact Claude review | In 15 trials on five Python tasks with Sonnet implementing in all three arms, adjusted grading accepted 15/15 changes per arm. Compact used 54,848 tokens per accepted change, 25.7% below full review (73,858). Direct used 42,356. [Model-matched comparison](benchmark/claude-python.md#reserved-cases) |
+| Focused tests on a retry | Across 24 local runs with a simulated provider, median time through failure and correction fell 47.9% on the larger Python suite and 30.4% on TypeScript. When the suite contained only the related tests, the extra diagnostic added 8.2% and 12.0%, respectively. [Timings and protocol](benchmark/fast-feedback.md) |
+| Incremental review | Across 120 live reviews of ten PR histories, the pilot detected all six seeded defects on each provider. All 20 second rounds in the pilot required full review. It used 13.0% more total tokens on Claude and 16.3% more on Codex than always reviewing the full PR. It remains opt-in. [Results and follow-up controls](benchmark/review-rounds-results.md) |
 
 ## Requirements
 
@@ -49,14 +44,13 @@ The last two 2.0 rows ran on the release candidate, before the rules gained two 
 
 ## Installation for Claude Code
 
-Try Orquesta 3.0 from the checkout with `claude --plugin-dir ./plugin`. The
-stable channel follows published releases.
+Install Orquesta 3.0.0 from the stable Claude Code channel.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable
 ```
 
-Or run these commands in a session.
+To install the stable channel from a session, run these commands.
 
 ```
 /plugin marketplace add fernandox2/orquesta#estable
@@ -65,16 +59,18 @@ Or run these commands in a session.
 
 Then run `/orquesta:configure`. It previews the changes, asks for confirmation, and applies them. A plugin cannot set the status line or the subagent model, replace the built-in `Explore`, or add terminal commands. `orquesta configure` handles those steps while preserving your existing setup. Open a new terminal when it finishes.
 
-**Releases.** The plugin declares a `version`, and the `estable` branch advances only to published releases. Updates arrive only when a version is released. To receive them automatically, turn on auto-update: `/plugin`, Marketplaces tab, `orquesta`. See [the changelog](CHANGELOG.md).
+The `estable` branch advances when a stable release is promoted. To receive its updates, enable auto-update for `orquesta` in the Marketplaces tab of `/plugin`. [Changelog](CHANGELOG.md)
 
 **Installations before 1.0.0.** Your marketplace follows main until you switch it to `estable`. In each account, run `claude plugin marketplace remove orquesta` and then the installation command above. Removing the marketplace uninstalls the plugin and preserves the setup from `orquesta configure` and your memory.
 
 
 ## Installation for Codex
 
-Build the standalone marketplace from a checkout.
+To install the 0.5.0 preview, build the local marketplace from the `orquesta--v3.0.0` tag. From a fresh directory, run the following commands.
 
 ```sh
+git clone --branch orquesta--v3.0.0 --depth 1 https://github.com/fernandox2/orquesta.git
+cd orquesta
 python3 scripts/build_codex.py
 codex plugin marketplace add ./dist/codex
 codex plugin add orquesta-codex@orquesta-native
@@ -219,8 +215,7 @@ Claude reviews a logic change in compact mode when its checks pass: one
 request without tools carries the requirements, the check results, the patch
 and the guidance Claude Code does not load by itself, which is `AGENTS.md` at
 the root and the guidance files of the changed directories. A binary file,
-symlink or submodule, or a patch or guidance over 16 KB leads to a full review, which reads files itself. Failed or pending required checks stop review. So does a compact
-reviewer that asks for more context. Critical changes and ordinary Codex reviews use
+symlink or submodule, or a patch or guidance over 16 KB leads to a full review, which reads files itself. Failed or pending required checks stop review. If the compact reviewer asks for more context, a full review starts within the remaining budget. Critical changes and ordinary Codex reviews use
 the full review, and `--variant full` requests it. `run`, `review` and
 `verify` reuse a check that passed in the last hour for the same base,
 content and policy, and a retry receives the end of each failed check's output.
@@ -273,7 +268,7 @@ expects the named check to pass.
 - Python's automatic rename supports ordinary module-level functions with verifiable static callers, including the module initialization and helper bodies needed for analysis. TypeScript supports module constants with primitive literal values and synchronous functions that return a literal or use verified numeric inputs. For example, `price(n) { return n * 2 + 1 }` can be renamed when its visible callers use values such as `price(5)`. A static caller can combine that numeric result with a literal. Exponentiation requires an ES2016 target or later, and BigInt arithmetic requires ES2020 or later. An unknown numeric input, a dynamic lookup or a consumer that can observe an edited function's source requires manual review. Other preview-only cases include Python classes and parameters, TypeScript properties and JSX components. When `markdown-it-py` is available, Orquesta uses CommonMark to find executable examples in documentation. Otherwise it scans potential code blocks conservatively.
 - Verification copies Git-visible working files, staged state and supported local dependencies. It invokes no model. Project checks run as your user in a temporary directory and can access resources your account permits. Use checks you trust. If relevant files, dependencies or Git state change during verification, rerun the command on the new inputs. After applying, Orquesta prints a recovery directory under the shared Git directory. Its manifest maps edited paths to their displaced originals. Keep it until editors have finished saving, then remove it to reclaim disk space.
 - To try evidence reuse, use `review --incremental` or `run --incremental-review` and keep the same worktree, PR base and brief so Orquesta can check earlier claims against the new revision. The pilot narrows a review only when it can verify the earlier revision, its references and the specific test execution. The required check always runs with its configured command on a fresh check or a witness replay. After an eligible Python check passes, the pilot runs it once more to observe the specific unittest method and the source function it calls. A direct Node test uses the original run. A cached witness gets the project check’s configured timeout. When the total budget cannot fit an optional observation, the reviewer receives the full change. If Orquesta times out during a replay, it retains the original cached pass. A failure or signal from the required command invalidates that pass. For Python, a nested package consumer needs a verifiable explicit relative import. Contract or caller changes reopen the full PR. Use `review --full --base <sha> --brief -` to request a fresh review of the whole change. Compare full-PR review, latest-diff review and reusable evidence with the [Python and TypeScript benchmark](benchmark/review-rounds.md). In the [120 live review invocations](benchmark/review-rounds-results.md), every second round required full review. The pilot remains opt-in.
-- `follow 42 --until approval --require unit` starts a local background watcher. `resume 42` shows the current head, changes since the last visit and the next action from either provider. `--once` takes a single observation. `resume 42 --stop` stops the watcher. If GitHub confirms the PR identity but restricts details, `resume` reports its current SHA and state, marks checks and reviews as unavailable, and labels the previous result with its SHA and time. If the PR identity cannot be refreshed, it returns the last observation with its time and exits with code 3. The [follow pilot](benchmark/follow.md) measures decision accuracy and time to resume work.
+- `follow 42 --until approval --require unit` starts a local background watcher. `resume 42` shows the current head, changes since the last visit and the next action from either provider. `--once` takes a single observation. `resume 42 --stop` stops the watcher. If GitHub confirms the PR identity but restricts details, `resume` reports its current SHA and state, marks checks and reviews as unavailable, and labels the previous result with its SHA and time. If the PR identity cannot be refreshed, it returns the last observation with its time and exits with code 3. The offline replay returned the expected decision and SHA for all ten synthetic histories. The three-developer study still awaits human timing and accuracy measurements. [Follow protocol](benchmark/follow.md)
 
 ## Measuring the new workflow
 
@@ -382,6 +377,36 @@ python3 scripts/build_codex.py
 
 See [maintainer instructions](CLAUDE.md) and the
 [historical Claude evals](plugin/evals/README.md).
+
+## Historical measurements from Orquesta 2.x
+
+Two sources, both small. Read them as a first indication, not a benchmark.
+
+**Director evals.** Four small tasks in a sample repo: fix a bug that a test catches, add a function with tests, answer a question that spans several files, and rename a function in three files. Each ran 3 times with and without the plugin, with Opus as the director. Graders check that the work is done.
+
+| | 1.0.0 | 2.0 |
+|---|---|---|
+| Runs that pass every grader, with the plugin | 11 of 12 | 12 of 12 |
+| Runs that pass every grader, without the plugin | 11 of 12 | 12 of 12 |
+| Cost with the plugin, compared with without | +31% | +31% |
+| Duration with the plugin, compared with without | +54% | +52% |
+
+- Orquesta does not save on tasks this small. The rules, skills, and agents add about 1,500 tokens of context, and the director follows the delegation table: in 2.0 it hands even the three-file rename to Sonnet, which costs more than doing it directly.
+- Delegation saves Opus on larger work. In the director case that adds JSDoc to 11 files, 2.0 runs that delegated to Sonnet cost the same in total as runs where the director wrote the comments itself, with 28% less spent on Opus at API prices (10 and 6 runs).
+- The savings Orquesta is built for come from normal and hard implementations handed to Sonnet or Codex, and from reading with Haiku. Those tasks are too long and variable for this eval budget, and Codex does not run in evals.
+- With 3 runs per case, a difference of one run is noise.
+
+**Language.** The 13 director cases ran 2 times each, and a model judged the language of the final reply. Evals cannot set Claude Code's `language` setting, so the runner adds the same text to the system prompt.
+
+| Prompt | 1.0.0 | 2.0 |
+|---|---|---|
+| Spanish | 25 of 26 | 26 of 26 |
+| Spanish, with `language` set to Spanish | — | 26 of 26 |
+| English | 11 of 13 (1 run each) | 25 of 26 |
+
+The last two 2.0 rows ran on the release candidate, before the rules gained two lines about small changes and worktrees. With `language` set to Spanish and a project guide that asks for English, the commit and the code comment were in English and the reply in Spanish in every run, on both versions, with and without the plugin.
+
+**Retired 2.x comparison workflow.** From the maintainer's `orquesta metrics report` for November 7 to December 7, 2026: 12 closed tasks (3 implemented by Codex and 9 by Sonnet) and 6 paired comparisons. Codex won 2 and lost 4, with 0.19 times the tokens Sonnet used on the same brief (tokens of different models, which do not cost the same). A Codex implementation used about 1% of the Codex weekly quota, and a Codex review about 104,000 tokens and less than 0.1%. The director's Claude account peaked at 58% of its weekly quota. This is one person's work, too little to draw conclusions from.
 
 ## License
 

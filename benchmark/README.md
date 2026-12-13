@@ -6,6 +6,37 @@ equal. Each arm is graded with a deterministic test that is added after
 implementation. A result accepted by the runner that fails the independent
 grader counts as an escaped defect.
 
+## Claude 3.0.0 release measurement
+
+The final candidate campaign at `82576c5` ran each of the five held-out Python tasks once per arm with Claude Code 2.1.346, a 100-second budget and one retry available. The direct CLI selected Opus 5.5. Orquesta used Sonnet 5.5 for implementation and an independent Opus 5.5 review. This compares the two default configurations. The earlier compact-review experiment pinned the same implementer across all arms. [Release evidence](https://github.com/fernandox2/orquesta/releases/tag/orquesta--v3.0.0-rc.7) · [Model-matched experiment](claude-python.md#reserved-cases)
+
+| Outcome | Direct CLI | Orquesta | Observed savings (paired 95% interval) |
+|---|---:|---:|---:|
+| Accepted on first attempt | 5/5 | 5/5 | — |
+| Escaped defects | 0 | 0 | — |
+| Median elapsed time | 30.702 s | 20.312 s | 33.84% (23.97% to 49.26%) |
+| 95th percentile elapsed time | 40.695 s | 21.135 s | — |
+| Tokens per accepted change | 55,719.6 | 52,714.4 | 5.39% (−4.19% to +13.92%) |
+
+The published report records `release.qualifies: false`. The time interval is positive. The token interval crosses zero, and both arms have zero escapes where the gate requires a reduction. Claude 3.0.0 was promoted by an explicit exception for this release. Codex 0.5.0 remains a local preview. [Published JSON summary](https://github.com/fernandox2/orquesta/releases/download/orquesta--v3.0.0-rc.7/claude-holdout-82576c5-summary.json)
+
+To repeat the comparison, use a clean checkout at `82576c5`, the measured Claude CLI version and a new results path. The first command uses provider quota. The second scores the resulting pairs locally.
+
+```sh
+python3 scripts/benchmark.py --launcher plugin/bin/orquesta --split holdout \
+  --runs 1 --budget 100 --retries 1 --results dist/claude-default-holdout.json
+plugin/bin/orquesta benchmark dist/claude-default-holdout.json --release-check --json
+```
+
+## Developer workflow measurements
+
+| Question | Evidence |
+|---|---|
+| Do focused tests shorten a failed-then-fixed retry? | 24 runs with a simulated provider. The larger Python and TypeScript suites took 47.9% and 30.4% less median time. In the narrow suites the diagnostic added 8.2% and 12.0%. [Timings and setup](fast-feedback.md) |
+| Does incremental review save tokens? | 120 live invocations on ten PR histories. Reusing evidence detected 6/6 seeded defects on each provider and used 13.0% more total tokens than full review on Claude and 16.3% more on Codex. Two later direct-import controls added 24 invocations. A separate Codex smoke check demonstrated reduced scope. Token savings remain unqualified. [Results](review-rounds-results.md) · [Reproduction](review-rounds.md) |
+| Can project checks catch a bad rename before it is written? | In eight controlled Python and TypeScript fixtures, four candidates broke a configured test. Verification blocked those four and applied the four that passed. [Cases and commands](rename.md) |
+| Can a developer resume the right PR head? | Offline `follow` and `resume` recovered the expected decisions and SHAs in 10/10 synthetic histories. The study of human decision time and accuracy is pending. [Replay and study design](follow.md) |
+
 ## Reproduce a trial
 
 Install Python 3.8+, Node.js 22.18+ and Go 1.20+ for the included cases. Choose
@@ -20,8 +51,7 @@ plugin/bin/orquesta benchmark dist/claude-trials.json --json
 
 For Codex, build the marketplace with `python3 scripts/build_codex.py` and use its package's
 `bin/orquesta` in both commands. Windows users can use `bin/orquesta.cmd`.
-Trials consume real quota. Start with the Claude pilot and measure Codex with
-its own results file.
+Live trials consume provider quota. Keep separate results files for Claude and Codex.
 
 | Case | Acceptance |
 |---|---|
@@ -32,7 +62,7 @@ its own results file.
 
 ## Claude Python experiment
 
-Use Claude Code 2.1.339 for the published comparisons. Select the installed
+Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed
 binary with that version on your `PATH`. Pin the two exact model IDs during
 measurement. In the plugin's regular routes, Claude resolves the family aliases
 to its current versions.
@@ -64,8 +94,7 @@ check evidence and the guidance Claude Code does not load by itself, in one
 tool-free request. A critical change, a binary file, symlink or submodule, or a
 patch or guidance over 16 KB uses full review. A request for more context opens a full read-only review
 inside the remaining budget. Focused adds file, symbol and test hints derived
-from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the
-default review. In a `--variant` experiment the `workflow` arm passes
+from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the default for eligible Claude logic reviews. Ordinary Codex reviews and critical changes use full review. In a `--variant` experiment the `workflow` arm passes
 `--variant full` to remain the control; without one it measures the default.
 
 Freeze the chosen variant before running `--split holdout` without `--case`.
@@ -114,7 +143,7 @@ the token and median time savings. An equally good outcome is recorded as
 parity in quality. Run `orquesta benchmark <file> --release-check` to enforce
 the provider-wide criteria before publishing.
 
-## Smoke results
+## Historical smoke results
 
 On macOS, Claude Code 2.1.339 and Codex CLI 0.174.0 each completed two pairs
 with a 100-second budget. All eight changes passed the independent graders.

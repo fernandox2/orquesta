@@ -7,7 +7,7 @@ Orquesta has two provider-specific plugins. This guide covers the shared develop
 | Path | Purpose |
 |---|---|
 | `.claude-plugin/marketplace.json` | Marketplace manifest pointing to `./plugin` |
-| `plugin/.claude-plugin/plugin.json` | Plugin manifest. Its `version` determines what the team receives. See “Release a version.” |
+| `plugin/.claude-plugin/plugin.json` | Plugin manifest. Its `version` determines the Claude release tag. See [Release Claude Code](#release-claude-code). |
 | `CHANGELOG.md` | Changes and dates for each release |
 | `plugin/rules.md` | Brief session rules. The task skill supplies change-specific instructions. |
 | `plugin/agents/`, `plugin/skills/`, `plugin/hooks/hooks.json` | Plugin components loaded by Claude Code |
@@ -60,11 +60,10 @@ Unit tests run in temporary directories with fake provider executables and accou
 1. A PR bumps `version` in `plugin/.claude-plugin/plugin.json` and adds its entry at the top of `CHANGELOG.md`. Follow semver (PATCH for fixes, MINOR for compatible additions, MAJOR for breaking changes). Set `version` only in `plugin.json`, not in the marketplace entry.
 2. Merge when CI is green.
 3. From a clean, up-to-date checkout of main, run `claude plugin tag plugin --dry-run` and then `claude plugin tag plugin --push`.
-4. Fast-forward `estable` to the tag with `git push origin "orquesta--v<version>^{commit}:refs/heads/estable"`.
+4. Publish a GitHub release for the tag. Mark release candidates as prereleases and keep them on their tags.
+5. For a stable release, publish the provider benchmark result and fast-forward `estable` to the stable tag with `git push origin "orquesta--v<version>^{commit}:refs/heads/estable"`.
 
-GitHub installs receive changes on main after a version bump. Evaluate and publish provider-level results before advancing the stable release. See the [benchmark protocol](benchmark/README.md).
-
-Use a SemVer prerelease version and a GitHub prerelease for a release candidate. Promote `estable` after the stable release passes the benchmark gate.
+The stable marketplace follows `estable`. Stable promotion normally requires a passing [provider release check](benchmark/README.md#holdout-evidence). Claude 3.0.0 was promoted from rc.7 with a maintainer-approved exception for that release. The [release measurement](benchmark/README.md#claude-300-release-measurement) records the unmet criteria.
 
 ## Release Codex
 

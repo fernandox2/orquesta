@@ -1,6 +1,14 @@
 # Changelog
 
-Releases follow [semver](https://semver.org/). The team receives releases from the `estable` branch.
+Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
+
+## 3.0.0 · 2026-12-13
+
+Stable release for Claude Code, promoted from 3.0.0-rc.7. The same source tag includes the Codex 0.5.0 local preview.
+
+- **Upgrading from 2.x.** The mixed Claude–Codex workflow is retired. Use the Claude plugin for Opus, Sonnet and Haiku, or install the standalone Codex plugin for Astra, Sol, Luna and Terra. Read historical measurements with `orquesta metrics report --legacy`. [Upgrade instructions](README.md#update-and-uninstall)
+- Project checks run before independent review. The release adds focused tests during retries, CI diagnostics on the observed PR commit, verified symbol renames, and cross-session PR monitoring with `follow` and `resume`. Evidence reuse between review rounds remains opt-in. [Commands and examples](README.md#faster-feedback-while-working-on-a-change)
+- **Release measurement.** On five held-out Python tasks, the default Claude routes both accepted 5/5 with zero escaped defects. Orquesta took 20.3 s at the median and used 52,714 tokens per accepted change. The direct CLI took 30.7 s and used 55,720. The maintainer approved a one-release exception because the automated gate requires fewer escaped defects and a positive lower bound on token savings. The observed token interval was −4.19% to +13.92%. [Benchmark report and protocol](benchmark/README.md#claude-300-release-measurement)
 
 ## 3.0.0-rc.7 · 2026-12-12
 
