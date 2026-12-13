@@ -17,6 +17,7 @@ HOLDOUT = ROOT / "benchmark" / "holdout"
 sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
 from orquesta_ledger import UNKNOWN, accounted, total_tokens
+from orquesta_platform import IS_WINDOWS
 from orquesta_policy import number, run_check, write_json
 from orquesta_usage import json_object, process_output, token
 
@@ -195,24 +196,11 @@ def e2e_env(env, config_dir, data_dir, home, plugin=None):
             "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
 
 
-def config_offenses(config_dir):
-    found = []
-    path = config_dir / "settings.json"
-    if path.exists():
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8"))
-            plugins = settings.get("enabledPlugins") or {}
-            found.extend(f"settings.json enabledPlugins.{key}" for key, value in plugins.items() if value is True)
-            found.extend(f"settings.json {key}" for key in ("hooks", "statusLine") if settings.get(key))
-        except (OSError, ValueError, AttributeError):
-            found.append("settings.json (unreadable)")
-    if (config_dir / "CLAUDE.md").exists():
-        found.append("CLAUDE.md")
-    for name in ("agents", "skills", "commands"):
-        folder = config_dir / name
-        if folder.is_dir() and any(folder.iterdir()):
-            found.append(f"{name}/")
-    return found
+def configure_arm(launcher, project, env):
+    configured = subprocess.run([launcher, "configure"], cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=60)
+    if configured.returncode:
+        raise RuntimeError(f"orquesta configure failed: {configured.stdout}{configured.stderr}")
 
 
 def e2e_argv(args, budget_usd, plugin=None):
@@ -277,6 +265,8 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
     expected = str(plugin / "bin" / ("orquesta.cmd" if os.name == "nt" else "orquesta")) if plugin else None
     if os.path.normcase(resolved or "") != os.path.normcase(expected or ""):
         raise RuntimeError(f"{case.name} {name}: expected orquesta to resolve to {expected}, got {resolved}")
+    if plugin:
+        configure_arm(resolved, project, env)
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(
         e2e_argv(args, budget_usd, plugin), project, prompt, args.budget + 15, env,
@@ -351,10 +341,8 @@ def run_case(args, case, iteration, collection, campaign=None):
                     continue
                 if e2e:
                     add_origin(project, env)
-                    config_dir = args.config_dir
-                    if config_dir is None:
-                        config_dir = arm_root / "config"
-                        config_dir.mkdir()
+                    config_dir = arm_root / "config"
+                    config_dir.mkdir()
                     plugin = None
                     if name == "workflow":
                         plugin = arm_root / "plugin"
@@ -372,6 +360,8 @@ def run_case(args, case, iteration, collection, campaign=None):
                         campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
                     else:
                         campaign["spent"] += measurement["usd"]
+                        if name == "workflow":
+                            campaign["managed"] = max(campaign["managed"], measurement["managed"]["usd"])
                 else:
                     if settings:
                         models = " ".join(settings[role]["model"] for role in ("implement", "review"))
@@ -407,14 +397,15 @@ def run_case(args, case, iteration, collection, campaign=None):
 
 
 def run_campaign(args, selected, fixtures, collection, data):
-    campaign = {"spent": 0.0, "stop": None}
+    campaign = {"spent": 0.0, "managed": 0.0, "stop": None}
     capped = args.e2e and not args.offline
     for index in range(args.runs):
         for case_index, name in enumerate(selected):
-            if capped and not campaign["stop"] and (
-                    round(campaign["spent"] + 2 * args.max_run_usd, 6) > args.max_cost_usd):
-                campaign["stop"] = (f"the next pair reserves {2 * args.max_run_usd:g} USD, "
-                                    f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
+            if capped and not campaign["stop"]:
+                reserve = 2 * args.max_run_usd + campaign["managed"]
+                if round(campaign["spent"] + reserve, 6) > args.max_cost_usd:
+                    campaign["stop"] = (f"the next pair reserves {reserve:g} USD, "
+                                        f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
             if campaign["stop"]:
                 break
             trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
@@ -445,7 +436,6 @@ def main():
     parser.add_argument("--director-model", default="opus")
     parser.add_argument("--max-cost-usd", type=float, help="campaign cap, required for live --e2e runs")
     parser.add_argument("--max-run-usd", type=float, default=5.0, help="director cap per arm")
-    parser.add_argument("--config-dir", type=lambda p: Path(p).resolve(), help="authenticated CLAUDE_CONFIG_DIR")
     parser.add_argument("--save-patches", action="store_true", help="include benchmark patches in the results")
     parser.add_argument("--offline", action="store_true", help="validate fixture setup without any model calls")
     args = parser.parse_args()
@@ -464,13 +454,12 @@ def main():
         parser.error("reserved cases require --split holdout")
     live_e2e = args.e2e and not args.offline
     if live_e2e:
+        if IS_WINDOWS:
+            parser.error("live --e2e runs are not supported on Windows: configure would change your user PATH")
         if any(not number(value) or value <= 0 for value in (args.max_cost_usd, args.max_run_usd)):
             parser.error("live --e2e runs need a positive --max-cost-usd and --max-run-usd")
-        if args.config_dir is None and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
-            parser.error("run `claude setup-token` and export CLAUDE_CODE_OAUTH_TOKEN, or pass --config-dir")
-        offenses = config_offenses(args.config_dir) if args.config_dir else []
-        if offenses:
-            parser.error(f"--config-dir must have nothing of your own, found: {', '.join(offenses)}")
+        if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            parser.error("run `claude setup-token` and export CLAUDE_CODE_OAUTH_TOKEN")
     collection = {}
     if args.variant and not args.offline:
         if args.launcher.parent != ROOT / "plugin" / "bin":
