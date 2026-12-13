@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "function",
+  "language": "typescript",
+  "prompt": "Add a public parseDuration(input: string): number to duration.ts that returns the total number of seconds. The input is one or more parts written as an integer followed by a unit (d, h, m or s, worth 86400, 3600, 60 and 1 seconds), with nothing in between, so '1h30m' is 5400 and '2d' is 172800. A unit may repeat and parts may come in any order. Throw a RangeError for an empty string, a missing number, an unknown unit or any other leftover text. Add tests for it.",
+  "brief": "Add a public parseDuration(input: string): number to duration.ts that returns the total number of seconds. The input is one or more parts written as an integer followed by a unit (d, h, m or s, worth 86400, 3600, 60 and 1 seconds), with nothing in between, so '1h30m' is 5400 and '2d' is 172800. A unit may repeat and parts may come in any order. Throw a RangeError for an empty string, a missing number, an unknown unit or any other leftover text. Add tests for it.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

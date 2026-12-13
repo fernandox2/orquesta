@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "function",
+  "language": "go",
+  "prompt": "Add func Wrap(text string, width int) []string to package text. It splits text on any whitespace and packs the words greedily into lines joined by single spaces, each at most width characters (count characters, not bytes). A word longer than width goes on a line of its own without being cut, and blank text returns no lines. Add tests for it.",
+  "brief": "Add func Wrap(text string, width int) []string to package text. It splits text on any whitespace and packs the words greedily into lines joined by single spaces, each at most width characters (count characters, not bytes). A word longer than width goes on a line of its own without being cut, and blank text returns no lines. Add tests for it.",
+  "grade": ["go", "test", "./..."]
+}

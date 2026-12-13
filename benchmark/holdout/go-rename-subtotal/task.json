@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "go",
+  "prompt": "Rename invoice.Total to invoice.Subtotal, because it leaves out taxes. Update every caller, the existing tests and the README example, and keep the behavior the same.",
+  "brief": "Rename invoice.Total to invoice.Subtotal, because it leaves out taxes. Update every caller, the existing tests and the README example, and keep the behavior the same.",
+  "grade": ["go", "test", "./..."]
+}

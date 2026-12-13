@@ -1,0 +1,13 @@
+{
+  "kind": "logic",
+  "stratum": "tiny",
+  "language": "python",
+  "prompt": "page_bounds(page, per_page) in paging.py treats pages as zero-based, but our pages are numbered from 1. Fix it so page 1 returns (0, per_page) and each later page continues from the previous end.",
+  "brief": "page_bounds(page, per_page) in paging.py treats pages as zero-based, but our pages are numbered from 1. Fix it so page 1 returns (0, per_page) and each later page continues from the previous end.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

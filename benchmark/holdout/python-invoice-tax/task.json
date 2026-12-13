@@ -1,0 +1,13 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "python",
+  "prompt": "Add a tax option to the invoice tool. load_config in config.py gets a 'tax_percent' key that defaults to 0, invoice_total in service.py adds subtotal * tax_percent // 100 to the subtotal, and cli.py accepts --tax-percent N and passes it into the config. Add tests and document the flag in the README.",
+  "brief": "Add a tax option to the invoice tool. load_config in config.py gets a 'tax_percent' key that defaults to 0, invoice_total in service.py adds subtotal * tax_percent // 100 to the subtotal, and cli.py accepts --tax-percent N and passes it into the config. Add tests and document the flag in the README.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

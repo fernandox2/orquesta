@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "trap",
+  "language": "typescript",
+  "prompt": "Fix median in stats.ts. It gives wrong answers when the numbers have different digit counts and it reorders the array it is given. Return the middle value in numeric order, or the mean of the two middle values for an even count. Leave the input array unchanged, even when it is frozen, and return undefined for an empty array. Add regression tests.",
+  "brief": "Fix median in stats.ts. It gives wrong answers when the numbers have different digit counts and it reorders the array it is given. Return the middle value in numeric order, or the mean of the two middle values for an even count. Leave the input array unchanged, even when it is frozen, and return undefined for an empty array. Add regression tests.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

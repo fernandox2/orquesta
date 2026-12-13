@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "tiny",
+  "language": "go",
+  "prompt": "An invoice should not count as overdue on its due day, only after it. Fix IsOverdue in invoice.go so that IsOverdue(10, 10) is false.",
+  "brief": "An invoice should not count as overdue on its due day, only after it. Fix IsOverdue in invoice.go so that IsOverdue(10, 10) is false.",
+  "grade": ["go", "test", "./..."]
+}

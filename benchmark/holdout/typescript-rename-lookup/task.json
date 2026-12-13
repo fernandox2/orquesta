@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "typescript",
+  "prompt": "Rename the public function findUser in users.ts to lookupUser, keeping its signature and behavior. Update every caller, the existing tests and the README so that nothing refers to findUser any more, and stop exporting the old name.",
+  "brief": "Rename the public function findUser in users.ts to lookupUser, keeping its signature and behavior. Update every caller, the existing tests and the README so that nothing refers to findUser any more, and stop exporting the old name.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

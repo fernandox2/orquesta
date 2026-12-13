@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "trap",
+  "language": "go",
+  "prompt": "Split in split.go drops cents when total does not divide evenly by parts. The shares must sum exactly to total, with the remainder handed out one cent at a time to the earliest shares, so shares differ by at most 1 and earlier shares are never smaller in magnitude. That also holds for negative totals: Split(-10, 3) is [-4 -3 -3]. Return nil when parts is less than 1. Add regression tests.",
+  "brief": "Split in split.go drops cents when total does not divide evenly by parts. The shares must sum exactly to total, with the remainder handed out one cent at a time to the earliest shares, so shares differ by at most 1 and earlier shares are never smaller in magnitude. That also holds for negative totals: Split(-10, 3) is [-4 -3 -3]. Return nil when parts is less than 1. Add regression tests.",
+  "grade": ["go", "test", "./..."]
+}

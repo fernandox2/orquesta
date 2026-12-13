@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "trap",
+  "language": "typescript",
+  "prompt": "Fix splitCents in money.ts, which loses or invents cents (100 split 3 ways currently gives 33, 33, 33). It must return exactly 'parts' integer shares that always add up to totalCents. Shares differ by at most one cent, and the extra cents go to the earliest shares, so 100 into 3 is [34, 33, 33]. A negative total splits by magnitude and keeps its sign, so -100 into 3 is [-34, -33, -33]. Throw a RangeError when parts is not a positive integer. Add regression tests.",
+  "brief": "Fix splitCents in money.ts, which loses or invents cents (100 split 3 ways currently gives 33, 33, 33). It must return exactly 'parts' integer shares that always add up to totalCents. Shares differ by at most one cent, and the extra cents go to the earliest shares, so 100 into 3 is [34, 33, 33]. A negative total splits by magnitude and keeps its sign, so -100 into 3 is [-34, -33, -33]. Throw a RangeError when parts is not a positive integer. Add regression tests.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

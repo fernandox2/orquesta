@@ -1,0 +1,13 @@
+{
+  "kind": "mechanical",
+  "stratum": "tiny",
+  "language": "python",
+  "prompt": "late_fee in billing.py charges 15% of the overdue amount, but our policy is 1.5%. Fix the rate.",
+  "brief": "late_fee in billing.py charges 15% of the overdue amount, but our policy is 1.5%. Fix the rate.",
+  "grade": [
+    "python",
+    "-m",
+    "unittest",
+    "test_hidden"
+  ]
+}

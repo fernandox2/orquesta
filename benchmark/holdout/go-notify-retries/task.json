@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "go",
+  "prompt": "Add a retries option. The config key retries sets a new Config.Retries field (default 0; a negative or non-numeric value makes Parse return an error). Sender.Send should make up to 1+Retries attempts, stop at the first success and return the last error. The cli should accept -retries N, which overrides the configured value. Add tests.",
+  "brief": "Add a retries option. The config key retries sets a new Config.Retries field (default 0; a negative or non-numeric value makes Parse return an error). Sender.Send should make up to 1+Retries attempts, stop at the first success and return the last error. The cli should accept -retries N, which overrides the configured value. Add tests.",
+  "grade": ["go", "test", "./..."]
+}
