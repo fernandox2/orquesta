@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -116,6 +117,7 @@ class WorkflowTests(OrquestaTestCase):
         write_file(self.root / "code.py", "ANSWER = 0\n")
         self.commit_policy()
         self.start = self.git("rev-parse", "HEAD", cwd=self.root)
+        self.git("config", "orquesta.route", "true", cwd=self.root)
         self.fake("claude", FAKE_CLAUDE)
         self.fake("codex", FAKE_CODEX)
 
@@ -829,6 +831,24 @@ class WorkflowTests(OrquestaTestCase):
     def test_prompt_hook_prints_no_context_notice_for_codex(self):
         self.use_codex()
         self.assertNotIn("context is", self.prompt_context(self.assistant_line()))
+
+    def test_prompt_hook_with_routing_off_records_the_task_silently_for_claude_only(self):
+        self.git("config", "--unset", "orquesta.route", cwd=self.root)
+        self.assertEqual(self.native_hook("prompt", "measured").stdout, "")
+        self.native_hook("stop", "measured")
+        task, = self.payload("metrics", "report", "--json")["tasks"]
+        self.assertEqual(task["status"], "answered")
+        self.use_codex()
+        self.assertTrue(self.prompt_context().startswith("Orquesta task ID for this turn: "))
+
+    def test_policy_accepts_schema_and_worktree_isolation_only(self):
+        import orquesta_policy as policy
+        accepted = {"version": 1, "$schema": "https://example.com/policy.json", "isolation": "worktree"}
+        self.assertEqual(policy.validate_policy(accepted), accepted)
+        for field, value in (("$schema", 1), ("$schema", None), ("isolation", "container"),
+                             ("isolation", None), ("isolation", False)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(WorkflowError, re.escape(field)):
+                policy.validate_policy({"version": 1, field: value})
 
     def test_commands_reuse_the_route_recorded_for_their_task(self):
         transcript = Path(self.tmp) / "rerouted.jsonl"

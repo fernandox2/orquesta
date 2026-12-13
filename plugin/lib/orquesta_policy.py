@@ -103,6 +103,10 @@ def in_scope(path, patterns):
 def validate_policy(policy):
     if not isinstance(policy, dict) or type(policy.get("version")) is not int or policy["version"] != 1:
         raise WorkflowError(f"{POLICY_FILE} must declare version 1")
+    if "$schema" in policy and not isinstance(policy["$schema"], str):
+        raise WorkflowError("$schema must be a string")
+    if "isolation" in policy and policy["isolation"] != "worktree":
+        raise WorkflowError('isolation must be "worktree" when set')
     identifiers = set(RESERVED_IDS)
     for field in ("checks", "benchmarks"):
         entries = policy.get(field, [])

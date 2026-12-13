@@ -3,10 +3,15 @@ import json
 import os
 import shutil
 import tempfile
+from pathlib import Path
 
 import orquesta_platform as platform
+import orquesta_policy as policy
 import orquesta_registro as registro
 
+LEVELS_MARKER = "orquesta-levels"
+ACCOUNT_LEVELS = ("default", "legacy")
+ISOLATION_LEVELS = ("block", "ask", "off")
 STABLE_LAUNCHERS = ("orquesta", "orquesta.cmd", "orquesta-barra")
 EXPLORE_RELATIVO = "extras/Explore.md"
 CLAVE_SHA_EXPLORE = "explore_sha256"
@@ -193,6 +198,53 @@ def guardar_ajustes(ruta, ajustes):
 
 def stable_launcher_installed(cuenta):
     return os.path.isfile(os.path.join(ruta_estable(cuenta), "bin", "orquesta"))
+
+
+def account_level(cuenta):
+    try:
+        with open(os.path.join(cuenta, LEVELS_MARKER), encoding="utf-8") as stream:
+            level = stream.read().strip()
+    except (OSError, ValueError):
+        level = ""
+    if level in ACCOUNT_LEVELS:
+        return level
+    return "legacy" if stable_launcher_installed(cuenta) else "default"
+
+
+def record_account_level(cuenta):
+    level = account_level(cuenta)
+    try:
+        with open(os.path.join(cuenta, LEVELS_MARKER), "x", encoding="utf-8") as stream:
+            stream.write(level + "\n")
+    except FileExistsError:
+        return None
+    return level
+
+
+def route_enabled(directory, cuenta):
+    configured = registro.config_value("orquesta.route", directory, args=("--type=bool",))
+    if configured:
+        return configured == "true"
+    return account_level(cuenta) == "legacy"
+
+
+def repository_isolation(root):
+    try:
+        data, _ = policy.load_policy(Path(root), required=False)
+    except Exception:
+        return None
+    return data.get("isolation")
+
+
+def isolation_level(root, cuenta):
+    if registro.config_value("orquesta.direct", root) == "true":
+        return "off"
+    configured = registro.config_value("orquesta.isolate", root)
+    if configured in ISOLATION_LEVELS:
+        return configured
+    if repository_isolation(root) == "worktree" or account_level(cuenta) == "legacy":
+        return "block"
+    return "off"
 
 
 def leer_estado(cuenta):

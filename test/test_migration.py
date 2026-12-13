@@ -51,7 +51,7 @@ class MigrationTests(OrquestaTestCase):
             "hook", "session-start", input=json.dumps({"source": "startup", "cwd": self.repo}), cwd=self.repo,
         )
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        return json.loads(result.stdout or "{}").get("hookSpecificOutput", {}).get("additionalContext", "")
 
     def snapshot(self):
         return {
@@ -74,6 +74,8 @@ class MigrationTests(OrquestaTestCase):
         write_file(self.stable / "respaldo-memoria" / "fixture", "preserved\n")
         update = self.start()
         self.assertEqual(sum("updated this account to 2.0" in line for line in update.splitlines()), 1)
+        self.assertIn("# Orquesta", update)
+        self.assertEqual((self.account / "orquesta-levels").read_text(encoding="utf-8"), "legacy\n")
 
         settings["statusLine"]["command"] = f'"{self.stable}/bin/orquesta" statusline'
         self.assertEqual(self.read_settings(), settings)
@@ -126,9 +128,11 @@ class MigrationTests(OrquestaTestCase):
             self.assertEqual(self.settings.read_bytes(), before)
             self.assertFalse((self.stable / "bin" / "orquesta").exists())
             self.assertFalse(self.settings.with_suffix(".json.orquesta.bak").exists())
+            self.assertFalse((self.account / "orquesta-levels").exists())
         finally:
             libraries.chmod(mode)
         self.assertIn("updated this account to 2.0", self.start())
+        self.assertEqual((self.account / "orquesta-levels").read_text(encoding="utf-8"), "legacy\n")
         self.assertEqual(self.read_settings()["statusLine"]["command"], f'"{self.stable}/bin/orquesta" statusline')
 
     def test_hook_migrates_bom_settings_through_symlink_and_keeps_original_backup(self):

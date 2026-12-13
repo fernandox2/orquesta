@@ -24,6 +24,8 @@ class SessionStartTests(OrquestaTestCase):
         shutil.copy2(self.rules, self.source / self.rules.name)
         self.account = Path(self.home) / ".claude-test account"
         self.account.mkdir()
+        self.marker = self.account / "orquesta-levels"
+        write_file(self.marker, "legacy\n")
         self.env["CLAUDE_CONFIG_DIR"] = str(self.account)
         self.env["ORQUESTA_SHELL_RC"] = str(Path(self.home) / ".zshrc")
         self.cwd = Path(self.tmp) / "project with spaces"
@@ -87,6 +89,65 @@ class SessionStartTests(OrquestaTestCase):
             lambda: self.finished.exists() and len(self.finished.read_text(encoding="utf-8").splitlines()) == count
         ))
 
+    def output(self, source="startup"):
+        stdout = self.start(source).stdout
+        return json.loads(stdout) if stdout else {}
+
+    def test_new_account_only_measures_and_is_told_once(self):
+        self.marker.unlink()
+        self.assertEqual(self.output("clear"), {})
+        self.assertFalse(self.marker.exists())
+        first = self.output()
+        self.assertEqual(list(first), ["systemMessage"])
+        self.assertTrue(first["systemMessage"].startswith("Orquesta is measuring usage only."))
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+        self.assertEqual(self.output(), {})
+        self.wait_for_probes(2)
+
+    def test_new_account_with_routing_on_gets_no_notice(self):
+        self.marker.unlink()
+        self.git("config", "--global", "orquesta.route", "true")
+        self.assertEqual(self.context(self.start()), self.rules.read_text(encoding="utf-8").strip())
+        self.assertNotIn("systemMessage", self.output())
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+        self.wait_for_probes(2)
+
+    def test_account_with_a_stable_copy_stays_legacy_and_is_told_once(self):
+        self.marker.unlink()
+        sincronizar_copia_estable(self.source, self.account, True)
+        rules = self.rules.read_text(encoding="utf-8").strip()
+        self.assertEqual(self.context(self.start("clear")), rules)
+        first = self.output()
+        self.assertEqual(first["hookSpecificOutput"]["additionalContext"], rules)
+        self.assertTrue(first["systemMessage"].startswith("Orquesta 3.1 makes routing"))
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "legacy\n")
+        self.assertNotIn("systemMessage", self.output())
+        self.wait_for_probes(2)
+
+    def test_route_config_overrides_the_account_level(self):
+        self.git("init", "-q", cwd=self.cwd)
+        rules = self.rules.read_text(encoding="utf-8").strip()
+        for level, value, expected in (
+            ("legacy", "false", False), ("default", "true", True), ("default", "yes", True),
+            ("legacy", "invalid", True), ("default", "invalid", False),
+        ):
+            for scope in ("--global", "--local"):
+                with self.subTest(level=level, value=value, scope=scope):
+                    write_file(self.marker, level + "\n")
+                    self.git("config", scope, "orquesta.route", value, cwd=self.cwd)
+                    stdout = self.start("clear").stdout
+                    self.git("config", scope, "--unset", "orquesta.route", cwd=self.cwd)
+                    context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"] if stdout else ""
+                    self.assertEqual(context, rules if expected else "")
+
+    def test_provider_notice_survives_without_rules(self):
+        write_file(self.marker, "default\n")
+        self.git("config", "--global", "orquesta.mode", "mixed")
+        context = self.context(self.start())
+        self.assertEqual(context, "Orquesta 3 uses Claude models in this plugin. "
+                                  "Install Orquesta for Codex for Codex work.")
+        self.wait_for_probes(1)
+
     def test_startup_launches_detached_cleanup_and_links_only_configured_memory(self):
         def run_detached(probes, completed):
             self.assertEqual(self.context(self.start()), self.rules.read_text(encoding="utf-8").strip())
@@ -96,7 +157,7 @@ class SessionStartTests(OrquestaTestCase):
             self.wait_for_probes(probes)
 
         run_detached(1, 0)
-        self.assertEqual(list(self.account.iterdir()), [])
+        self.assertEqual(list(self.account.iterdir()), [self.marker])
         write_file(self.account / "orquesta" / "memoria-central", "central")
         for source in ("clear", "compact"):
             self.start(source)
@@ -223,6 +284,64 @@ class GuardTests(OrquestaTestCase):
         self.git("remote", "add", "origin", "unused-local-origin", cwd=self.repo)
         self.worktree = Path(self.tmp) / "task checkout"
         self.git("worktree", "add", "-qb", "task", str(self.worktree), cwd=self.repo)
+        self.marker = Path(self.home) / ".claude" / "orquesta-levels"
+        write_file(self.marker, "legacy\n")
+
+    def verdict(self):
+        result = self.guard(self.repo / "tracked.txt")
+        if result.returncode == 2:
+            self.assertEqual(result.stdout, "")
+            self.assertIn("main checkout", result.stderr)
+            return "block"
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        if not result.stdout:
+            return "off"
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual((output["hookEventName"], output["permissionDecision"]), ("PreToolUse", "ask"))
+        self.assertIn("main checkout", output["permissionDecisionReason"])
+        return "ask"
+
+    def test_isolation_level_follows_config_then_policy_then_account(self):
+        isolated = '{"version": 1, "isolation": "worktree"}'
+        for level, policy, configured, direct, expected in (
+            ("default", None, None, None, "off"),
+            ("legacy", None, None, None, "block"),
+            ("default", None, "block", None, "block"),
+            ("default", None, "ask", None, "ask"),
+            ("legacy", None, "ask", None, "ask"),
+            ("legacy", None, "off", None, "off"),
+            ("default", None, "sometimes", None, "off"),
+            ("legacy", None, "sometimes", None, "block"),
+            ("default", isolated, None, None, "block"),
+            ("default", isolated, "off", None, "off"),
+            ("default", '{"version": 1}', None, None, "off"),
+            ("default", '{"version": 1, "isolation": "none"}', None, None, "off"),
+            ("default", "{not json", None, None, "off"),
+            ("legacy", "{not json", None, None, "block"),
+            ("default", isolated, "block", "true", "off"),
+        ):
+            with self.subTest(level=level, policy=policy, configured=configured, direct=direct):
+                write_file(self.marker, level + "\n")
+                if policy:
+                    write_file(self.repo / ".orquesta.json", policy)
+                for key, value in (("orquesta.isolate", configured), ("orquesta.direct", direct)):
+                    if value:
+                        self.git("config", key, value, cwd=self.repo)
+                try:
+                    self.assertEqual(self.verdict(), expected)
+                finally:
+                    (self.repo / ".orquesta.json").unlink(missing_ok=True)
+                    for key, value in (("orquesta.isolate", configured), ("orquesta.direct", direct)):
+                        if value:
+                            self.git("config", "--unset", key, cwd=self.repo)
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+
+    def test_unmarked_account_is_legacy_only_with_an_installed_launcher(self):
+        self.marker.unlink()
+        self.assertEqual(self.verdict(), "off")
+        write_file(self.marker.parent / "orquesta" / "bin" / "orquesta", "")
+        self.assertEqual(self.verdict(), "block")
+        self.assertFalse(self.marker.exists())
 
     def guard(self, file=None, cwd=None, key="file_path"):
         return self.run_orquesta("hook", "guard", input=json.dumps({

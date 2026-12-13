@@ -357,6 +357,8 @@ def run_case(args, case, iteration, collection, campaign=None):
                         config_dir.mkdir()
                     plugin = None
                     if name == "workflow":
+                        git(env, project, "config", "orquesta.route", "true")
+                        git(env, project, "config", "orquesta.isolate", "block")
                         plugin = arm_root / "plugin"
                         shutil.copytree(ROOT / "plugin", plugin,
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))
