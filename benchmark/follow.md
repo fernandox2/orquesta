@@ -2,6 +2,8 @@
 
 The offline replay measures whether the CLI recovers the right next action for the current head. A separate crossover study measures how long developers take to reach that decision. All ten histories in [the fixture](follow-histories.json) are synthetic. They contain two observations each, including new commits, failed or incomplete checks, reviews, a merge conflict, a merged PR, and loss of access.
 
+At the 3.0.0-rc.7 tag, the offline replay passed all ten histories. Each decision matched the expected head SHA and freshness. Human timing and accuracy await the developer study.
+
 ## Reproduce the decision check
 
 ```sh

@@ -5,6 +5,8 @@ starts at [3.0.0-rc.1](https://github.com/fernandox2/orquesta/tree/orquesta--v3.
 The control uses the full review procedure from the release candidate with the
 same model policy and telemetry as the variant.
 
+For the later five-task comparison of the default Claude configurations used in the 3.0.0 release decision, see the [release measurement](README.md#claude-300-release-measurement).
+
 ## Historical calibration
 
 The release candidate's `python-page` smoke trial used 40,839 tokens directly

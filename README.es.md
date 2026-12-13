@@ -11,35 +11,30 @@ investigaciones. Los cambios de lógica y los críticos pasan por una revisión
 independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
 la revisión, los reintentos y los intentos que fallan.
 
-## Mediciones históricas de Orquesta 2.x
+## Versiones disponibles
 
-Dos fuentes, las dos chicas. Tómalas como una primera señal, no como un benchmark.
+**Orquesta 3.0.0** es la versión estable para Claude Code desde el 13 de diciembre de 2026. Incluye los cambios de 3.0.0-rc.7. El mismo tag contiene **Orquesta para Codex 0.5.0**, disponible como vista previa de instalación local. [Notas de la versión](CHANGELOG.md#300--2026-12-13)
 
-**Evals del director.** Cuatro tareas chicas en un repo de ejemplo: corregir un bug que detecta una prueba, agregar una función con pruebas, responder una pregunta que cruza varios archivos y renombrar una función en tres archivos. Cada una corrió 3 veces con y sin el plugin, con Opus como director. Los graders comprueban que el trabajo quede hecho.
+La 3.0 permite probar primero los archivos relacionados durante un reintento, localizar el job de CI que falló en el commit del PR y comprobar un renombre antes de aplicarlo. También permite retomar un PR desde otra sesión con `follow` y `resume` y probar la reutilización de evidencia entre revisiones. [Comandos y ejemplos](#diagnóstico-y-continuidad-durante-un-cambio)
 
-| | 1.0.0 | 2.0 |
-|---|---|---|
-| Corridas que pasan todos los graders, con el plugin | 11 de 12 | 12 de 12 |
-| Corridas que pasan todos los graders, sin el plugin | 11 de 12 | 12 de 12 |
-| Costo con el plugin, frente a sin él | +31 % | +31 % |
-| Duración con el plugin, frente a sin él | +54 % | +52 % |
+## Mediciones recientes
 
-- En tareas tan chicas, Orquesta no ahorra. Las reglas, las skills y los agentes suman unos 1.500 tokens de contexto, y el director sigue la tabla de delegación: en la 2.0 le pasa a Sonnet incluso el renombre en tres archivos, y eso cuesta más que hacerlo directamente.
-- En trabajos más grandes, delegar ahorra Opus. En el caso del director que agrega JSDoc a 11 archivos, las corridas de la 2.0 que delegaron en Sonnet costaron en total lo mismo que las corridas en que el director escribió los comentarios él mismo, con un 28 % menos de gasto en Opus a precios de la API (10 y 6 corridas).
-- El ahorro para el que está pensado Orquesta viene de las implementaciones normales y difíciles que se le pasan a Sonnet o a Codex, y de leer con Haiku. Esas tareas son demasiado largas y variables para el presupuesto de estas evals, y Codex no corre en ellas.
-- Con 3 corridas por caso, una corrida de diferencia es ruido.
+**Claude con la configuración predeterminada.** En cinco tareas Python reservadas, Claude Code 2.1.346 ejecutó una vez cada tarea por ruta en el commit `82576c5`. El CLI directo usó Opus 5.5. Orquesta delegó la implementación a Sonnet 5.5 y la revisión independiente a Opus 5.5.
 
-**Idioma.** Los 13 casos del director corrieron 2 veces cada uno, y un modelo juzgó el idioma de la respuesta final. Las evals no pueden fijar el ajuste `language` de Claude Code, así que el runner agrega el mismo texto al prompt del sistema.
+| Resultado | CLI directo | Orquesta |
+|---|---:|---:|
+| Cambios aceptados al primer intento | 5/5 | 5/5 |
+| Defectos que escaparon a la verificación | 0 | 0 |
+| Tiempo mediano por cambio aceptado | 30,7 s | 20,3 s |
+| Tokens por cambio aceptado | 55.720 | 52.714 |
 
-| Pedido | 1.0.0 | 2.0 |
-|---|---|---|
-| En español | 25 de 26 | 26 de 26 |
-| En español, con `language` en español | — | 26 de 26 |
-| En inglés | 11 de 13 (1 corrida cada uno) | 25 de 26 |
+La mediana de tiempo bajó un **33,8 %** (intervalo pareado del 95 % del 23,97 % al 49,26 %). En tokens, el ahorro observado fue del **5,4 %**, con un intervalo del −4,19 % al +13,92 %. Ante la incertidumbre en tokens y el empate en defectos, el mantenedor autorizó una excepción de publicación para la 3.0.0. [Informe de la ejecución](https://github.com/fernandox2/orquesta/releases/download/orquesta--v3.0.0-rc.7/claude-holdout-82576c5-summary.json)
 
-Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de que las reglas sumaran dos líneas sobre los cambios chicos y los worktrees. Con `language` en español y una guía del proyecto que pide inglés, el commit y el comentario del código salieron en inglés y la respuesta en español en todas las corridas, en las dos versiones, con y sin el plugin.
-
-**Comparaciones del flujo retirado de 2.x.** Según `orquesta metrics report` del mantenedor, del 7 de noviembre al 7 de diciembre de 2026: 12 tareas cerradas (3 las implementó Codex y 9 Sonnet) y 6 comparaciones. Codex ganó 2 y perdió 4, con 0,19 veces los tokens que usó Sonnet para el mismo encargo (tokens de modelos distintos, que no cuestan lo mismo). Una implementación de Codex usó cerca del 1 % de la cuota semanal de Codex, y una revisión de Codex unos 104.000 tokens y menos del 0,1 %. La cuenta de Claude del director llegó como máximo al 58 % de su cuota semanal. Es el trabajo de una persona: muy poco para sacar conclusiones.
+| Otra medición | Qué se observó |
+|---|---|
+| Revisión compacta de Claude | En 15 ensayos sobre cinco tareas Python con Sonnet como implementador en las tres rutas, se aceptaron 15/15 cambios por ruta tras ajustar el evaluador. La compacta usó 54.848 tokens por cambio, un 25,7 % menos que la completa (73.858). La ejecución directa usó 42.356. [Comparación con modelos fijos](benchmark/claude-python.md#reserved-cases) |
+| Pruebas focalizadas en un reintento | En 24 ejecuciones locales con un proveedor simulado, la mediana del ciclo fallo–corrección bajó un 47,9 % en la suite Python y un 30,4 % en la de TypeScript. Al ejecutar solo las pruebas relacionadas, el diagnóstico adicional alargó el ciclo un 8,2 % y un 12,0 %, respectivamente. [Tiempos y protocolo](benchmark/fast-feedback.md) |
+| Revisión incremental | En 120 revisiones reales de diez historiales de PR, el piloto detectó los seis defectos sembrados en cada proveedor. Las 20 segundas rondas del piloto requirieron revisión completa. Usó un 13,0 % más de tokens totales en Claude y un 16,3 % más en Codex que revisar siempre el PR completo. Sigue siendo opcional. [Resultados y controles posteriores](benchmark/review-rounds-results.md) |
 
 ## Requisitos
 
@@ -50,14 +45,13 @@ Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de
 
 ## Instalación para Claude Code
 
-Prueba Orquesta 3.0 desde este repositorio con `claude --plugin-dir ./plugin`.
-El canal estable se actualiza cuando se publica cada versión.
+Instala Orquesta 3.0.0 desde el canal estable de Claude Code.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable
 ```
 
-O, dentro de una sesión:
+Para instalar el canal estable desde una sesión, ejecuta estos comandos.
 
 ```
 /plugin marketplace add fernandox2/orquesta#estable
@@ -66,16 +60,18 @@ O, dentro de una sesión:
 
 Después corre `/orquesta:configure`. Muestra lo que haría, pregunta y aplica. Un plugin no puede definir la barra de estado ni el modelo de los subagentes, ni reemplazar al `Explore` integrado, ni agregar comandos a la terminal: de eso se encarga `orquesta configure`, sin pisar lo que ya tengas. Abre una terminal nueva al terminar.
 
-**Versiones.** El plugin declara `version`, y la rama `estable` avanza solo a versiones publicadas: una actualización llega cuando sale una versión, no con cada commit. Para recibirlas solas, activa la actualización automática: `/plugin`, pestaña Marketplaces, `orquesta`. Lo que trae cada versión está en `CHANGELOG.md`.
+La rama `estable` avanza cuando se promueve una versión. Para recibir sus actualizaciones, activa la actualización automática de `orquesta` en la pestaña Marketplaces de `/plugin`. [Historial de versiones](CHANGELOG.md)
 
 **Si lo instalaste antes de la 1.0.0**, tu marketplace sigue main y no pasa solo a `estable`. En cada cuenta, `claude plugin marketplace remove orquesta` y después el comando de instalación de arriba. Quitar el marketplace desinstala el plugin, pero no toca lo que dejó `orquesta configure` ni la memoria.
 
 
 ## Instalación para Codex
 
-Construye el marketplace autónomo desde el repositorio.
+Para instalar la vista previa 0.5.0, construye el marketplace local desde una copia del tag `orquesta--v3.0.0`. Desde un directorio nuevo, ejecuta lo siguiente.
 
 ```sh
+git clone --branch orquesta--v3.0.0 --depth 1 https://github.com/fernandox2/orquesta.git
+cd orquesta
 python3 scripts/build_codex.py
 codex plugin marketplace add ./dist/codex
 codex plugin add orquesta-codex@orquesta-native
@@ -116,7 +112,7 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la
 | `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
 | `orquesta quota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado). |
 | `orquesta formats` | Terminal. Revisa los formatos que usa Claude Code para conversar y guardar cuota. Sale con 1 si cambian. |
-| `orquesta metrics report [--since 30d] [--json]` | Terminal. Resultados de verificación, consumo por tarea y tiempo del trabajo con ruta; los demás prompts se cuentan aparte. Ver «Medir el ahorro de la versión nueva». |
+| `orquesta metrics report [--since 30d] [--json]` | Terminal. Resultados de verificación, consumo por tarea y tiempo del trabajo con ruta; los demás prompts se cuentan aparte. Ver «Medir el uso del flujo de trabajo». |
 | `orquesta clean [--dry-run] [--remote]` | Terminal. Corre la limpieza a mano. Con `--remote` también borra en origin las ramas con PR fusionado. |
 | `/orquesta:task <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
 | `/orquesta:deep` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
@@ -219,8 +215,7 @@ Claude revisa un cambio de lógica en modo compacto cuando sus controles
 pasan: una sola petición sin herramientas lleva el encargo, los controles, el
 parche y la guía que Claude Code no carga por su cuenta, que es el `AGENTS.md`
 de la raíz y la guía de los directorios cambiados. Un archivo binario, un
-enlace simbólico o un submódulo, o un parche o una guía de más de 16 KB llevan a la revisión completa, que lee los archivos por su cuenta. Un control obligatorio fallido o pendiente detiene la revisión. También lleva a ella un revisor compacto que pide más
-contexto. Los cambios críticos y las revisiones ordinarias de Codex usan la revisión completa, y
+enlace simbólico o un submódulo, o un parche o una guía de más de 16 KB llevan a la revisión completa, que lee los archivos por su cuenta. Un control obligatorio fallido o pendiente detiene la revisión. Si el revisor compacto pide más contexto, se inicia una revisión completa con el presupuesto restante. Los cambios críticos y las revisiones ordinarias de Codex usan la revisión completa, y
 `--variant full` la solicita. `run`, `review` y `verify` reutilizan un
 control que pasó en la última hora con la misma base, contenido y política,
 y un reintento recibe el final de la salida de cada control fallido.
@@ -268,9 +263,9 @@ del control indicado.
 - En Python, el renombre automático admite funciones ordinarias de módulo con consumidores estáticos verificables. El análisis incluye la inicialización del módulo y las funciones auxiliares necesarias. En TypeScript admite constantes de módulo con un valor literal primitivo y funciones síncronas que devuelven un literal u operan sobre entradas numéricas verificadas. Por ejemplo, `price(n) { return n * 2 + 1 }` puede renombrarse si las llamadas visibles usan valores como `price(5)`. Un consumidor estático puede combinar ese resultado numérico con un literal. La exponenciación requiere ES2016 o posterior, y la aritmética con BigInt requiere ES2020 o posterior. Un argumento numérico de origen desconocido, un nombre que se resuelve durante la ejecución o un consumidor que puede leer el cuerpo editado como texto requieren revisión manual. También quedan en vista previa las clases y los parámetros de Python, las propiedades de TypeScript y los componentes JSX. Si está disponible `markdown-it-py`, Orquesta usa CommonMark para localizar ejemplos ejecutables en la documentación. En su ausencia, examina los posibles bloques de código y puede pedir revisión manual.
 - La verificación copia los archivos de trabajo visibles para Git, los cambios preparados en el índice y las dependencias locales que puede reproducir. Orquesta no invoca modelos. Los controles se ejecutan con tus permisos en un directorio temporal y pueden acceder a los recursos que permita tu cuenta. Usa controles de confianza. Si cambian archivos relevantes, dependencias o el estado de Git durante la verificación, vuelve a ejecutar el comando. Al aplicar, Orquesta muestra un directorio de recuperación dentro del directorio Git compartido. Su manifiesto indica dónde se conservó el original de cada archivo editado. Guárdalo hasta que los editores terminen de escribir. Después puedes eliminarlo para recuperar espacio.
 - Para probar la reutilización de evidencia, usa `review --incremental` o `run --incremental-review` y conserva el worktree, la base del PR y el encargo. Orquesta reduce el alcance solo si puede verificar la revisión anterior, sus referencias y la ejecución de la prueba concreta. Tanto la ejecución inicial del check como su revalidación usan el comando configurado. Si una prueba Python apta pasa, el piloto la ejecuta una vez más para observar el método de unittest y la función que llama. Para una prueba directa de Node basta la ejecución original. La revalidación usa el plazo configurado para el check. Si el presupuesto total resulta insuficiente para la observación opcional, el revisor recibe el cambio completo. Si Orquesta agota el plazo de revalidación, conserva el éxito original en caché. Un fallo del comando requerido o una señal que lo termina sí invalidan ese resultado. En Python, un consumidor de un paquete anidado necesita un import relativo explícito que se pueda verificar. Un cambio de contrato o de consumidor vuelve a abrir el PR completo. `review --full --base <sha> --brief -` solicita una revisión nueva de todo el cambio. El [benchmark de Python y TypeScript](benchmark/review-rounds.md) compara tres estrategias. En las [120 invocaciones de revisión reales](benchmark/review-rounds-results.md), todas las segundas rondas requirieron revisión completa. El piloto sigue siendo opcional.
-- `follow 42 --until approval --require unit` inicia el seguimiento local en segundo plano. Desde cualquiera de los dos plugins, `resume 42` muestra el SHA actual, qué cambió desde la última consulta y la siguiente acción. `--once` hace una sola lectura. `resume 42 --stop` detiene el seguimiento. Si GitHub confirma la identidad del PR pero restringe el acceso a sus detalles, `resume` muestra el SHA y el estado actuales, marca los checks y las revisiones como no disponibles e identifica el resultado anterior con su SHA y hora. Si no puede actualizar la identidad del PR, devuelve la última lectura con su hora y sale con código 3. El [piloto de seguimiento](benchmark/follow.md) mide aciertos y tiempo para retomar la tarea.
+- `follow 42 --until approval --require unit` inicia el seguimiento local en segundo plano. Desde cualquiera de los dos plugins, `resume 42` muestra el SHA actual, qué cambió desde la última consulta y la siguiente acción. `--once` hace una sola lectura. `resume 42 --stop` detiene el seguimiento. Si GitHub confirma la identidad del PR pero restringe el acceso a sus detalles, `resume` muestra el SHA y el estado actuales, marca los checks y las revisiones como no disponibles e identifica el resultado anterior con su SHA y hora. Si no puede actualizar la identidad del PR, devuelve la última lectura con su hora y sale con código 3. La reproducción local acertó la decisión y el SHA en los diez historiales sintéticos. El estudio con tres desarrolladores aún no tiene mediciones de tiempo ni de precisión. [Protocolo de seguimiento](benchmark/follow.md)
 
-## Medir el ahorro de la versión nueva
+## Medir el uso del flujo de trabajo
 
 El campo JSON `blocked_reviews` cuenta las revisiones detenidas antes de llamar al modelo, agrupadas por lenguaje y causa.
 El informe contabiliza los tokens por cambio aceptado, incluidos los intentos
@@ -278,7 +273,7 @@ fallidos del grupo. Cuando existe evidencia disponible, muestra el costo API
 estimado, el importe facturado y la variación observada por ventana de cuota.
 Una ventana de cuota puede incluir uso concurrente. El
 [protocolo de evaluación](benchmark/README.md) compara el mismo encargo con
-cada herramienta directa y con su plugin. El piloto empezará con Claude.
+cada herramienta directa y con su plugin.
 La sección `reviews` agrupa los intentos de revisión por modo (compacta,
 completa y completa tras una compacta insuficiente) con sus tokens y motivos.
 
@@ -378,6 +373,36 @@ python3 scripts/build_codex.py
 
 Más detalles en la [guía del repositorio](CLAUDE.md) y las
 [evaluaciones históricas de Claude](plugin/evals/README.md).
+
+## Mediciones históricas de Orquesta 2.x
+
+Dos fuentes, las dos chicas. Tómalas como una primera señal, no como un benchmark.
+
+**Evals del director.** Cuatro tareas chicas en un repo de ejemplo: corregir un bug que detecta una prueba, agregar una función con pruebas, responder una pregunta que cruza varios archivos y renombrar una función en tres archivos. Cada una corrió 3 veces con y sin el plugin, con Opus como director. Los graders comprueban que el trabajo quede hecho.
+
+| | 1.0.0 | 2.0 |
+|---|---|---|
+| Corridas que pasan todos los graders, con el plugin | 11 de 12 | 12 de 12 |
+| Corridas que pasan todos los graders, sin el plugin | 11 de 12 | 12 de 12 |
+| Costo con el plugin, frente a sin él | +31 % | +31 % |
+| Duración con el plugin, frente a sin él | +54 % | +52 % |
+
+- En tareas tan chicas, Orquesta no ahorra. Las reglas, las skills y los agentes suman unos 1.500 tokens de contexto, y el director sigue la tabla de delegación: en la 2.0 le pasa a Sonnet incluso el renombre en tres archivos, y eso cuesta más que hacerlo directamente.
+- En trabajos más grandes, delegar ahorra Opus. En el caso del director que agrega JSDoc a 11 archivos, las corridas de la 2.0 que delegaron en Sonnet costaron en total lo mismo que las corridas en que el director escribió los comentarios él mismo, con un 28 % menos de gasto en Opus a precios de la API (10 y 6 corridas).
+- El ahorro para el que está pensado Orquesta viene de las implementaciones normales y difíciles que se le pasan a Sonnet o a Codex, y de leer con Haiku. Esas tareas son demasiado largas y variables para el presupuesto de estas evals, y Codex no corre en ellas.
+- Con 3 corridas por caso, una corrida de diferencia es ruido.
+
+**Idioma.** Los 13 casos del director corrieron 2 veces cada uno, y un modelo juzgó el idioma de la respuesta final. Las evals no pueden fijar el ajuste `language` de Claude Code, así que el runner agrega el mismo texto al prompt del sistema.
+
+| Pedido | 1.0.0 | 2.0 |
+|---|---|---|
+| En español | 25 de 26 | 26 de 26 |
+| En español, con `language` en español | — | 26 de 26 |
+| En inglés | 11 de 13 (1 corrida cada uno) | 25 de 26 |
+
+Las dos últimas filas de la 2.0 corrieron sobre la versión candidata, antes de que las reglas sumaran dos líneas sobre los cambios chicos y los worktrees. Con `language` en español y una guía del proyecto que pide inglés, el commit y el comentario del código salieron en inglés y la respuesta en español en todas las corridas, en las dos versiones, con y sin el plugin.
+
+**Comparaciones del flujo retirado de 2.x.** Según `orquesta metrics report` del mantenedor, del 7 de noviembre al 7 de diciembre de 2026: 12 tareas cerradas (3 las implementó Codex y 9 Sonnet) y 6 comparaciones. Codex ganó 2 y perdió 4, con 0,19 veces los tokens que usó Sonnet para el mismo encargo (tokens de modelos distintos, que no cuestan lo mismo). Una implementación de Codex usó cerca del 1 % de la cuota semanal de Codex, y una revisión de Codex unos 104.000 tokens y menos del 0,1 %. La cuenta de Claude del director llegó como máximo al 58 % de su cuota semanal. Es el trabajo de una persona: muy poco para sacar conclusiones.
 
 ## Licencia
 
