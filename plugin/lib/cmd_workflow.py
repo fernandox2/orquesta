@@ -517,7 +517,7 @@ def main(command, argv):
                 print_json(report)
             else:
                 for group in (*report["groups"], report["release"]):
-                    print(f"{group['kind']} · {group['split']} · {group['pairs']} paired trials"
+                    print(f"{group['kind']} · {group['split']} · {group['mode']} · {group['pairs']} paired trials"
                           f" · qualifies {group['qualifies']}")
                     for label, key in (("USD", "usd"), ("Tokens", "token"), ("Time", "time")):
                         value = group[f"{key}_savings_percent"]

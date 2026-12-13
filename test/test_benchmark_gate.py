@@ -127,7 +127,8 @@ class BenchmarkGateTests(unittest.TestCase):
         rows = pairs()
         for row in rows:
             del row["stratum"], row["baseline"]["usd"], row["workflow"]["usd"]
-        release = load(rows)["release"]
+        self.assertIn("usd not measured", load(rows)["groups"][0]["reasons"])
+        release = load([{**row, "mode": "e2e"} for row in rows])["release"]
         self.assertFalse(release["qualifies"])
         self.assertIn("usd not measured", release["reasons"])
         self.assertIsNone(release["usd_savings_95_percent_interval"])
@@ -152,6 +153,30 @@ class BenchmarkGateTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(WorkflowError):
                 validate([pair(0, **change)], "claude")
         validate([pair(0, mode="e2e", workflow=arm(0))], "claude")
+
+    def test_a_case_cannot_mix_strata(self):
+        for other in ({"stratum": "function"}, {}):
+            repeat = {**pair(0), "trial": "repeat", **other}
+            if not other:
+                del repeat["stratum"]
+            with self.subTest(other=other), self.assertRaisesRegex(WorkflowError, "different strata"):
+                validate([pair(0), repeat], "claude")
+        validate([pair(0, mode="e2e", stratum=None)], "claude")
+
+    def test_managed_and_e2e_pairs_are_never_pooled(self):
+        rows = pairs(5)
+        rows += [{**row, "trial": f"e2e-{row['trial']}", "mode": "e2e"} for row in rows]
+        self.assertEqual([(group["mode"], group["pairs"]) for group in compare(rows, "claude")],
+                         [("e2e", 5), ("managed", 5)])
+
+    def test_release_uses_only_end_to_end_pairs(self):
+        managed = load(pairs())["release"]
+        self.assertEqual((managed["qualifies"], managed["pairs"]), (False, 0))
+        self.assertIn("no end-to-end pairs", managed["reasons"])
+        rows = [{**row, "mode": "e2e"} for row in pairs()]
+        costly = [{**row, "trial": f"managed-{row['trial']}", "workflow": arm(9.0)} for row in pairs()]
+        release = load(rows + costly)["release"]
+        self.assertEqual((release["qualifies"], release["pairs"], release["reasons"]), (True, 24, []))
 
     def test_command_prints_usd_savings_and_reasons(self):
         output = io.StringIO()

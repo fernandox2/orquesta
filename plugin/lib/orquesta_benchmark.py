@@ -66,7 +66,8 @@ def validate(rows, provider):
             raise WorkflowError("Each pair needs a known split and task kind")
         if type(pair.get("budget_seconds")) is not int or pair["budget_seconds"] <= 0:
             raise WorkflowError("Each pair needs a positive budget")
-        if "stratum" in pair and pair["stratum"] not in STRATA:
+        unclassified = pair.get("stratum", "") is None and pair.get("mode") == "e2e"
+        if "stratum" in pair and pair["stratum"] not in STRATA and not unclassified:
             raise WorkflowError(f"Unknown stratum in {pair['trial']}")
         if pair.get("mode", "managed") not in ("managed", "e2e"):
             raise WorkflowError(f"Unknown mode in {pair['trial']}")
@@ -87,6 +88,9 @@ def validate(rows, provider):
     held_out = {row["case"] for row in rows if row["split"] == "holdout"}
     if train & held_out:
         raise WorkflowError("Calibration and holdout must use different cases")
+    for case, trials in by_case(rows).items():
+        if len({row.get("stratum") for row in trials}) > 1:
+            raise WorkflowError(f"Pairs of {case} declare different strata")
 
 
 def by_case(rows):
@@ -211,8 +215,9 @@ def compare(rows, provider):
     validate(rows, provider)
     groups = defaultdict(list)
     for row in rows:
-        groups[(row["split"], row["kind"])].append(row)
-    return [summarize(trials, split, kind) for (split, kind), trials in sorted(groups.items())]
+        groups[(row["split"], row["kind"], row.get("mode", "managed"))].append(row)
+    return [{**summarize(trials, split, kind), "mode": mode}
+            for (split, kind, mode), trials in sorted(groups.items())]
 
 
 def compare_experiments(rows):
@@ -263,6 +268,9 @@ def from_file(path, provider, certify=False):
         for group in results:
             if group["qualifies"]:
                 qualify(provider, group["kind"], group["pairs"])
-    release = summarize([pair for pair in legacy if pair["split"] == "holdout"], "holdout", "all", release=True)
+    end_to_end = [pair for pair in legacy if pair["split"] == "holdout" and pair.get("mode") == "e2e"]
+    release = {**summarize(end_to_end, "holdout", "all", release=True), "mode": "e2e"}
+    if not end_to_end:
+        release.update(qualifies=False, reasons=["no end-to-end pairs", *release["reasons"]])
     return {"version": 1, "provider": provider, "groups": results, "release": release,
             "experiments": compare_experiments(pairs)}

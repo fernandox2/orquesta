@@ -15,9 +15,11 @@ CASES = ROOT / "benchmark" / "cases"
 HOLDOUT = ROOT / "benchmark" / "holdout"
 sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
-from orquesta_ledger import UNKNOWN, total_tokens
-from orquesta_policy import write_json
-from orquesta_usage import process_output
+from orquesta_ledger import UNKNOWN, accounted, total_tokens
+from orquesta_policy import number, run_check, write_json
+from orquesta_usage import json_object, process_output, token
+
+MODEL_TOKENS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
 
 
 def git(env, root, *args):
@@ -56,6 +58,20 @@ def judge(case, project, env, timeout):
         except OSError:
             status = "error"
         return {"status": status, "exit_code": code, "seconds": round(time.monotonic() - start, 3)}
+
+
+def validate_solution(case, env, timeout):
+    with tempfile.TemporaryDirectory(prefix="orquesta-solution-") as folder:
+        solved = Path(folder).resolve() / "project"
+        shutil.copytree(case / "project", solved)
+        shutil.copytree(case / "solution", solved, dirs_exist_ok=True)
+        status = judge(case, solved, env, timeout)["status"]
+        if status != "pass":
+            raise RuntimeError(f"{case.name}: expected the grader to accept the solution, got {status}")
+        for check in json.loads((solved / ".orquesta.json").read_text(encoding="utf-8"))["checks"]:
+            code, output, _ = run_check(solved, check, time.monotonic() + timeout)
+            if code != 0:
+                raise RuntimeError(f"{case.name}: check {check['id']} fails on the solution: {output}")
 
 
 def attempts_for(launcher, project, env, task_id):
@@ -152,8 +168,116 @@ def run_arm(args, project, env, base, case, task, name, settings):
     }
 
 
-def run_case(args, case, iteration, collection):
+def e2e_env(env, config_dir, data_dir):
+    clean = {
+        key: value for key, value in env.items()
+        if key == "CLAUDE_CODE_OAUTH_TOKEN"
+        or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_")) and key not in ("CLAUDECODE", "ANTHROPIC_MODEL")
+    }
+    return {**clean, "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
+
+
+def e2e_argv(args, name, budget_usd):
+    argv = ["claude", "-p", "--output-format", "json", "--model", args.director_model,
+            "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--max-budget-usd", f"{budget_usd:.6f}"]
+    if name == "workflow":
+        argv.extend(["--plugin-dir", str(ROOT / "plugin")])
+    return argv
+
+
+def managed_usage(launcher, project, env):
+    try:
+        metrics = subprocess.run([str(launcher), "metrics", "report", "--json"], cwd=project, env=env,
+                                 capture_output=True, encoding="utf-8", errors="replace", check=True, timeout=30)
+        # "session" attempts are the director's own turns, already part of total_cost_usd.
+        attempts = [attempt for task in json.loads(metrics.stdout)["tasks"] for attempt in task["attempts"]
+                    if attempt["role"] != "session"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Could not read managed runs: {error}", file=sys.stderr)
+        return None, {"attempts": None, "usd": None, "tokens": None, "retries": None}
+    usd = [attempt.get("api_usd") for attempt in attempts]
+    tokens = None
+    if all(accounted(attempt["usage"]) for attempt in attempts):
+        tokens = sum(attempt["usage"][key] for attempt in attempts for key in UNKNOWN)
+    return export_attempts(attempts), {
+        "attempts": len(attempts), "usd": None if None in usd else round(sum(usd), 6), "tokens": tokens,
+        "retries": sum(attempt["role"] == "retry" for attempt in attempts),
+    }
+
+
+def model_tokens(models):
+    if not isinstance(models, dict) or not models:
+        return None
+    counts = [usage.get(key) if isinstance(usage, dict) else None
+              for usage in models.values() for key in MODEL_TOKENS]
+    return sum(counts) if all(token(count) for count in counts) else None
+
+
+def select_tree(project, env, base, save_patch):
+    listed = git(env, project, "worktree", "list", "--porcelain")
+    main, *linked = [Path(line[len("worktree "):]).resolve()
+                     for line in listed.splitlines() if line.startswith("worktree ")]
+    linked = [tree for tree in linked if tree.is_dir()]
+    # Without this, a nested worktree or a test cache counts as the agent's change.
+    ignored = ["__pycache__/"] + [f"/{tree.relative_to(main).as_posix()}/" for tree in linked if main in tree.parents]
+    exclude = main / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as stream:
+        stream.write("\n" + "\n".join(ignored) + "\n")
+    captured = {tree: capture_change(tree, env, base, save_patch) for tree in (main, *linked)}
+    changed = [tree for tree in linked if captured[tree][1]]
+    if len(changed) > 1:
+        return None, None, {}, False
+    chosen = changed[0] if changed else main
+    label = f"worktree:{chosen.name}" if changed else "main"
+    return chosen, label, *captured[chosen]
+
+
+def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd):
+    start = time.monotonic()
+    exit_code, stdout, stderr = process_output(
+        e2e_argv(args, name, budget_usd), project, prompt, args.budget + 15, env,
+    )
+    seconds = round(time.monotonic() - start, 3)
+    if stderr.strip():
+        print(stderr.rstrip(), file=sys.stderr)
+    result = json_object(stdout)
+    if not result:
+        print(f"{case.name} {name}: no director result (exit {exit_code})", file=sys.stderr)
+    attempts, managed = managed_usage(args.launcher, project, env)
+    tree, label, evidence, changed = select_tree(project, env, base, args.save_patches)
+    grade = judge(case, tree, env, args.budget) if changed else {"status": "skipped"}
+    completed = bool(exit_code == 0 and result.get("subtype") == "success" and not result.get("is_error")
+                     and seconds <= args.budget and changed)
+    accepted = completed and grade["status"] == "pass"
+    cost = result.get("total_cost_usd")
+    cost = cost if number(cost) and cost >= 0 else None
+    tokens = model_tokens(result.get("modelUsage"))
+    if tree is None:
+        status = "ambiguous"
+    else:
+        status = "completed" if completed else "timeout" if exit_code == 124 else "failed"
+    return {
+        "accepted": accepted, "first_pass": accepted and managed["retries"] == 0,
+        "escaped_defects": int(completed and grade["status"] == "fail"),
+        "usd": None if cost is None or managed["usd"] is None else round(cost + managed["usd"], 6),
+        "tokens": None if tokens is None or managed["tokens"] is None else tokens + managed["tokens"],
+        "seconds": seconds, "attempts": attempts or [], "retries": managed["retries"] or 0,
+        "status": status, "exit_code": exit_code, "within_budget": seconds <= args.budget,
+        "grader": grade, "change": evidence, "tree": label,
+        "director": {
+            "cost_usd": cost, "turns": result.get("num_turns"), "duration_ms": result.get("duration_ms"),
+            "is_error": result.get("is_error"), "subtype": result.get("subtype"), "models": result.get("modelUsage"),
+        },
+        "managed": managed,
+    }
+
+
+def run_case(args, case, iteration, collection, campaign=None):
     task = json.loads((case / "task.json").read_text(encoding="utf-8"))
+    e2e = args.e2e and not args.offline
+    prompt = task.get("prompt", task["brief"]) if e2e else task["brief"]
     with tempfile.TemporaryDirectory(prefix="orquesta-pair-") as folder:
         root = Path(folder)
         env = {
@@ -178,30 +302,73 @@ def run_case(args, case, iteration, collection):
                 if original["status"] != "fail":
                     raise RuntimeError(f"{case.name}: expected the grader to reject the base, got {original['status']}")
                 continue
-            if settings:
-                models = " ".join(settings[role]["model"] for role in ("implement", "review"))
-                git(env, project, "config", "orquesta.claudeModels", models)
-            arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
-            provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
-            if provider is not None and provider_name not in (None, provider):
-                raise RuntimeError("Every arm must use the same provider")
-            provider_name = provider or provider_name
-            results[name] = measurement
+            if e2e:
+                remaining = round(args.max_cost_usd - campaign["spent"], 6)
+                if remaining <= 0:
+                    campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached during {case.name}"
+                    return None
+                config_dir = args.config_dir
+                if config_dir is None:
+                    config_dir = root / f"config-{name}"
+                    config_dir.mkdir()
+                arm_env = e2e_env(env, config_dir, root / f"measurements-{name}")
+                measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
+                                          min(args.max_run_usd, remaining))
+                results[name] = measurement
+                if measurement["usd"] is None:
+                    campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
+                else:
+                    campaign["spent"] += measurement["usd"]
+            else:
+                if settings:
+                    models = " ".join(settings[role]["model"] for role in ("implement", "review"))
+                    git(env, project, "config", "orquesta.claudeModels", models)
+                arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
+                provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
+                if provider is not None and provider_name not in (None, provider):
+                    raise RuntimeError("Every arm must use the same provider")
+                provider_name = provider or provider_name
+                results[name] = measurement
             print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
                   f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
+            if e2e and campaign["stop"] and len(results) < len(arms):
+                return None
         if args.offline:
+            if (case / "solution").is_dir():
+                validate_solution(case, env, args.budget)
             print(f"{case.name}: reproducible base {expected_base} rejected by the grader")
             return None
         trial = {
             "trial": str(uuid.uuid4()), "provider": provider_name, "case": case.name,
             "split": args.split, "kind": task["kind"], "budget_seconds": args.budget, "base": expected_base,
-            "brief_hash": hashlib.sha256(task["brief"].encode()).hexdigest(), "order": list(arms),
+            "brief_hash": hashlib.sha256(prompt.encode()).hexdigest(), "order": list(arms),
             "max_retries": args.retries, **collection, **results,
         }
+        if e2e:
+            trial.update(stratum=task.get("stratum"), language=task.get("language"),
+                         prompt_hash=trial["brief_hash"])
         if args.variant:
             trial["experiment"] = args.variant
             trial["fixture_tree"] = git(env, ROOT, "rev-parse", f"HEAD:{case.relative_to(ROOT).as_posix()}")
         return trial
+
+
+def run_campaign(args, selected, fixtures, collection, data):
+    campaign = {"spent": 0.0, "stop": None}
+    capped = args.e2e and not args.offline
+    for index in range(args.runs):
+        for case_index, name in enumerate(selected):
+            if capped and not campaign["stop"] and campaign["spent"] >= args.max_cost_usd:
+                campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached"
+            if campaign["stop"]:
+                break
+            trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
+            if trial:
+                data["pairs"].append(trial)
+                write_json(args.results, data)
+                print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
+    if campaign["stop"]:
+        print(f"Stopped after {campaign['spent']:.2f} USD: {campaign['stop']}", flush=True)
 
 
 def main():
@@ -213,15 +380,26 @@ def main():
     parser.add_argument("--case", choices=sorted(fixtures), action="append")
     parser.add_argument("--results", type=Path)
     parser.add_argument("--split", choices=("calibration", "holdout"), default="calibration")
-    parser.add_argument("--budget", type=int, default=180)
+    parser.add_argument("--budget", type=int, help="seconds per arm (default 180, or 900 with --e2e)")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--retries", type=int, choices=range(4), default=0)
     parser.add_argument("--variant", choices=("compact", "focused"), help="add a Claude-only experimental arm")
     parser.add_argument("--implement-model", help="exact Claude model ID for both implementations and the direct arm")
     parser.add_argument("--review-model", help="exact Claude model ID for the two independent reviews")
+    parser.add_argument("--e2e", action="store_true", help="compare Claude Code with and without the plugin")
+    parser.add_argument("--director-model", default="opus")
+    parser.add_argument("--max-cost-usd", type=float, help="campaign cap, required for live --e2e runs")
+    parser.add_argument("--max-run-usd", type=float, default=5.0, help="director cap per arm")
+    parser.add_argument("--config-dir", type=lambda p: Path(p).resolve(), help="authenticated CLAUDE_CONFIG_DIR")
     parser.add_argument("--save-patches", action="store_true", help="include benchmark patches in the results")
     parser.add_argument("--offline", action="store_true", help="validate fixture setup without any model calls")
     args = parser.parse_args()
+    if args.budget is None:
+        args.budget = 900 if args.e2e else 180
+    if args.e2e:
+        if args.variant or args.implement_model or args.review_model:
+            parser.error("--e2e does not accept --variant, --implement-model or --review-model")
+        args.launcher = args.launcher or ROOT / "plugin" / "bin" / "orquesta"
     if not args.offline and (args.launcher is None or args.results is None):
         parser.error("--launcher and --results are required for model trials")
     if not 1 <= args.budget <= 3600 or args.runs <= 0:
@@ -229,6 +407,12 @@ def main():
     selected = args.case or list(fixtures if args.offline else reserved if args.split == "holdout" else cases)
     if not args.offline and args.split == "calibration" and any(name in reserved for name in selected):
         parser.error("reserved cases require --split holdout")
+    live_e2e = args.e2e and not args.offline
+    if live_e2e:
+        if any(not number(value) or value <= 0 for value in (args.max_cost_usd, args.max_run_usd)):
+            parser.error("live --e2e runs need a positive --max-cost-usd and --max-run-usd")
+        if args.config_dir is None and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            parser.error("run `claude setup-token` and export CLAUDE_CODE_OAUTH_TOKEN, or pass --config-dir")
     collection = {}
     if args.variant and not args.offline:
         if args.launcher.parent != ROOT / "plugin" / "bin":
@@ -239,30 +423,28 @@ def main():
         if not (args.implement_model and args.implement_model.startswith("claude-sonnet-")
                 and args.review_model and args.review_model.startswith("claude-opus-")):
             parser.error("variants require exact Sonnet and Opus IDs via --implement-model and --review-model")
+    elif args.implement_model or args.review_model:
+        parser.error("per-role model IDs require a variant")
+    if live_e2e or args.variant and not args.offline:
         changed = git(os.environ, ROOT, "status", "--porcelain",
                       "--", "plugin", "scripts/benchmark.py", "benchmark/cases", "benchmark/holdout")
         if changed:
-            parser.error("commit the launcher, runner and fixtures before collecting variant results")
+            parser.error("commit the launcher, runner and fixtures before collecting results")
         cli = subprocess.run(["claude", "--version"], check=True, capture_output=True, encoding="utf-8")
         collection = {
             "provider": "claude", "revision": git(os.environ, ROOT, "rev-parse", "HEAD"), "cli_version": cli.stdout.strip(),
-            "settings": {"implement": {"model": args.implement_model, "effort": "medium"},
-                         "review": {"model": args.review_model, "effort": "high"}},
         }
-    elif args.implement_model or args.review_model:
-        parser.error("per-role model IDs require a variant")
+        if live_e2e:
+            collection.update(mode="e2e", director_model=args.director_model)
+        else:
+            collection["settings"] = {"implement": {"model": args.implement_model, "effort": "medium"},
+                                      "review": {"model": args.review_model, "effort": "high"}}
     data = {"version": 1, "pairs": []}
     if args.results and args.results.exists():
         data = json.loads(args.results.read_text(encoding="utf-8"))
         if data.get("version") != 1 or not isinstance(data.get("pairs"), list):
             parser.error("existing results use an unknown format")
-    for index in range(args.runs):
-        for case_index, name in enumerate(selected):
-            trial = run_case(args, fixtures[name], index + case_index, collection)
-            if trial:
-                data["pairs"].append(trial)
-                write_json(args.results, data)
-                print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
+    run_campaign(args, selected, fixtures, collection, data)
 
 
 if __name__ == "__main__":

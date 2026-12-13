@@ -60,6 +60,26 @@ Live trials consume provider quota. Keep separate results files for Claude and C
 | `typescript-group` | Exact counts cover empty strings and inherited property names. |
 | `go-unique` | Deduplication preserves order and ownership of the input. |
 
+## End-to-end trials
+
+`--e2e` (Claude only) gives the same natural-language request to Claude Code
+alone (`baseline`) and to Claude Code with this checkout's plugin (`workflow`).
+The measured `usd` and `tokens` add the director session and every managed run.
+
+```sh
+claude setup-token
+export CLAUDE_CODE_OAUTH_TOKEN=<token>
+python3 scripts/benchmark.py --e2e --split holdout --max-cost-usd 100 \
+  --results dist/claude-e2e.json
+```
+
+Each arm starts with an empty `CLAUDE_CONFIG_DIR`. `--config-dir` uses an
+existing one for both arms instead, so it must not have the plugin installed.
+`--max-cost-usd` stops the campaign. It also stops when a cost is unknown.
+`--max-run-usd` (default 5) limits the director session; Claude Code does not
+apply it to managed runs. `--director-model` defaults to `opus` and `--budget`
+to 900 seconds. Commit the plugin, runner and fixtures before a live campaign.
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed
@@ -146,8 +166,8 @@ least -5 points, and the lower bound of the USD savings interval is positive.
 This needs at least five distinct cases and `usd` on every run. Token and time
 intervals are informative.
 
-The release check also requires 24 distinct held-out cases, at least four in
-each stratum, and a median candidate-to-direct cost ratio of at most 1.10 in
+The release check uses only `e2e` pairs, and groups never mix modes. It also
+requires 24 distinct held-out cases, at least four in each stratum, and a median candidate-to-direct cost ratio of at most 1.10 in
 every stratum. Run `orquesta benchmark <file> --release-check` to enforce the
 provider-wide criteria before publishing.
 
