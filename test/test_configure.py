@@ -54,9 +54,74 @@ class ConfigureTests(OrquestaTestCase):
             if path.is_file()
         }
 
+    def changed_parts(self, before):
+        parts = {
+            self.settings: "settings",
+            self.explore: "explore",
+            self.rc: "rc",
+            Path(self.env["GIT_CONFIG_GLOBAL"]): "git",
+            self.account / "orquesta-levels": "level",
+        }
+        after = self.snapshot()
+        return {
+            parts.get(path, "stable" if self.stable in path.parents else str(path))
+            for path in set(before) | set(after)
+            if before.get(path) != after.get(path)
+        }
+
+    def test_without_a_selection_nothing_changes_and_the_options_are_listed(self):
+        write_file(self.settings, json.dumps({"language": "spanish"}))
+        before = self.snapshot()
+        for args in ((), ("--dry-run",), ("--no-explore",)):
+            with self.subTest(args=args):
+                output = self.configure(*args)
+                self.assertIn("No changes selected", output)
+                for option in ("--statusline", "--explore", "--subagent-model", "--terminal", "--all",
+                               "--auto-cleanup"):
+                    self.assertIn(f"\n{option}: ", output)
+                self.assertIn("Claude Code language: spanish", output)
+                self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.stable.exists())
+
+    def test_each_option_changes_only_its_own_part(self):
+        for option, expected in (
+            ("--statusline", {"settings", "stable", "level"}),
+            ("--explore", {"explore", "stable", "level"}),
+            ("--subagent-model", {"settings", "stable", "level"}),
+            ("--terminal", {"stable", "level"} | (set() if IS_WINDOWS else {"rc"})),
+            ("--auto-cleanup", {"git"}),
+        ):
+            with self.subTest(option=option):
+                self.account = Path(self.home) / f".claude{option}"
+                self.account.mkdir()
+                self.env["CLAUDE_CONFIG_DIR"] = str(self.account)
+                self.stable = self.account / "orquesta"
+                self.settings = self.account / "settings.json"
+                self.explore = self.account / "agents" / "Explore.md"
+                if self.rc.exists():
+                    self.rc.unlink()
+                before = self.snapshot()
+                self.configure(option)
+                self.assertEqual(self.changed_parts(before), expected)
+                if option == "--statusline":
+                    self.assertEqual(list(self.config()), ["statusLine"])
+                if option == "--subagent-model":
+                    self.assertEqual(list(self.config()), ["env"])
+                    self.assertEqual([path.name for path in self.stable.iterdir()], ["estado.json"])
+                if "level" in expected:
+                    self.assertEqual((self.account / "orquesta-levels").read_text(encoding="utf-8"), "default\n")
+
+    def test_no_explore_is_deprecated(self):
+        notice = "Notice: --no-explore is deprecated; Explore is only installed with --explore or --all"
+        for args in (("--no-explore",), ("--all", "--no-explore")):
+            with self.subTest(args=args):
+                self.assertIn(notice, self.configure(*args))
+        self.assertFalse(self.explore.exists())
+        self.assertEqual(self.config()["statusLine"]["command"], self.statusline)
+
     def test_install_dry_run_idempotence_and_version(self):
         before = self.snapshot()
-        output = self.configure("--dry-run", "--auto-cleanup")
+        output = self.configure("--all", "--dry-run", "--auto-cleanup")
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.settings.exists())
         for expected in ("Dry run", "Would apply: Stable copy created", "Would apply: Explore copied",
@@ -65,7 +130,7 @@ class ConfigureTests(OrquestaTestCase):
                          "orquesta.cleanup true"):
             self.assertIn(expected, output)
 
-        output = self.configure()
+        output = self.configure("--all")
         self.assertIn("language: not set", output)
         self.assertIn("/config", output)
         self.assertIn('"language": "spanish"', output)
@@ -107,7 +172,7 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(result.stdout, f"orquesta {version}\n")
         self.assertEqual(self.git("config", "--global", "--get", "orquesta.cleanup", check=False), "")
         first = self.snapshot()
-        self.assertIn("No changes", self.configure())
+        self.assertIn("No changes", self.configure("--all"))
         self.assertEqual(first, self.snapshot())
 
     def test_auto_cleanup_and_legacy_git_config(self):
@@ -120,26 +185,26 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn("No changes", self.configure("--auto-cleanup"))
 
     def test_configure_runs_from_the_stable_copy(self):
-        self.configure("--no-explore")
+        self.configure("--all", "--no-explore")
         self.plugin_root = self.stable
         before = self.snapshot()
-        self.assertIn("Explore copied", self.configure("--dry-run"))
+        self.assertIn("Explore copied", self.configure("--all", "--dry-run"))
         self.assertEqual(self.snapshot(), before)
-        self.assertIn("Explore copied", self.configure())
+        self.assertIn("Explore copied", self.configure("--all"))
         self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
-        self.assertIn("No changes", self.configure())
+        self.assertIn("No changes", self.configure("--all"))
 
     def test_settings_with_bom_are_read_and_backed_up(self):
         original = b'\xef\xbb\xbf{"language":"spanish"}'
         self.settings.write_bytes(original)
-        self.assertIn("Claude Code language: spanish", self.configure("--dry-run"))
+        self.assertIn("Claude Code language: spanish", self.configure("--all", "--dry-run"))
         self.assertEqual(self.settings.read_bytes(), original)
-        self.assertIn("Claude Code language: spanish", self.configure())
+        self.assertIn("Claude Code language: spanish", self.configure("--all"))
         self.assertEqual(self.config()["language"], "spanish")
         self.assertEqual(self.backup.read_bytes(), original)
 
     def test_removing_warns_about_custom_statusline_wrappers(self):
-        self.configure()
+        self.configure("--all")
         for command in (
             'wrapper orquesta-barra --custom',
             f'wrapper "{(self.stable / "bin" / "orquesta").as_posix()}" statusline',
@@ -181,7 +246,7 @@ class ConfigureTests(OrquestaTestCase):
         write_file(self.settings, json.dumps(original, ensure_ascii=False) + "\n")
         before = self.settings.read_bytes()
         write_file(self.explore, "user's Explore\n")
-        output = self.configure()
+        output = self.configure("--all")
         for expected in ("custom status line", "custom Explore", "language: spanish"):
             self.assertIn(expected, output)
         self.assertEqual(self.explore.read_text(encoding="utf-8"), "user's Explore\n")
@@ -189,10 +254,13 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.config(), original)
         self.assertIn("canción", self.settings.read_text(encoding="utf-8"))
         self.assertFalse(self.backup.exists())
-        self.configure()
+        self.configure("--all")
         self.assertEqual(self.settings.read_bytes(), before)
 
-        self.assertIn("Orquesta status line", self.configure("--statusline"))
+        replacement = "settings.json: Orquesta status line, replacing the custom one"
+        self.assertIn(f"Would apply: {replacement}", self.configure("--statusline", "--dry-run"))
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertIn(replacement, self.configure("--statusline"))
         self.assertEqual(self.config()["statusLine"]["command"], self.statusline)
         self.assertEqual(self.backup.read_bytes(), before)
         self.configure("--remove")
@@ -205,7 +273,7 @@ class ConfigureTests(OrquestaTestCase):
 
     def test_existing_subagent_model_is_neither_changed_nor_removed(self):
         write_file(self.settings, json.dumps({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}}))
-        self.assertNotIn("subagents without a model", self.configure())
+        self.assertNotIn("subagents without a model", self.configure("--all"))
         self.assertEqual(self.config()["env"], {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"})
         self.assertNotIn("subagent_model", self.state())
         self.configure("--remove")
@@ -213,14 +281,14 @@ class ConfigureTests(OrquestaTestCase):
 
     def test_subagent_model_is_removed_with_other_env_keys_kept(self):
         write_file(self.settings, json.dumps({"env": {"GREETING": "hola"}}))
-        self.configure()
-        self.assertEqual(self.config()["env"], {"GREETING": "hola", "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"})
+        self.configure("--all")
+        self.assertEqual(self.config()["env"], {"GREETING": "hola","CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"})
         output = self.configure("--remove")
         self.assertIn("settings.json: CLAUDE_CODE_SUBAGENT_MODEL removed", output)
         self.assertEqual(self.config(), {"env": {"GREETING": "hola"}})
 
     def test_edited_subagent_model_survives_remove(self):
-        self.configure()
+        self.configure("--all")
         settings = self.config()
         settings["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] = "haiku"
         write_file(self.settings, json.dumps(settings))
@@ -228,13 +296,13 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.config(), {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"}})
 
     def test_subagent_model_in_the_process_environment_prevents_the_change(self):
-        result = self.run_orquesta("configure", env_extra={"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"})
+        result = self.run_orquesta("configure", "--all", env_extra={"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("env", self.config())
         self.assertNotIn("subagent_model", self.state())
 
     def test_subagent_model_remove_dry_run_changes_nothing(self):
-        self.configure()
+        self.configure("--all")
         before = self.snapshot()
         output = self.configure("--remove", "--dry-run")
         self.assertIn("Would apply: settings.json: CLAUDE_CODE_SUBAGENT_MODEL removed", output)
@@ -242,12 +310,12 @@ class ConfigureTests(OrquestaTestCase):
 
     def test_subagent_model_with_unexpected_env_structure_is_reported(self):
         write_file(self.settings, json.dumps({"env": ["not", "an", "object"]}))
-        output = self.configure()
+        output = self.configure("--all")
         self.assertIn("has an unexpected structure", output)
         self.assertEqual(self.config()["env"], ["not", "an", "object"])
 
     def test_remove_dry_run_then_remove(self):
-        self.configure("--auto-cleanup")
+        self.configure("--all", "--auto-cleanup")
         before = self.snapshot()
         self.assertIn("Would apply: Stable copy removed", self.configure("--remove", "--dry-run"))
         self.assertEqual(self.snapshot(), before)
@@ -260,7 +328,7 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn("No changes", self.configure("--remove"))
 
     def test_skip_explore_and_usage_errors(self):
-        self.configure("--no-explore")
+        self.configure("--all", "--no-explore")
         self.assertFalse(self.explore.exists())
         for args in (("--invalid",), ("--remove", "--statusline")):
             result = self.run_orquesta("configure", *args)
@@ -275,15 +343,15 @@ class ConfigureTests(OrquestaTestCase):
         legacy = f'[ -f "{old}" ] && source "{old}"'
         new = f'[ -f "{script}" ] && . "{script}"'
         write_file(self.rc, original)
-        self.configure()
+        self.configure("--all")
         self.assertEqual(self.rc.read_text(encoding="utf-8"), f"{original}\n{new}\n")
-        self.configure()
+        self.configure("--all")
         self.assertEqual(self.rc.read_text(encoding="utf-8"), f"{original}\n{new}\n")
         write_file(self.rc, f"{original}\n{legacy}\n{new}\n")
         self.configure("--remove")
         self.assertEqual(self.rc.read_text(encoding="utf-8"), original)
         write_file(self.rc, f"{original}\n{legacy}\n")
-        self.configure()
+        self.configure("--all")
         self.assertEqual(self.rc.read_text(encoding="utf-8"), f"{original}\n{legacy}\n")
 
     @skipIf(IS_WINDOWS, "POSIX shell startup files and file symlinks")
@@ -296,7 +364,7 @@ class ConfigureTests(OrquestaTestCase):
         }}))
         write_file(self.rc, '# Old shell\n[ -f "$HOME/claude/orquesta/shell/orquesta.zsh" ] && '
                             'source "$HOME/claude/orquesta/shell/orquesta.zsh"\nexport FOO=1\n')
-        self.configure()
+        self.configure("--all")
         self.assertFalse(self.explore.is_symlink())
         self.assertEqual(self.explore.read_bytes(), self.source_explore.read_bytes())
         self.assertEqual(old_explore.read_text(encoding="utf-8"), "old copy\n")
@@ -313,19 +381,19 @@ class ConfigureTests(OrquestaTestCase):
         line = f'source "{legacy}"\n'
         write_file(self.rc, line)
         self.env["ORQUESTA_ZSHRC"] = str(Path(self.home) / "alias.zshrc")
-        self.configure()
+        self.configure("--all")
         self.assertEqual(self.rc.read_text(encoding="utf-8"), line)
         self.assertFalse(Path(self.env["ORQUESTA_ZSHRC"]).exists())
 
         del self.env["ORQUESTA_SHELL_RC"]
-        self.configure()
+        self.configure("--all")
         rc = Path(self.env.pop("ORQUESTA_ZSHRC"))
         self.assertIn("/orquesta/shell/orquesta.sh", rc.read_text(encoding="utf-8"))
 
         for shell, startup in (("zsh", ".zshrc"), ("bash", ".bash_profile" if sys.platform == "darwin" else ".bashrc")):
             with self.subTest(shell=shell):
                 self.env["SHELL"] = "/bin/" + shell
-                self.configure()
+                self.configure("--all")
                 self.assertIn("/orquesta/shell/orquesta.sh", (Path(self.home) / startup).read_text(encoding="utf-8"))
 
     @skipUnless(IS_WINDOWS, "Windows user PATH registry")
@@ -341,17 +409,17 @@ class ConfigureTests(OrquestaTestCase):
                 return winreg.QueryValueEx(key, "Path")
 
         original = user_path()
-        preview = self.configure("--dry-run")
+        preview = self.configure("--all", "--dry-run")
         self.assertIn("User PATH: add", preview)
         self.assertNotIn("New terminals can run orquesta", preview)
         self.assertNotIn("User PATH: remove", self.configure("--remove", "--dry-run"))
         self.assertEqual(user_path(), original)
-        self.assertIn("New terminals can run orquesta", self.configure())
+        self.assertIn("New terminals can run orquesta", self.configure("--all"))
         self.assertEqual(user_path(), (original[0] + ";" + str(self.stable / "bin"), original[1]))
         self.assertEqual(self.config()["statusLine"]["command"], self.statusline)
         self.assertNotIn("\\", self.config()["statusLine"]["command"])
-        self.assertNotIn("New terminals can run orquesta", self.configure())
-        self.assertNotIn("User PATH: add", self.configure("--dry-run"))
+        self.assertNotIn("New terminals can run orquesta", self.configure("--all"))
+        self.assertNotIn("User PATH: add", self.configure("--all", "--dry-run"))
         self.assertEqual(user_path(), (original[0] + ";" + str(self.stable / "bin"), original[1]))
         self.assertIn("User PATH: remove", self.configure("--remove", "--dry-run"))
         self.assertNotEqual(user_path(), original)

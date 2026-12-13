@@ -44,6 +44,7 @@ class SymbolTests(OrquestaTestCase):
         file = self.repo / "f.ts"
         file.write_text("const old = 1;", encoding="utf-8")
         self.git("remote", "add", "origin", "https://example.invalid/example.git", cwd=self.repo)
+        self.git("config", "orquesta.isolate", "block", cwd=self.repo)
         result = self.invoke("rename", "f.ts:1:7", "--to", "recent", "--apply")
         self.assertIn("linked Git worktree", result.stderr)
         self.assertNotEqual(result.returncode, 0)
