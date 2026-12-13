@@ -110,15 +110,17 @@ is installed. The `baseline` arm gets neither. Live `--e2e` runs are not
 supported on Windows, where `configure` would change your user `PATH`;
 `--offline` works everywhere.
 
-`--max-run-usd` (default 5) caps only the director session, through Claude
-Code's `--max-budget-usd`, so both arms share it. Managed runs are bounded by
-their time budget and counted once the arm ends. Before each pair the runner
-reserves twice `--max-run-usd` plus the largest managed spend of any `workflow`
-arm so far in the campaign (0 at the start). The cap guarantees only this: the
-campaign stops before a pair when the spent total plus that reserve would pass
-`--max-cost-usd`. A pair whose managed runs cost more than any earlier pair's
-can still exceed the cap by that difference. The final line always reports the
-total spent, as a lower bound when a cost was unknown. The campaign also stops when a cost is unknown. `--director-model`
+`--max-run-usd` (default 5) limits each director session through Claude Code's
+`--max-budget-usd`, the same in both arms. Claude Code checks that limit between
+turns, so a session can finish above it. Managed runs are bounded by their time
+budget and counted once the arm ends. Before each pair the runner reserves twice
+`--max-run-usd` plus the largest managed spend of any `workflow` arm so far in
+the campaign (0 at the start), and it stops when the spent total plus that
+reserve would pass `--max-cost-usd`. The cap is an estimate: a director that
+finishes above its limit, or managed runs costlier than any earlier pair's, can
+take the total past it. The campaign also stops when a cost is unknown. Its
+final line reports the total spent, even after an error or an interruption, and
+says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
 

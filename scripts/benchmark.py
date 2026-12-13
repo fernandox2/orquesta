@@ -405,23 +405,28 @@ def run_case(args, case, iteration, collection, campaign=None):
 def run_campaign(args, selected, fixtures, collection, data):
     campaign = {"spent": 0.0, "managed": 0.0, "stop": None, "unknown": False}
     capped = args.e2e and not args.offline
-    for index in range(args.runs):
-        for case_index, name in enumerate(selected):
-            if capped and not campaign["stop"]:
-                reserve = 2 * args.max_run_usd + campaign["managed"]
-                if round(campaign["spent"] + reserve, 6) > args.max_cost_usd:
-                    campaign["stop"] = (f"the next pair reserves {reserve:g} USD, "
-                                        f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
-            if campaign["stop"]:
-                break
-            trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
-            if trial:
-                data["pairs"].append(trial)
-                write_json(args.results, data)
-                print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
-    if capped:
-        spent = f"{'At least ' if campaign['unknown'] else ''}{campaign['spent']:.2f} USD spent"
-        print(f"{spent}. Stopped: {campaign['stop']}" if campaign["stop"] else spent, flush=True)
+    finished = False
+    try:
+        for index in range(args.runs):
+            for case_index, name in enumerate(selected):
+                if capped and not campaign["stop"]:
+                    reserve = 2 * args.max_run_usd + campaign["managed"]
+                    if round(campaign["spent"] + reserve, 6) > args.max_cost_usd:
+                        campaign["stop"] = (f"the next pair reserves {reserve:g} USD, "
+                                            f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
+                if campaign["stop"]:
+                    break
+                trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
+                if trial:
+                    data["pairs"].append(trial)
+                    write_json(args.results, data)
+                    print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
+        finished = True
+    finally:
+        if capped:
+            lower = campaign["unknown"] or not finished
+            spent = f"{'At least ' if lower else ''}{campaign['spent']:.2f} USD spent"
+            print(f"{spent}. Stopped: {campaign['stop']}" if campaign["stop"] else spent, flush=True)
 
 
 def main():

@@ -233,6 +233,21 @@ class EndToEndTests(unittest.TestCase):
     def test_a_cap_below_one_reserve_starts_no_pair(self):
         self.assertEqual(self.campaign([], 3.9), ([], []))
 
+    def test_the_total_is_reported_as_a_lower_bound_after_an_error(self):
+        def case(args, fixture, iteration, collection, campaign):
+            if iteration:
+                raise RuntimeError("configure failed")
+            campaign["spent"] += 3.0
+            return None
+
+        args = Namespace(e2e=True, offline=False, runs=2, max_cost_usd=100, max_run_usd=2.0,
+                         results=self.folder / "results.json")
+        output = io.StringIO()
+        with patch("benchmark.run_case", side_effect=case), contextlib.redirect_stdout(output), \
+                self.assertRaisesRegex(RuntimeError, "configure failed"):
+            run_campaign(args, ["sample"], {"sample": None}, {}, {"version": 1, "pairs": []})
+        self.assertEqual(output.getvalue().splitlines()[-1], "At least 3.00 USD spent")
+
     def test_an_unknown_cost_stops_right_away(self):
         budgets, written = self.campaign([None], 100)
         self.assertEqual((len(budgets), written), (1, []))
