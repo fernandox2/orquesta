@@ -73,12 +73,21 @@ python3 scripts/benchmark.py --e2e --split holdout --max-cost-usd 100 \
   --results dist/claude-e2e.json
 ```
 
+Each arm runs in its own temporary directory, deleted before the next arm
+starts. The `workflow` arm loads a copy of the plugin without its evals.
+
 Each arm starts with an empty `CLAUDE_CONFIG_DIR`. `--config-dir` uses an
-existing one for both arms instead, so it must not have the plugin installed.
-`--max-cost-usd` stops the campaign. It also stops when a cost is unknown.
-`--max-run-usd` (default 5) limits the director session; Claude Code does not
-apply it to managed runs. `--director-model` defaults to `opus` and `--budget`
-to 900 seconds. Commit the plugin, runner and fixtures before a live campaign.
+existing one for both arms instead. The runner refuses it if it has enabled
+plugins, hooks or a status line in `settings.json`, a `CLAUDE.md`, or anything
+in `agents/`, `skills/` or `commands/`.
+
+`--max-run-usd` (default 5) caps only the director session, through Claude
+Code's `--max-budget-usd`. Managed runs are bounded by their time budget and
+counted once the arm ends. The `--max-cost-usd` campaign cap is checked before
+each pair, and again before each arm, so managed runs can push the total past
+it. The campaign also stops when a cost is unknown. `--director-model` defaults
+to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and fixtures
+before a live campaign.
 
 ## Claude Python experiment
 

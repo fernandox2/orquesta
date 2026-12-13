@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -172,17 +173,38 @@ def e2e_env(env, config_dir, data_dir):
     clean = {
         key: value for key, value in env.items()
         if key == "CLAUDE_CODE_OAUTH_TOKEN"
-        or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_")) and key not in ("CLAUDECODE", "ANTHROPIC_MODEL")
+        or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_"))
+        and key not in ("CLAUDECODE", "ANTHROPIC_MODEL", "PWD", "OLDPWD")
     }
     return {**clean, "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
 
 
-def e2e_argv(args, name, budget_usd):
+def config_offenses(config_dir):
+    found = []
+    path = config_dir / "settings.json"
+    if path.exists():
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+            plugins = settings.get("enabledPlugins") or {}
+            found.extend(f"settings.json enabledPlugins.{key}" for key, value in plugins.items() if value is True)
+            found.extend(f"settings.json {key}" for key in ("hooks", "statusLine") if settings.get(key))
+        except (OSError, ValueError, AttributeError):
+            found.append("settings.json (unreadable)")
+    if (config_dir / "CLAUDE.md").exists():
+        found.append("CLAUDE.md")
+    for name in ("agents", "skills", "commands"):
+        folder = config_dir / name
+        if folder.is_dir() and any(folder.iterdir()):
+            found.append(f"{name}/")
+    return found
+
+
+def e2e_argv(args, budget_usd, plugin=None):
     argv = ["claude", "-p", "--output-format", "json", "--model", args.director_model,
             "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--max-budget-usd", f"{budget_usd:.6f}"]
-    if name == "workflow":
-        argv.extend(["--plugin-dir", str(ROOT / "plugin")])
+    if plugin:
+        argv.extend(["--plugin-dir", str(plugin)])
     return argv
 
 
@@ -234,10 +256,10 @@ def select_tree(project, env, base, save_patch):
     return chosen, label, *captured[chosen]
 
 
-def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd):
+def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin=None):
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(
-        e2e_argv(args, name, budget_usd), project, prompt, args.budget + 15, env,
+        e2e_argv(args, budget_usd, plugin), project, prompt, args.budget + 15, env,
     )
     seconds = round(time.monotonic() - start, 3)
     if stderr.strip():
@@ -245,7 +267,8 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd):
     result = json_object(stdout)
     if not result:
         print(f"{case.name} {name}: no director result (exit {exit_code})", file=sys.stderr)
-    attempts, managed = managed_usage(args.launcher, project, env)
+    launcher = plugin / "bin" / Path(args.launcher).name if plugin else args.launcher
+    attempts, managed = managed_usage(launcher, project, env)
     tree, label, evidence, changed = select_tree(project, env, base, args.save_patches)
     grade = judge(case, tree, env, args.budget) if changed else {"status": "skipped"}
     completed = bool(exit_code == 0 and result.get("subtype") == "success" and not result.get("is_error")
@@ -292,47 +315,56 @@ def run_case(args, case, iteration, collection, campaign=None):
         provider_name = collection.get("provider")
         settings = collection.get("settings")
         for name in arms:
-            project = root / name
-            base = init_project(case, project, env)
-            if expected_base is not None and base != expected_base:
-                raise RuntimeError("Every arm must start at the same revision")
-            expected_base = base
-            if args.offline:
-                original = judge(case, project, env, args.budget)
-                if original["status"] != "fail":
-                    raise RuntimeError(f"{case.name}: expected the grader to reject the base, got {original['status']}")
-                continue
-            if e2e:
-                remaining = round(args.max_cost_usd - campaign["spent"], 6)
-                if remaining <= 0:
-                    campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached during {case.name}"
-                    return None
-                config_dir = args.config_dir
-                if config_dir is None:
-                    config_dir = root / f"config-{name}"
-                    config_dir.mkdir()
-                arm_env = e2e_env(env, config_dir, root / f"measurements-{name}")
-                measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
-                                          min(args.max_run_usd, remaining))
-                results[name] = measurement
-                if measurement["usd"] is None:
-                    campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
+            own_root = tempfile.TemporaryDirectory(prefix="orquesta-arm-") if e2e else contextlib.nullcontext(root)
+            with own_root as arm_folder:
+                arm_root = Path(arm_folder).resolve() if e2e else root
+                project = arm_root / name
+                base = init_project(case, project, env)
+                if expected_base is not None and base != expected_base:
+                    raise RuntimeError("Every arm must start at the same revision")
+                expected_base = base
+                if args.offline:
+                    original = judge(case, project, env, args.budget)
+                    if original["status"] != "fail":
+                        raise RuntimeError(
+                            f"{case.name}: expected the grader to reject the base, got {original['status']}")
+                    continue
+                if e2e:
+                    remaining = round(args.max_cost_usd - campaign["spent"], 6)
+                    if remaining <= 0:
+                        campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached during {case.name}"
+                        return None
+                    config_dir = args.config_dir
+                    if config_dir is None:
+                        config_dir = arm_root / f"config-{name}"
+                        config_dir.mkdir()
+                    plugin = None
+                    if name == "workflow":
+                        plugin = arm_root / "plugin"
+                        shutil.copytree(ROOT / "plugin", plugin,
+                                        ignore=shutil.ignore_patterns("evals", "__pycache__"))
+                    arm_env = e2e_env(env, config_dir, arm_root / f"measurements-{name}")
+                    measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
+                                              min(args.max_run_usd, remaining), plugin)
+                    results[name] = measurement
+                    if measurement["usd"] is None:
+                        campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
+                    else:
+                        campaign["spent"] += measurement["usd"]
                 else:
-                    campaign["spent"] += measurement["usd"]
-            else:
-                if settings:
-                    models = " ".join(settings[role]["model"] for role in ("implement", "review"))
-                    git(env, project, "config", "orquesta.claudeModels", models)
-                arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
-                provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
-                if provider is not None and provider_name not in (None, provider):
-                    raise RuntimeError("Every arm must use the same provider")
-                provider_name = provider or provider_name
-                results[name] = measurement
-            print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
-                  f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
-            if e2e and campaign["stop"] and len(results) < len(arms):
-                return None
+                    if settings:
+                        models = " ".join(settings[role]["model"] for role in ("implement", "review"))
+                        git(env, project, "config", "orquesta.claudeModels", models)
+                    arm_env = {**env, "ORQUESTA_DATA": str(root / f"measurements-{name}"), "ORQUESTA_BENCHMARK": "1"}
+                    provider, measurement = run_arm(args, project, arm_env, base, case, task, name, settings)
+                    if provider is not None and provider_name not in (None, provider):
+                        raise RuntimeError("Every arm must use the same provider")
+                    provider_name = provider or provider_name
+                    results[name] = measurement
+                print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
+                      f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
+                if e2e and campaign["stop"] and len(results) < len(arms):
+                    return None
         if args.offline:
             if (case / "solution").is_dir():
                 validate_solution(case, env, args.budget)
@@ -413,6 +445,9 @@ def main():
             parser.error("live --e2e runs need a positive --max-cost-usd and --max-run-usd")
         if args.config_dir is None and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
             parser.error("run `claude setup-token` and export CLAUDE_CODE_OAUTH_TOKEN, or pass --config-dir")
+        offenses = config_offenses(args.config_dir) if args.config_dir else []
+        if offenses:
+            parser.error(f"--config-dir must have nothing of your own, found: {', '.join(offenses)}")
     collection = {}
     if args.variant and not args.offline:
         if args.launcher.parent != ROOT / "plugin" / "bin":

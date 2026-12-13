@@ -14,8 +14,8 @@ from support import ROOT
 
 sys.path.insert(0, str(Path(ROOT) / "scripts"))
 from benchmark import (
-    attempts_for, e2e_argv, e2e_env, git, init_project, run_arm, run_campaign, run_e2e_arm, select_tree,
-    validate_solution,
+    attempts_for, config_offenses, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
+    select_tree, validate_solution,
 )
 
 GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
@@ -88,9 +88,9 @@ class EndToEndTests(unittest.TestCase):
 
     def test_both_arms_share_flags_and_only_workflow_loads_the_plugin(self):
         args = Namespace(director_model="opus")
-        baseline = e2e_argv(args, "baseline", 2.5)
-        workflow = e2e_argv(args, "workflow", 2.5)
-        self.assertEqual(workflow, baseline + ["--plugin-dir", str(Path(ROOT).resolve() / "plugin")])
+        baseline = e2e_argv(args, 2.5)
+        workflow = e2e_argv(args, 2.5, Path("copy"))
+        self.assertEqual(workflow, baseline + ["--plugin-dir", "copy"])
         self.assertEqual(baseline, [
             "claude", "-p", "--output-format", "json", "--model", "opus", "--permission-mode", "bypassPermissions",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--max-budget-usd", "2.500000",
@@ -100,6 +100,7 @@ class EndToEndTests(unittest.TestCase):
         env = e2e_env({
             "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
             "ANTHROPIC_MODEL": "other", "ORQUESTA_MANAGED": "1", "ORQUESTA_DATOS": "old", "CLAUDE_CONFIG_DIR": "mine",
+            "PWD": "repo", "OLDPWD": "repo",
         }, "config", "data")
         self.assertEqual(env, {
             "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CONFIG_DIR": "config",
@@ -168,7 +169,7 @@ class EndToEndTests(unittest.TestCase):
         case = make_case(self.folder)
         budgets = []
 
-        def arm(args, project, env, base, case, prompt, name, budget_usd):
+        def arm(args, project, env, base, case, prompt, name, budget_usd, plugin):
             budgets.append(budget_usd)
             return {"usd": costs[len(budgets) - 1], "status": "completed", "tokens": 1, "seconds": 1,
                     "grader": {"status": "pass"}}
@@ -192,6 +193,90 @@ class EndToEndTests(unittest.TestCase):
     def test_an_unknown_cost_in_the_last_arm_keeps_the_pair(self):
         budgets, written = self.campaign([1.0, None], 100)
         self.assertEqual((len(budgets), len(written)), (2, 1))
+
+    def test_each_arm_is_isolated_from_the_other_and_from_the_checkout(self):
+        case = make_case(self.folder)
+        repository = Path(ROOT).resolve()
+        arms, launchers = [], []
+
+        def director(argv, project, prompt, timeout, env):
+            if arms:
+                self.assertFalse(arms[-1]["root"].exists())
+                self.assertNotIn(arms[-1]["root"], project.parents)
+            self.assertNotIn("PWD", env)
+            self.assertNotIn("OLDPWD", env)
+            plugin = None
+            if "--plugin-dir" in argv:
+                plugin = Path(argv[argv.index("--plugin-dir") + 1])
+                self.assertNotIn(repository, plugin.parents)
+                self.assertIn(project.parent, plugin.parents)
+                self.assertTrue((plugin / "bin" / "orquesta").is_file())
+                self.assertFalse((plugin / "evals").exists())
+                self.assertEqual(list(plugin.rglob("__pycache__")), [])
+            (project / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
+            arms.append({"root": project.parent, "plugin": plugin, "name": project.name})
+            return 0, json.dumps({"subtype": "success", "total_cost_usd": 1}), ""
+
+        def usage(launcher, project, env):
+            launchers.append(launcher)
+            return [], {"attempts": 0, "usd": 0, "tokens": 0, "retries": 0}
+
+        args = Namespace(e2e=True, offline=False, variant=None, runs=1, split="calibration", budget=60, retries=0,
+                         max_cost_usd=10, max_run_usd=2.0, config_dir=None, director_model="opus", save_patches=True,
+                         launcher=repository / "plugin" / "bin" / "orquesta", results=self.folder / "results.json")
+        data = {"version": 1, "pairs": []}
+        with patch.dict(os.environ, {"PWD": str(repository), "OLDPWD": str(repository)}), \
+                patch("benchmark.process_output", side_effect=director), \
+                patch("benchmark.managed_usage", side_effect=usage), contextlib.redirect_stdout(io.StringIO()):
+            run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
+        self.assertEqual([arm["name"] for arm in arms], ["baseline", "workflow"])
+        self.assertIsNone(arms[0]["plugin"])
+        self.assertEqual(launchers, [args.launcher, arms[1]["plugin"] / "bin" / "orquesta"])
+        self.assertFalse(arms[1]["root"].exists())
+        pair, = data["pairs"]
+        for name in ("baseline", "workflow"):
+            self.assertEqual(pair[name]["grader"]["status"], "pass")
+            self.assertIn("+VALUE = 2", pair[name]["change"]["patch"])
+
+    def rejection(self, config_dir):
+        argv = ["benchmark.py", "--e2e", "--config-dir", str(config_dir), "--max-cost-usd", "1",
+                "--results", str(self.folder / "results.json")]
+        errors = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            main()
+        return errors.getvalue()
+
+    def test_a_config_dir_with_user_content_is_rejected(self):
+        settings = {
+            "enabledPlugins.mine@market": {"enabledPlugins": {"mine@market": True, "off@market": False}},
+            "hooks": {"hooks": {"Stop": []}},
+            "statusLine": {"statusLine": {"type": "command", "command": "status"}},
+        }
+        for index, (item, content) in enumerate(settings.items()):
+            config_dir = self.folder / f"settings-{index}"
+            config_dir.mkdir()
+            (config_dir / "settings.json").write_text(json.dumps(content), encoding="utf-8")
+            message = self.rejection(config_dir)
+            self.assertIn(f"settings.json {item}", message)
+            self.assertNotIn("off@market", message)
+        for item in ("CLAUDE.md", "agents/", "skills/", "commands/"):
+            config_dir = self.folder / item.strip("/")
+            path = config_dir / item / "mine.md" if item.endswith("/") else config_dir / item
+            path.parent.mkdir(parents=True)
+            path.write_text("mine", encoding="utf-8")
+            self.assertIn(item, self.rejection(config_dir))
+
+    def test_every_offending_item_is_named_and_an_unused_config_dir_is_clean(self):
+        config_dir = self.folder / "config"
+        (config_dir / "agents").mkdir(parents=True)
+        (config_dir / "settings.json").write_text(json.dumps(
+            {"enabledPlugins": {"mine@market": False}, "hooks": {}, "statusLine": None},
+        ), encoding="utf-8")
+        self.assertEqual(config_offenses(config_dir), [])
+        (config_dir / "CLAUDE.md").write_text("mine", encoding="utf-8")
+        (config_dir / "settings.json").write_text("{", encoding="utf-8")
+        message = self.rejection(config_dir)
+        self.assertIn("settings.json (unreadable), CLAUDE.md", message)
 
     def test_a_good_solution_passes_offline_validation(self):
         validate_solution(make_case(self.folder, "VALUE = 2\n"), GIT_ENV, 60)
