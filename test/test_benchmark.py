@@ -100,12 +100,39 @@ class EndToEndTests(unittest.TestCase):
         env = e2e_env({
             "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
             "ANTHROPIC_MODEL": "other", "ORQUESTA_MANAGED": "1", "ORQUESTA_DATOS": "old", "CLAUDE_CONFIG_DIR": "mine",
-            "PWD": "repo", "OLDPWD": "repo",
-        }, "config", "data")
+            "PWD": "repo", "OLDPWD": "repo", "HOME": "mine", "ZDOTDIR": "mine", "BASH_ENV": "mine", "ENV": "mine",
+        }, "config", "data", "home")
         self.assertEqual(env, {
             "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CONFIG_DIR": "config",
-            "ORQUESTA_DATA": "data", "ORQUESTA_BENCHMARK": "1",
+            "ORQUESTA_DATA": "data", "ORQUESTA_BENCHMARK": "1", "HOME": "home",
         })
+
+    def installation(self, folder, name="orquesta"):
+        folder.mkdir(parents=True)
+        launcher = folder / name
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        return folder
+
+    def test_path_drops_installed_launchers_and_starts_with_the_plugin_copy(self):
+        installed = self.installation(self.folder / "installed")
+        windows = self.installation(self.folder / "windows", "orquesta.cmd")
+        clean = self.folder / "clean"
+        clean.mkdir()
+        path = os.pathsep.join(map(str, (installed, clean, windows)))
+        baseline = e2e_env({"PATH": path}, "config", "data", "home")
+        workflow = e2e_env({"PATH": path}, "config", "data", "home", Path("copy"))
+        self.assertEqual(baseline["PATH"], str(clean))
+        self.assertEqual(workflow["PATH"].split(os.pathsep), [str(Path("copy") / "bin"), str(clean)])
+
+    def test_a_wrong_launcher_resolution_stops_before_the_director(self):
+        installed = self.installation(
+            self.folder / "installed", "orquesta.cmd" if os.name == "nt" else "orquesta")
+        args = Namespace(director_model="opus")
+        for path, plugin in ((installed, None), (installed, self.folder / "copy"), (self.folder, self.folder / "copy")):
+            with patch("benchmark.process_output") as director, self.assertRaisesRegex(RuntimeError, "orquesta"):
+                run_e2e_arm(args, self.folder, {"PATH": str(path)}, "base", Path("case"), "Fix", "arm", 5, plugin)
+            director.assert_not_called()
 
     def run_one(self, attempts, cost=1.0):
         case = make_case(self.folder)
@@ -129,7 +156,8 @@ class EndToEndTests(unittest.TestCase):
 
         args = Namespace(director_model="opus", budget=60, launcher="orquesta", save_patches=False)
         with patch("benchmark.process_output", side_effect=director), patch("benchmark.subprocess.run", run):
-            return run_e2e_arm(args, project, GIT_ENV, base, case, "Set VALUE to 2", "workflow", 5)
+            env = e2e_env(GIT_ENV, "config", "data", self.folder)
+            return run_e2e_arm(args, project, env, base, case, "Set VALUE to 2", "baseline", 5)
 
     def test_usd_and_tokens_exclude_the_director_attempts(self):
         measured = self.run_one([attempt("session", 50), attempt("implement", 0.25), attempt("retry", 0.5)])
@@ -181,10 +209,13 @@ class EndToEndTests(unittest.TestCase):
             run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
         return budgets, data["pairs"]
 
-    def test_the_cap_bounds_each_arm_and_stops_the_campaign(self):
-        budgets, written = self.campaign([1.5, 1.0, 0.5, 9.0], 3.0)
-        self.assertEqual(budgets, [2.0, 1.5, 0.5])
-        self.assertEqual(len(written), 1)
+    def test_both_arms_get_the_full_budget_and_the_cap_stops_before_a_pair(self):
+        budgets, written = self.campaign([1.5, 1.0, 0.5, 9.0], 6.5)
+        self.assertEqual(budgets, [2.0, 2.0, 2.0, 2.0])
+        self.assertEqual(len(written), 2)
+
+    def test_a_cap_below_one_reserve_starts_no_pair(self):
+        self.assertEqual(self.campaign([], 3.9), ([], []))
 
     def test_an_unknown_cost_stops_right_away(self):
         budgets, written = self.campaign([None], 100)
@@ -205,6 +236,10 @@ class EndToEndTests(unittest.TestCase):
                 self.assertNotIn(arms[-1]["root"], project.parents)
             self.assertNotIn("PWD", env)
             self.assertNotIn("OLDPWD", env)
+            for key in ("ZDOTDIR", "BASH_ENV", "ENV"):
+                self.assertNotIn(key, env)
+            home = Path(env["HOME"])
+            self.assertEqual((home.parent, list(home.iterdir())), (project.parent, []))
             plugin = None
             if "--plugin-dir" in argv:
                 plugin = Path(argv[argv.index("--plugin-dir") + 1])
@@ -213,6 +248,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertTrue((plugin / "bin" / "orquesta").is_file())
                 self.assertFalse((plugin / "evals").exists())
                 self.assertEqual(list(plugin.rglob("__pycache__")), [])
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(plugin / "bin"))
             (project / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
             arms.append({"root": project.parent, "plugin": plugin, "name": project.name})
             return 0, json.dumps({"subtype": "success", "total_cost_usd": 1}), ""
@@ -225,7 +261,8 @@ class EndToEndTests(unittest.TestCase):
                          max_cost_usd=10, max_run_usd=2.0, config_dir=None, director_model="opus", save_patches=True,
                          launcher=repository / "plugin" / "bin" / "orquesta", results=self.folder / "results.json")
         data = {"version": 1, "pairs": []}
-        with patch.dict(os.environ, {"PWD": str(repository), "OLDPWD": str(repository)}), \
+        outer = {key: str(repository) for key in ("PWD", "OLDPWD", "ZDOTDIR", "BASH_ENV", "ENV")}
+        with patch.dict(os.environ, outer), \
                 patch("benchmark.process_output", side_effect=director), \
                 patch("benchmark.managed_usage", side_effect=usage), contextlib.redirect_stdout(io.StringIO()):
             run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
@@ -234,6 +271,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(launchers, [args.launcher, arms[1]["plugin"] / "bin" / "orquesta"])
         self.assertFalse(arms[1]["root"].exists())
         pair, = data["pairs"]
+        self.assertIsNone(pair["baseline"]["orquesta_launcher"])
+        self.assertEqual(Path(pair["workflow"]["orquesta_launcher"]).parent, arms[1]["plugin"] / "bin")
         for name in ("baseline", "workflow"):
             self.assertEqual(pair[name]["grader"]["status"], "pass")
             self.assertIn("+VALUE = 2", pair[name]["change"]["patch"])

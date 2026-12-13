@@ -169,14 +169,22 @@ def run_arm(args, project, env, base, case, task, name, settings):
     }
 
 
-def e2e_env(env, config_dir, data_dir):
+def e2e_env(env, config_dir, data_dir, home, plugin=None):
     clean = {
         key: value for key, value in env.items()
         if key == "CLAUDE_CODE_OAUTH_TOKEN"
         or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_"))
-        and key not in ("CLAUDECODE", "ANTHROPIC_MODEL", "PWD", "OLDPWD")
+        and key not in ("CLAUDECODE", "ANTHROPIC_MODEL", "PWD", "OLDPWD", "ZDOTDIR", "BASH_ENV", "ENV")
     }
-    return {**clean, "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
+    path = [
+        folder for folder in env.get("PATH", os.defpath).split(os.pathsep)
+        if not any(os.path.isfile(launcher) and os.access(launcher, os.X_OK)
+                   for launcher in (os.path.join(folder, name) for name in ("orquesta", "orquesta.cmd")))
+    ]
+    if plugin:
+        path.insert(0, str(plugin / "bin"))
+    return {**clean, "PATH": os.pathsep.join(path), "HOME": str(home), "CLAUDE_CONFIG_DIR": str(config_dir),
+            "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
 
 
 def config_offenses(config_dir):
@@ -257,6 +265,10 @@ def select_tree(project, env, base, save_patch):
 
 
 def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin=None):
+    resolved = shutil.which("orquesta", path=env["PATH"])
+    expected = str(plugin / "bin" / ("orquesta.cmd" if os.name == "nt" else "orquesta")) if plugin else None
+    if os.path.normcase(resolved or "") != os.path.normcase(expected or ""):
+        raise RuntimeError(f"{case.name} {name}: expected orquesta to resolve to {expected}, got {resolved}")
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(
         e2e_argv(args, budget_usd, plugin), project, prompt, args.budget + 15, env,
@@ -288,7 +300,7 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
         "tokens": None if tokens is None or managed["tokens"] is None else tokens + managed["tokens"],
         "seconds": seconds, "attempts": attempts or [], "retries": managed["retries"] or 0,
         "status": status, "exit_code": exit_code, "within_budget": seconds <= args.budget,
-        "grader": grade, "change": evidence, "tree": label,
+        "grader": grade, "change": evidence, "tree": label, "orquesta_launcher": resolved,
         "director": {
             "cost_usd": cost, "turns": result.get("num_turns"), "duration_ms": result.get("duration_ms"),
             "is_error": result.get("is_error"), "subtype": result.get("subtype"), "models": result.get("modelUsage"),
@@ -330,10 +342,6 @@ def run_case(args, case, iteration, collection, campaign=None):
                             f"{case.name}: expected the grader to reject the base, got {original['status']}")
                     continue
                 if e2e:
-                    remaining = round(args.max_cost_usd - campaign["spent"], 6)
-                    if remaining <= 0:
-                        campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached during {case.name}"
-                        return None
                     config_dir = args.config_dir
                     if config_dir is None:
                         config_dir = arm_root / f"config-{name}"
@@ -343,9 +351,13 @@ def run_case(args, case, iteration, collection, campaign=None):
                         plugin = arm_root / "plugin"
                         shutil.copytree(ROOT / "plugin", plugin,
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))
-                    arm_env = e2e_env(env, config_dir, arm_root / f"measurements-{name}")
+                    home = arm_root / f"home-{name}"
+                    home.mkdir()
+                    arm_env = e2e_env(env, config_dir, arm_root / f"measurements-{name}", home, plugin)
+                    if shutil.which("claude", path=env.get("PATH")) and not shutil.which("claude", path=arm_env["PATH"]):
+                        raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
                     measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
-                                              min(args.max_run_usd, remaining), plugin)
+                                              args.max_run_usd, plugin)
                     results[name] = measurement
                     if measurement["usd"] is None:
                         campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
@@ -390,8 +402,10 @@ def run_campaign(args, selected, fixtures, collection, data):
     capped = args.e2e and not args.offline
     for index in range(args.runs):
         for case_index, name in enumerate(selected):
-            if capped and not campaign["stop"] and campaign["spent"] >= args.max_cost_usd:
-                campaign["stop"] = f"campaign cap of {args.max_cost_usd:g} USD reached"
+            if capped and not campaign["stop"] and (
+                    round(campaign["spent"] + 2 * args.max_run_usd, 6) > args.max_cost_usd):
+                campaign["stop"] = (f"the next pair reserves {2 * args.max_run_usd:g} USD, "
+                                    f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
             if campaign["stop"]:
                 break
             trial = run_case(args, fixtures[name], index + case_index, collection, campaign)

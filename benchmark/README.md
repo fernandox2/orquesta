@@ -91,6 +91,11 @@ solution, and that the solution passes the project's own checks.
 Each arm runs in its own temporary directory, deleted before the next arm
 starts. The `workflow` arm loads a copy of the plugin without its evals.
 
+Each arm runs with an empty `HOME` and a `PATH` without other Orquesta
+installations, so your shell startup files cannot swap the code under test. The
+`workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner stops if
+removing those directories would also hide `claude`.
+
 Each arm starts with an empty `CLAUDE_CONFIG_DIR`. `--config-dir` uses an
 existing one for both arms instead. The runner refuses it if it has enabled
 plugins, hooks or a status line in `settings.json`, a `CLAUDE.md`, or anything
@@ -98,9 +103,11 @@ in `agents/`, `skills/` or `commands/`.
 
 `--max-run-usd` (default 5) caps only the director session, through Claude
 Code's `--max-budget-usd`. Managed runs are bounded by their time budget and
-counted once the arm ends. The `--max-cost-usd` campaign cap is checked before
-each pair, and again before each arm, so managed runs can push the total past
-it. The campaign also stops when a cost is unknown. `--director-model` defaults
+counted once the arm ends. Each pair reserves twice `--max-run-usd` so that both
+arms share the same `--max-budget-usd`: the campaign stops before a pair when the
+spent total plus that reserve would pass `--max-cost-usd`. Managed runs are
+outside the reserve, so they can push the total past the cap. The campaign also
+stops when a cost is unknown. `--director-model` defaults
 to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and fixtures
 before a live campaign.
 
