@@ -169,7 +169,8 @@ Freeze the chosen variant before running `--split holdout` without `--case`.
 This exercises the five reserved Python cases. Use a new results file for each
 campaign and commit the runner, launcher and fixtures ahead of each run.
 `orquesta benchmark <file> --json` reports the direct and full-workflow
-comparisons. `--release-check` applies the existing release gate.
+comparisons. These are managed pairs, so `--release-check` fails on them: release
+evidence comes from an [end-to-end campaign](#end-to-end-trials).
 
 The version 1 format accepts earlier pairs and adds `variant` to matched
 comparisons. New attempts include requested and observed models, configured and
@@ -211,8 +212,10 @@ groups so repeated trials of one task do not substitute for different workloads.
 A group qualifies on held-out cases when the candidate has no more escaped
 defects than direct, the 5th percentile of the acceptance rate difference is at
 least -5 points, and the lower bound of the USD savings interval is positive.
-This needs at least five distinct cases and `usd` on every run. Token and time
-intervals are informative.
+This needs at least five distinct cases and `usd` on every run. Claude runs
+record it from the cost of each attempt. Codex runs do not record cost yet, so
+Codex groups cannot qualify or enable adaptive routing with `--certify` until
+they do. Token and time intervals are informative.
 
 The release check uses only `e2e` pairs, and groups never mix modes. It also
 requires 24 distinct held-out cases, at least four in each stratum, and a median candidate-to-direct cost ratio of at most 1.10 in

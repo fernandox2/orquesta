@@ -70,6 +70,23 @@ class BenchmarkTests(unittest.TestCase):
         argv, = calls
         return argv
 
+    def managed_usd(self, attempts):
+        args = Namespace(launcher=Path("orquesta"), budget=60, retries=0, save_patches=False, variant=None)
+        with patch("benchmark.process_output", return_value=(0, "{}", "")), \
+                patch("benchmark.attempts_for", return_value=("claude", {"attempts": attempts} if attempts is not None else {})), \
+                patch("benchmark.export_attempts", return_value=[]), \
+                patch("benchmark.capture_change", return_value=({}, False)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _, measured = run_arm(args, Path.cwd(), {}, "base", Path("case"),
+                                  {"kind": "logic", "brief": "Fix it"}, "workflow", None)
+        return measured["usd"]
+
+    def test_managed_arms_record_the_usd_of_their_attempts(self):
+        self.assertEqual(self.managed_usd([{"api_usd": 0.25}, {"api_usd": 0.5}]), 0.75)
+        self.assertEqual(self.managed_usd([]), 0)
+        self.assertIsNone(self.managed_usd([{"api_usd": 0.25}, {"api_usd": None}]))
+        self.assertIsNone(self.managed_usd(None))
+
     def test_workflow_arm_is_the_full_review_control_only_in_a_variant_experiment(self):
         argv = self.arm_argv("workflow", "compact")
         self.assertEqual(argv[argv.index("--variant"):], ["--variant", "full"])

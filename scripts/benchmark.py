@@ -162,6 +162,7 @@ def run_arm(args, project, env, base, case, task, name, settings):
         print(f"{case.name} {name}: {error or 'no task result'} (exit {exit_code})", file=sys.stderr)
     provider, row = attempts_for(launcher, project, env, run.get("task"))
     attempts = export_attempts(row.get("attempts", []))
+    spent = [attempt.get("api_usd") for attempt in row.get("attempts", [])]
     evidence, changed = capture_change(project, env, base, args.save_patches)
     passes = run.get("status") == "accepted" and exit_code == 0 and seconds <= args.budget
     grade = judge(case, project, env, args.budget) if changed else {"status": "skipped"}
@@ -171,6 +172,7 @@ def run_arm(args, project, env, base, case, task, name, settings):
         "accepted": bool(passes and grade["status"] == "pass"),
         "first_pass": bool(row.get("first_pass")), "escaped_defects": int(passes and grade["status"] == "fail"),
         "tokens": total_tokens(row) if attempts else (0 if row else None),
+        "usd": None if not row or None in spent else round(sum(spent), 6),
         "seconds": seconds, "attempts": attempts, "retries": sum(item["stage"] == "retry" for item in attempts),
         "status": run.get("status") or ("timeout" if exit_code == 124 else "failed"), "exit_code": exit_code,
         "within_budget": seconds <= args.budget, "grader": grade, "change": evidence,
