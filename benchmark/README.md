@@ -8,6 +8,11 @@ grader counts as an escaped defect.
 
 ## Claude 3.0.0 release measurement
 
+This was a managed-run comparison. Both arms ran `orquesta run` with the task
+kind supplied, the direct arm with `--baseline`, and neither measured the
+director session that classifies and delegates in real use. The
+[end-to-end trials](#end-to-end-trials) measure that session too.
+
 The final candidate campaign at `82576c5` ran each of the five held-out Python tasks once per arm with Claude Code 2.1.346, a 100-second budget and one retry available. The direct CLI selected Opus 5.5. Orquesta used Sonnet 5.5 for implementation and an independent Opus 5.5 review. This compares the two default configurations. The earlier compact-review experiment pinned the same implementer across all arms. [Release evidence](https://github.com/fernandox2/orquesta/releases/tag/orquesta--v3.0.0-rc.7) · [Model-matched experiment](claude-python.md#reserved-cases)
 
 | Outcome | Direct CLI | Orquesta | Observed savings (paired 95% interval) |
@@ -66,12 +71,22 @@ Live trials consume provider quota. Keep separate results files for Claude and C
 alone (`baseline`) and to Claude Code with this checkout's plugin (`workflow`).
 The measured `usd` and `tokens` add the director session and every managed run.
 
+Run `claude setup-token` once in a terminal and save the token in a file
+outside the repository, readable only by you. Then run the campaign:
+
 ```sh
-claude setup-token
-export CLAUDE_CODE_OAUTH_TOKEN=<token>
-python3 scripts/benchmark.py --e2e --split holdout --max-cost-usd 100 \
+export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.config/orquesta/bench-token)"
+python3 scripts/benchmark.py --e2e --split holdout --runs 3 --max-cost-usd 100 \
   --results dist/claude-e2e.json
+plugin/bin/orquesta benchmark dist/claude-e2e.json --release-check
 ```
+
+The held-out corpus has 25 cases in Python, TypeScript and Go, in four strata:
+tiny edits, single functions, changes across at least three files, and bug
+fixes whose obvious repair misses a stated edge case. Each case states its
+request as a developer would, without a task kind, and ships a reference
+solution. `--offline` checks that every grader rejects the base and accepts the
+solution, and that the solution passes the project's own checks.
 
 Each arm runs in its own temporary directory, deleted before the next arm
 starts. The `workflow` arm loads a copy of the plugin without its evals.
@@ -88,6 +103,13 @@ each pair, and again before each arm, so managed runs can push the total past
 it. The campaign also stops when a cost is unknown. `--director-model` defaults
 to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and fixtures
 before a live campaign.
+
+Use the empty configuration with `CLAUDE_CODE_OAUTH_TOKEN` for release
+evidence. With `--config-dir`, both arms share the directory where Claude Code
+saves conversations, so the second arm could read the first one's session. The
+arms run with `bypassPermissions` and are not sandboxed: separate directories,
+the plugin copy and the cleared `PWD` keep the answers out of their way, but an
+agent that searched the whole disk could still find this repository.
 
 ## Claude Python experiment
 

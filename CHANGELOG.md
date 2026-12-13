@@ -2,6 +2,13 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.1 · 2026-12-13
+
+- **End-to-end benchmark.** `scripts/benchmark.py --e2e` gives the same request to Claude Code with and without the plugin. Each arm runs in a clean configuration and its own directory. Its cost adds the director session to every managed run, a hidden test grades the changed tree, and `--max-cost-usd` caps the campaign. [Protocol](benchmark/README.md#end-to-end-trials)
+- **Release criteria.** Cost in USD per accepted change replaces tokens as the primary metric. A release needs end-to-end results on 24 held-out cases with at least four per stratum, no more escaped defects than direct, an acceptance difference within 5 points, a positive lower bound on USD savings, and a median cost ratio of at most 1.10 in every stratum. `orquesta benchmark` lists why a group does not qualify.
+- **Held-out corpus.** 25 cases in Python, TypeScript and Go: tiny edits, single functions, multi-file changes and bug fixes with edge traps. Offline validation checks that each grader rejects the base and accepts a reference solution.
+- The 3.0.0 measurement is now labeled a managed-run comparison: both arms ran inside Orquesta, and the director session was not measured.
+
 ## 3.0.0 · 2026-12-13
 
 Stable release for Claude Code, promoted from 3.0.0-rc.7. The same source tag includes the Codex 0.5.0 local preview.
