@@ -37,6 +37,14 @@ def init_project(case, destination, env):
     return git(env, destination, "rev-parse", "HEAD")
 
 
+def add_origin(project, env):
+    origin = project.parent / "origin.git"
+    git(env, project.parent, "init", "--quiet", "--bare", str(origin))
+    git(env, project, "remote", "add", "origin", str(origin))
+    git(env, project, "push", "--quiet", "--set-upstream", "origin", "HEAD")
+    git(env, project, "remote", "set-head", "origin", "--auto")
+
+
 def judge(case, project, env, timeout):
     # The grader is copied into a fresh checkout after the arm finishes.
     with tempfile.TemporaryDirectory(prefix="orquesta-grader-") as folder:
@@ -327,10 +335,10 @@ def run_case(args, case, iteration, collection, campaign=None):
         provider_name = collection.get("provider")
         settings = collection.get("settings")
         for name in arms:
-            own_root = tempfile.TemporaryDirectory(prefix="orquesta-arm-") if e2e else contextlib.nullcontext(root)
+            own_root = tempfile.TemporaryDirectory(prefix="repo-") if e2e else contextlib.nullcontext(root)
             with own_root as arm_folder:
                 arm_root = Path(arm_folder).resolve() if e2e else root
-                project = arm_root / name
+                project = arm_root / ("project" if e2e else name)
                 base = init_project(case, project, env)
                 if expected_base is not None and base != expected_base:
                     raise RuntimeError("Every arm must start at the same revision")
@@ -342,18 +350,19 @@ def run_case(args, case, iteration, collection, campaign=None):
                             f"{case.name}: expected the grader to reject the base, got {original['status']}")
                     continue
                 if e2e:
+                    add_origin(project, env)
                     config_dir = args.config_dir
                     if config_dir is None:
-                        config_dir = arm_root / f"config-{name}"
+                        config_dir = arm_root / "config"
                         config_dir.mkdir()
                     plugin = None
                     if name == "workflow":
                         plugin = arm_root / "plugin"
                         shutil.copytree(ROOT / "plugin", plugin,
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))
-                    home = arm_root / f"home-{name}"
+                    home = arm_root / "home"
                     home.mkdir()
-                    arm_env = e2e_env(env, config_dir, arm_root / f"measurements-{name}", home, plugin)
+                    arm_env = e2e_env(env, config_dir, arm_root / "measurements", home, plugin)
                     if shutil.which("claude", path=env.get("PATH")) and not shutil.which("claude", path=arm_env["PATH"]):
                         raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
                     measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,

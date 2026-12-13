@@ -89,7 +89,8 @@ solution. `--offline` checks that every grader rejects the base and accepts the
 solution, and that the solution passes the project's own checks.
 
 Each arm runs in its own temporary directory, deleted before the next arm
-starts. The `workflow` arm loads a copy of the plugin without its evals.
+starts. Its repository has a local `origin`, as most real repositories do, so
+the plugin's checkout guard behaves as it does in real use. The `workflow` arm loads a copy of the plugin without its evals.
 
 Each arm runs with an empty `HOME` and a `PATH` without other Orquesta
 installations, so your shell startup files cannot swap the code under test. The

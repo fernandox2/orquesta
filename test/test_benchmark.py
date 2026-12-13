@@ -240,6 +240,17 @@ class EndToEndTests(unittest.TestCase):
                 self.assertNotIn(key, env)
             home = Path(env["HOME"])
             self.assertEqual((home.parent, list(home.iterdir())), (project.parent, []))
+            self.assertEqual(project.name, "project")
+            self.assertTrue(project.parent.name.startswith("repo-"))
+            for value in env.values():
+                if str(project.parent) in value:
+                    self.assertNotRegex(value[len(str(project.parent)):], "baseline|workflow|orquesta-arm")
+            origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=project, env=env,
+                                    capture_output=True, encoding="utf-8", check=True).stdout.strip()
+            self.assertEqual(Path(origin).parent, project.parent)
+            tracked = subprocess.run(["git", "rev-parse", "HEAD", "@{upstream}", "origin/HEAD"], cwd=project,
+                                     env=env, capture_output=True, encoding="utf-8", check=True).stdout.split()
+            self.assertEqual(len(set(tracked)), 1)
             plugin = None
             if "--plugin-dir" in argv:
                 plugin = Path(argv[argv.index("--plugin-dir") + 1])
@@ -250,7 +261,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(list(plugin.rglob("__pycache__")), [])
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str(plugin / "bin"))
             (project / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
-            arms.append({"root": project.parent, "plugin": plugin, "name": project.name})
+            arms.append({"root": project.parent, "plugin": plugin, "name": "workflow" if plugin else "baseline"})
             return 0, json.dumps({"subtype": "success", "total_cost_usd": 1}), ""
 
         def usage(launcher, project, env):
