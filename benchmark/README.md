@@ -112,8 +112,8 @@ reserves twice `--max-run-usd` plus the largest managed spend of any `workflow`
 arm so far in the campaign (0 at the start). The cap guarantees only this: the
 campaign stops before a pair when the spent total plus that reserve would pass
 `--max-cost-usd`. A pair whose managed runs cost more than any earlier pair's
-can still exceed the cap by that difference, and the final line reports the
-total spent. The campaign also stops when a cost is unknown. `--director-model`
+can still exceed the cap by that difference. The final line always reports the
+total spent, as a lower bound when a cost was unknown. The campaign also stops when a cost is unknown. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
 

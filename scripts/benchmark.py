@@ -358,6 +358,7 @@ def run_case(args, case, iteration, collection, campaign=None):
                     results[name] = measurement
                     if measurement["usd"] is None:
                         campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
+                        campaign["unknown"] = True
                     else:
                         campaign["spent"] += measurement["usd"]
                         if name == "workflow":
@@ -397,7 +398,7 @@ def run_case(args, case, iteration, collection, campaign=None):
 
 
 def run_campaign(args, selected, fixtures, collection, data):
-    campaign = {"spent": 0.0, "managed": 0.0, "stop": None}
+    campaign = {"spent": 0.0, "managed": 0.0, "stop": None, "unknown": False}
     capped = args.e2e and not args.offline
     for index in range(args.runs):
         for case_index, name in enumerate(selected):
@@ -413,8 +414,9 @@ def run_campaign(args, selected, fixtures, collection, data):
                 data["pairs"].append(trial)
                 write_json(args.results, data)
                 print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
-    if campaign["stop"]:
-        print(f"Stopped after {campaign['spent']:.2f} USD: {campaign['stop']}", flush=True)
+    if capped:
+        spent = f"{'At least ' if campaign['unknown'] else ''}{campaign['spent']:.2f} USD spent"
+        print(f"{spent}. Stopped: {campaign['stop']}" if campaign["stop"] else spent, flush=True)
 
 
 def main():

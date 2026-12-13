@@ -213,11 +213,12 @@ class EndToEndTests(unittest.TestCase):
     def test_the_reserve_grows_with_the_largest_managed_spend(self):
         budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 14.9, managed=[3.0, 1.0])
         self.assertEqual((len(budgets), len(written)), (4, 2))
-        self.assertIn("Stopped after 8.00 USD: the next pair reserves 7 USD", self.output.getvalue())
+        self.assertIn("8.00 USD spent. Stopped: the next pair reserves 7 USD", self.output.getvalue())
 
     def test_a_pair_that_exactly_fits_the_reserve_still_runs(self):
         budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 15.0, managed=[3.0, 1.0])
         self.assertEqual((len(budgets), len(written)), (6, 3))
+        self.assertEqual(self.output.getvalue().splitlines()[-1], "26.00 USD spent")
 
     def test_both_arms_get_the_full_budget_and_the_cap_stops_before_a_pair(self):
         budgets, written = self.campaign([1.5, 1.0, 0.5, 9.0], 6.5)
@@ -230,6 +231,7 @@ class EndToEndTests(unittest.TestCase):
     def test_an_unknown_cost_stops_right_away(self):
         budgets, written = self.campaign([None], 100)
         self.assertEqual((len(budgets), written), (1, []))
+        self.assertIn("At least 0.00 USD spent. Stopped: unknown cost", self.output.getvalue())
 
     def test_an_unknown_cost_in_the_last_arm_keeps_the_pair(self):
         budgets, written = self.campaign([1.0, None], 100)
