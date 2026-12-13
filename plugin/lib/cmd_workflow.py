@@ -519,11 +519,13 @@ def main(command, argv):
                 for group in (*report["groups"], report["release"]):
                     print(f"{group['kind']} · {group['split']} · {group['pairs']} paired trials"
                           f" · qualifies {group['qualifies']}")
-                    for label, key in (("Tokens", "token"), ("Time", "time")):
+                    for label, key in (("USD", "usd"), ("Tokens", "token"), ("Time", "time")):
                         value = group[f"{key}_savings_percent"]
                         interval = group[f"{key}_savings_95_percent_interval"]
                         measured = "unknown" if value is None else f"{value:.1f}%"
                         print(f"  {label} savings {measured} · 95% interval {interval or 'unavailable'}")
+                    for reason in group["reasons"]:
+                        print(f"  not qualified: {reason}")
                 for experiment in report["experiments"]:
                     compared = experiment["compared_to_workflow"]
                     print(f"{experiment['experiment']} · {experiment['split']} · {compared['pairs']} matched trials")
