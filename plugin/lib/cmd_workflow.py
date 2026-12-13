@@ -537,7 +537,7 @@ def main(command, argv):
                               f" · {arm['accepted']}/{arm['runs']} accepted · {arm['escaped_defects']} escaped defects"
                               f" · {arm['retries']} retries · p50 {arm['p50_seconds']}s · p95 {arm['p95_seconds']}s")
             certified = any(group["qualifies"] for group in report["groups"])
-            release = report["release"]["qualifies"] or any(item["qualifies"] for item in report["experiments"])
+            release = report["release"]["qualifies"]
             if (args.certify and not certified) or (args.release_check and not release):
                 return 1
             return 0

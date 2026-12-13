@@ -188,6 +188,16 @@ class BenchmarkGateTests(unittest.TestCase):
         self.assertIn("  USD savings 50.0% · 95% interval [50.0, 50.0]", output.getvalue())
         self.assertIn("  not qualified: fewer than 24 distinct holdout cases\n", output.getvalue())
 
+    def test_a_qualifying_experiment_does_not_pass_the_release_check(self):
+        experiments = [{"compared_to_workflow": {}, "compared_to_direct": {}, "qualifies": True}]
+        report = {"groups": [], "release": {"qualifies": False}, "experiments": experiments}
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(cmd_workflow.provider, "NAME", "claude"), \
+                patch("orquesta_benchmark.from_file", return_value=report):
+            path = Path(folder) / "pairs.json"
+            path.write_text("{}", encoding="utf-8")
+            self.assertEqual(cmd_workflow.main("benchmark", [str(path), "--release-check", "--json"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
