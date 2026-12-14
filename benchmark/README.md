@@ -103,7 +103,9 @@ run with `DISABLE_AUTOUPDATER=1`. Tools that find themselves through `HOME`, suc
 as pyenv or asdf shims, need their real directories on `PATH`.
 
 Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
-`CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
+`CLAUDE_CODE_OAUTH_TOKEN`. Claude Code removes that variable from the commands it
+runs, so the runner also writes the token to the `env` of the arm's temporary
+`settings.json`, where the plugin's managed runs read it. Before the `workflow` director starts, the runner
 runs the plugin copy's `orquesta configure --subagent-model --explore` in that
 arm, so subagents without a model use Sonnet and the Orquesta `Explore` agent is
 installed. Its repository also gets `orquesta.route true` and
@@ -120,8 +122,10 @@ budget and counted once the arm ends. Before each pair the runner reserves twice
 the campaign (0 at the start), and it stops when the spent total plus that
 reserve would pass `--max-cost-usd`. The cap is an estimate: a director that
 finishes above its limit, or managed runs costlier than any earlier pair's, can
-take the total past it. The campaign also stops when a cost is unknown. Its
-final line reports the total spent, even after an error or an interruption, and
+take the total past it. The campaign also stops when a cost is unknown. It stops
+without recording the pair when the provider ends a director session with an
+error, or a managed run fails before using any tokens, as happens without a login
+or once the quota runs out. A later run repeats that pair. Its final line reports the total spent, even after an error or an interruption, and
 says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.

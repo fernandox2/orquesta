@@ -156,7 +156,7 @@ class EndToEndTests(unittest.TestCase):
                 run_e2e_arm(args, self.folder, {"PATH": str(path)}, "base", Path("case"), "Fix", "arm", 5, plugin)
             director.assert_not_called()
 
-    def run_one(self, attempts, cost=1.0):
+    def run_one(self, attempts, cost=1.0, **ending):
         case = make_case(self.folder)
         project = self.folder / "project"
         base = init_project(case, project, GIT_ENV)
@@ -164,6 +164,7 @@ class EndToEndTests(unittest.TestCase):
             "subtype": "success", "is_error": False, "total_cost_usd": cost, "num_turns": 3,
             "modelUsage": {"opus": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 30,
                                     "cacheCreationInputTokens": 40}},
+            **ending,
         }
 
         def director(*rest):
@@ -178,7 +179,8 @@ class EndToEndTests(unittest.TestCase):
 
         args = Namespace(director_model="opus", budget=60, launcher="orquesta", save_patches=False)
         with patch("benchmark.process_output", side_effect=director), patch("benchmark.subprocess.run", run):
-            env = e2e_env(GIT_ENV, "config", "data", self.folder, self.folder)
+            env = e2e_env({**GIT_ENV, "CLAUDE_CODE_OAUTH_TOKEN": "token"}, self.folder / "config", "data",
+                          self.folder, self.folder)
             return run_e2e_arm(args, project, env, base, case, "Set VALUE to 2", "baseline", 5)
 
     def test_usd_and_tokens_exclude_the_director_attempts(self):
@@ -190,6 +192,28 @@ class EndToEndTests(unittest.TestCase):
     def test_an_unmeasured_managed_attempt_leaves_usd_and_tokens_unknown(self):
         measured = self.run_one([attempt("implement", None, {key: None for key in USAGE})])
         self.assertEqual((measured["usd"], measured["tokens"]), (None, None))
+        self.assertIsNone(measured["provider_error"])
+
+    def test_managed_runs_find_the_login_in_the_arm_settings(self):
+        settings = self.folder / "config" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}}), encoding="utf-8")
+        self.assertIsNone(self.run_one([])["provider_error"])
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["env"],
+                         {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet", "CLAUDE_CODE_OAUTH_TOKEN": "token"})
+
+    def test_a_refused_director_session_is_a_provider_error(self):
+        measured = self.run_one([], is_error=True, result="Not logged in · Please run /login")
+        self.assertEqual(measured["provider_error"],
+                         "the provider ended the director session: Not logged in · Please run /login")
+
+    def test_a_managed_run_that_failed_without_tokens_is_a_provider_error(self):
+        failed = dict(attempt("implement", 0, dict.fromkeys(USAGE, 0)), status="failed")
+        self.assertEqual(self.run_one([failed])["provider_error"], "a managed run failed before using any tokens")
+
+    def test_a_managed_run_that_failed_after_using_tokens_is_measured(self):
+        failed = dict(attempt("implement", 0.5), status="failed")
+        self.assertIsNone(self.run_one([failed])["provider_error"])
 
     def repository(self):
         project = self.folder / "project"
@@ -215,7 +239,7 @@ class EndToEndTests(unittest.TestCase):
             (self.add_tree(project, name) / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
         self.assertEqual(select_tree(project, GIT_ENV, base, False), (None, None, {}, False))
 
-    def campaign(self, costs, cap, managed=()):
+    def campaign(self, costs, cap, managed=(), errors=None):
         case = make_case(self.folder)
         budgets, spends = [], iter(managed)
         self.output = io.StringIO()
@@ -223,7 +247,8 @@ class EndToEndTests(unittest.TestCase):
         def arm(args, project, env, base, case, prompt, name, budget_usd, plugin):
             budgets.append(budget_usd)
             return {"usd": costs[len(budgets) - 1], "status": "completed", "tokens": 1, "seconds": 1,
-                    "grader": {"status": "pass"}, "managed": {"usd": next(spends, 0) if plugin else 0}}
+                    "grader": {"status": "pass"}, "managed": {"usd": next(spends, 0) if plugin else 0},
+                    "provider_error": (errors or {}).get(len(budgets))}
 
         args = Namespace(e2e=True, offline=False, variant=None, runs=3, split="calibration", budget=60, retries=0,
                          max_cost_usd=cap, max_run_usd=2.0, results=self.folder / "results.json")
@@ -249,6 +274,13 @@ class EndToEndTests(unittest.TestCase):
 
     def test_a_cap_below_one_reserve_starts_no_pair(self):
         self.assertEqual(self.campaign([], 3.9), ([], []))
+
+    def test_a_provider_error_stops_the_campaign_and_drops_its_pair(self):
+        budgets, written = self.campaign([1.0] * 6, 100, errors={4: "a managed run failed before using any tokens"})
+        self.assertEqual((len(budgets), len(written)), (4, 1))
+        self.assertEqual(self.output.getvalue().splitlines()[-1],
+                         "4.00 USD spent. Stopped: sample baseline: a managed run failed before using any tokens; "
+                         "the pair was not recorded")
 
     def test_the_total_is_reported_as_a_lower_bound_after_an_error(self):
         def case(args, fixture, iteration, collection, campaign):
