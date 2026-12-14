@@ -146,7 +146,7 @@ pre-registered, its cases are small, and it supports no release claim.
 | Case | Claude Code alone | With Orquesta | Ratio | Time, alone → with Orquesta |
 |---|---|---|---|---|
 | `python-page` | US$0.116 | US$0.249 | 2.1× | 22 s → 51 s |
-| `go-unique` | US$0.100 | US$0.280 | 2.8× | 18 s → 50 s |
+| `go-unique` | US$0.101 | US$0.280 | 2.8× | 18 s → 50 s |
 | `typescript-group` | US$0.120 | US$0.275 | 2.3× | 20 s → 47 s |
 | `docs-retry` | US$0.069 | US$0.178 | 2.6× | 5 s → 26 s |
 | **Total** | **US$0.41** | **US$0.98** | **2.4×** | |
