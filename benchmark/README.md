@@ -8,6 +8,11 @@ grader counts as an escaped defect.
 
 ## Claude 3.0.0 release measurement
 
+This was a managed-run comparison. Both arms ran `orquesta run` with the task
+kind supplied, the direct arm with `--baseline`, and neither measured the
+director session that classifies and delegates in real use. The
+[end-to-end trials](#end-to-end-trials) measure that session too.
+
 The final candidate campaign at `82576c5` ran each of the five held-out Python tasks once per arm with Claude Code 2.1.346, a 100-second budget and one retry available. The direct CLI selected Opus 5.5. Orquesta used Sonnet 5.5 for implementation and an independent Opus 5.5 review. This compares the two default configurations. The earlier compact-review experiment pinned the same implementer across all arms. [Release evidence](https://github.com/fernandox2/orquesta/releases/tag/orquesta--v3.0.0-rc.7) · [Model-matched experiment](claude-python.md#reserved-cases)
 
 | Outcome | Direct CLI | Orquesta | Observed savings (paired 95% interval) |
@@ -60,6 +65,69 @@ Live trials consume provider quota. Keep separate results files for Claude and C
 | `typescript-group` | Exact counts cover empty strings and inherited property names. |
 | `go-unique` | Deduplication preserves order and ownership of the input. |
 
+## End-to-end trials
+
+`--e2e` (Claude only) gives the same natural-language request to Claude Code
+alone (`baseline`) and to Claude Code with this checkout's plugin (`workflow`).
+The measured `usd` and `tokens` add the director session and every managed run.
+
+Run `claude setup-token` once in a terminal and save the token in a file
+outside the repository, readable only by you. Then run the campaign:
+
+```sh
+export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.config/orquesta/bench-token)"
+python3 scripts/benchmark.py --e2e --split holdout --runs 3 --max-cost-usd 100 \
+  --results dist/claude-e2e.json
+plugin/bin/orquesta benchmark dist/claude-e2e.json --release-check
+```
+
+The held-out corpus has 25 cases in Python, TypeScript and Go, in four strata:
+tiny edits, single functions, changes across at least three files, and bug
+fixes whose obvious repair misses a stated edge case. Each case states its
+request as a developer would, without a task kind, and ships a reference
+solution. `--offline` checks that every grader rejects the base and accepts the
+solution, and that the solution passes the project's own checks.
+
+Each arm runs in its own temporary directory, deleted before the next arm
+starts. Its repository has a local `origin`, as most real repositories do, so
+the plugin's checkout guard behaves as it does in real use. The `workflow` arm loads a copy of the plugin without its evals.
+
+Each arm starts with an empty `HOME` and `TMPDIR` and a `PATH` without other
+Orquesta installations, so your shell startup files cannot swap the code under
+test. The `workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner
+stops if removing those directories would also hide `claude`. From your shell,
+the arms keep only `CLAUDE_CODE_OAUTH_TOKEN` and the locale, terminal, user,
+shell, proxy and certificate variables: API keys, base URLs, model aliases and
+other Claude Code settings cannot change one arm and not the other. Both arms
+run with `DISABLE_AUTOUPDATER=1`. Tools that find themselves through `HOME`, such
+as pyenv or asdf shims, need their real directories on `PATH`.
+
+Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
+`CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
+runs the plugin copy's `orquesta configure` in that arm, as installation
+requires: subagents without a model use Sonnet, and the Orquesta `Explore` agent
+is installed. The `baseline` arm gets neither. Live `--e2e` runs are not
+supported on Windows, where `configure` would change your user `PATH`;
+`--offline` works everywhere.
+
+`--max-run-usd` (default 5) limits each director session through Claude Code's
+`--max-budget-usd`, the same in both arms. Claude Code checks that limit between
+turns, so a session can finish above it. Managed runs are bounded by their time
+budget and counted once the arm ends. Before each pair the runner reserves twice
+`--max-run-usd` plus the largest managed spend of any `workflow` arm so far in
+the campaign (0 at the start), and it stops when the spent total plus that
+reserve would pass `--max-cost-usd`. The cap is an estimate: a director that
+finishes above its limit, or managed runs costlier than any earlier pair's, can
+take the total past it. The campaign also stops when a cost is unknown. Its
+final line reports the total spent, even after an error or an interruption, and
+says "at least" when part of the spend was not counted. `--director-model`
+defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
+fixtures before a live campaign.
+
+The arms run with `bypassPermissions` and are not sandboxed: separate directories,
+the plugin copy and the cleared `PWD` keep the answers out of their way, but an
+agent that searched the whole disk could still find this repository.
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed
@@ -98,10 +166,12 @@ from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the defau
 `--variant full` to remain the control; without one it measures the default.
 
 Freeze the chosen variant before running `--split holdout` without `--case`.
-This exercises the five reserved Python cases. Use a new results file for each
+This exercises all 25 reserved cases in Python, TypeScript and Go; repeat
+`--case` to run a subset, such as the Python ones. Use a new results file for each
 campaign and commit the runner, launcher and fixtures ahead of each run.
 `orquesta benchmark <file> --json` reports the direct and full-workflow
-comparisons. `--release-check` applies the existing release gate.
+comparisons. These are managed pairs, so `--release-check` fails on them: release
+evidence comes from an [end-to-end campaign](#end-to-end-trials).
 
 The version 1 format accepts earlier pairs and adds `variant` to matched
 comparisons. New attempts include requested and observed models, configured and
@@ -133,15 +203,25 @@ each pair. The runner writes a `version: 1` document with `pairs`. Each pair
 has a unique `trial`, `provider`, `case`, `kind`, `split`, `base`, `brief_hash`
 and `budget_seconds`. Each arm contains `accepted`, `first_pass`,
 `escaped_defects`, `tokens` and `seconds`. Use `null` for unmeasured tokens.
+An arm may also carry `usd`, the API-equivalent cost of everything it spent. A
+pair may carry `stratum` (`tiny`, `function`, `multi-file` or `trap`) and `mode`
+(`managed`, the default, or `e2e`).
 
-The report includes completion, defects, elapsed p50 and p95, total tokens per
-accepted change and paired 95% intervals. Intervals resample tasks as groups so
-repeated trials of one task do not substitute for different workloads. The
-release check requires five distinct held-out cases overall, at least the
-direct completion rate, fewer escaped defects, and positive lower bounds for
-the token and median time savings. An equally good outcome is recorded as
-parity in quality. Run `orquesta benchmark <file> --release-check` to enforce
-the provider-wide criteria before publishing.
+The report includes completion, defects, elapsed p50 and p95, total tokens and
+USD per accepted change and paired 95% intervals. Intervals resample tasks as
+groups so repeated trials of one task do not substitute for different workloads.
+A group qualifies on held-out cases when the candidate has no more escaped
+defects than direct, the 5th percentile of the acceptance rate difference is at
+least -5 points, and the lower bound of the USD savings interval is positive.
+This needs at least five distinct cases and `usd` on every run. Claude runs
+record it from the cost of each attempt. Codex runs do not record cost yet, so
+Codex groups cannot qualify or enable adaptive routing with `--certify` until
+they do. Token and time intervals are informative.
+
+The release check uses only `e2e` pairs, and groups never mix modes. It also
+requires 24 distinct held-out cases, at least four in each stratum, and a median candidate-to-direct cost ratio of at most 1.10 in
+every stratum. Run `orquesta benchmark <file> --release-check` to enforce the
+provider-wide criteria before publishing.
 
 ## Historical smoke results
 

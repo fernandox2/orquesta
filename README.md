@@ -18,7 +18,9 @@ With 3.0 you can run related tests first during a retry, locate the CI job that 
 
 ## Recent measurements
 
-**Claude with default settings.** On five held-out Python tasks, Claude Code 2.1.346 ran each task once per route at commit `82576c5`. The direct CLI used Opus 5.5. Orquesta used Sonnet 5.5 for implementation and Opus 5.5 for independent review.
+**End-to-end comparison: pending.** From 3.1, a savings claim needs the end-to-end benchmark. It gives the same request to Claude Code with and without the plugin, and each arm's cost adds the director session to every managed run. A release qualifies only on 24 held-out cases in four strata, with no more escaped defects than Claude Code alone, acceptance within 5 points, lower USD cost, and no stratum more than 10% costlier. [Protocol](benchmark/README.md#end-to-end-trials)
+
+**Managed-run comparison (3.0.0).** Both arms ran inside Orquesta's harness with the task kind supplied, and the director session was not measured. On five held-out Python tasks, Claude Code 2.1.346 ran each task once per route at commit `82576c5`. The direct CLI used Opus 5.5. Orquesta used Sonnet 5.5 for implementation and Opus 5.5 for independent review.
 
 | Outcome | Direct CLI | Orquesta |
 |---|---:|---:|

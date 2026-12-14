@@ -1404,15 +1404,16 @@ class WorkflowTests(OrquestaTestCase):
         report = self.payload("verify", "--json", status=1)
         self.assertEqual(next(item for item in report["checks"] if item["id"] == "cpu")["status"], "fail")
 
-    def test_benchmark_requires_held_out_cases_and_all_three_improvements(self):
+    def test_benchmark_requires_held_out_cases_and_measured_savings(self):
         pairs = [{
             "trial": str(index), "case": f"case-{index}", "provider": "claude", "kind": "logic", "split": "holdout",
             "base": "a" * 40, "brief_hash": "b" * 64, "budget_seconds": 60,
-            "baseline": {"accepted": index != 0, "tokens": 200, "seconds": 15,
+            "baseline": {"accepted": index != 0, "tokens": 200, "usd": 2, "seconds": 15,
                          "first_pass": True, "escaped_defects": int(index == 0)},
-            "workflow": {"accepted": True, "tokens": 100, "seconds": 10, "first_pass": True, "escaped_defects": 0},
+            "workflow": {"accepted": True, "tokens": 100, "usd": 1, "seconds": 10,
+                         "first_pass": True, "escaped_defects": 0},
         } for index in range(5)]
         self.assertFalse(compare(pairs[:1], "claude")[0]["qualifies"])
         self.assertTrue(compare(pairs, "claude")[0]["qualifies"])
-        pairs[-1]["workflow"]["tokens"] = None
+        pairs[-1]["workflow"]["usd"] = None
         self.assertFalse(compare(pairs, "claude")[0]["qualifies"])

@@ -517,13 +517,15 @@ def main(command, argv):
                 print_json(report)
             else:
                 for group in (*report["groups"], report["release"]):
-                    print(f"{group['kind']} · {group['split']} · {group['pairs']} paired trials"
+                    print(f"{group['kind']} · {group['split']} · {group['mode']} · {group['pairs']} paired trials"
                           f" · qualifies {group['qualifies']}")
-                    for label, key in (("Tokens", "token"), ("Time", "time")):
+                    for label, key in (("USD", "usd"), ("Tokens", "token"), ("Time", "time")):
                         value = group[f"{key}_savings_percent"]
                         interval = group[f"{key}_savings_95_percent_interval"]
                         measured = "unknown" if value is None else f"{value:.1f}%"
                         print(f"  {label} savings {measured} · 95% interval {interval or 'unavailable'}")
+                    for reason in group["reasons"]:
+                        print(f"  not qualified: {reason}")
                 for experiment in report["experiments"]:
                     compared = experiment["compared_to_workflow"]
                     print(f"{experiment['experiment']} · {experiment['split']} · {compared['pairs']} matched trials")
@@ -535,7 +537,7 @@ def main(command, argv):
                               f" · {arm['accepted']}/{arm['runs']} accepted · {arm['escaped_defects']} escaped defects"
                               f" · {arm['retries']} retries · p50 {arm['p50_seconds']}s · p95 {arm['p95_seconds']}s")
             certified = any(group["qualifies"] for group in report["groups"])
-            release = report["release"]["qualifies"] or any(item["qualifies"] for item in report["experiments"])
+            release = report["release"]["qualifies"]
             if (args.certify and not certified) or (args.release_check and not release):
                 return 1
             return 0

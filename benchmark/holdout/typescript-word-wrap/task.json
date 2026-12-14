@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "function",
+  "language": "typescript",
+  "prompt": "Add a public wrapText(text: string, width: number): string[] to text.ts. It splits the text on runs of whitespace and greedily packs the words into lines joined by single spaces, so that no line is longer than width. A word longer than width goes on a line of its own without being broken. Empty or whitespace-only text returns an empty array. Add tests for it.",
+  "brief": "Add a public wrapText(text: string, width: number): string[] to text.ts. It splits the text on runs of whitespace and greedily packs the words into lines joined by single spaces, so that no line is longer than width. A word longer than width goes on a line of its own without being broken. Empty or whitespace-only text returns an empty array. Add tests for it.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

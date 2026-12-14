@@ -1,0 +1,8 @@
+{
+  "kind": "mechanical",
+  "stratum": "tiny",
+  "language": "go",
+  "prompt": "Orders of 75.00 or more should ship free, but FreeShippingThreshold in shipping.go is set too low. Amounts are in cents, so fix the constant.",
+  "brief": "Orders of 75.00 or more should ship free, but FreeShippingThreshold in shipping.go is set too low. Amounts are in cents, so fix the constant.",
+  "grade": ["go", "test", "./..."]
+}

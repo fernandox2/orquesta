@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "typescript",
+  "prompt": "Add a tax rate option. Config gets a numeric taxRatePercent that defaults to 0, and parseArgs accepts '--tax-rate <percent>' to set it, throwing a RangeError when the value is missing, not a number or negative. buildInvoice returns an Invoice with two new fields, taxRatePercent and taxCents, where taxCents is the subtotal times the rate divided by 100, rounded to the nearest cent, and totalCents is the subtotal plus tax. When taxRatePercent is above 0, renderInvoice prints a line like 'Tax (8.5%): 0.85' between the item lines and the Total line, with the rate shown as a plain number. Update the tests.",
+  "brief": "Add a tax rate option. Config gets a numeric taxRatePercent that defaults to 0, and parseArgs accepts '--tax-rate <percent>' to set it, throwing a RangeError when the value is missing, not a number or negative. buildInvoice returns an Invoice with two new fields, taxRatePercent and taxCents, where taxCents is the subtotal times the rate divided by 100, rounded to the nearest cent, and totalCents is the subtotal plus tax. When taxRatePercent is above 0, renderInvoice prints a line like 'Tax (8.5%): 0.85' between the item lines and the Total line, with the rate shown as a plain number. Update the tests.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

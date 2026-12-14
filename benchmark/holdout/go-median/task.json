@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "function",
+  "language": "go",
+  "prompt": "Add func Median(values []float64) float64 to stats.go. It returns 0 for an empty slice, the middle value for an odd count and the average of the two middle values for an even count. It must not reorder the caller's slice. Add tests for it.",
+  "brief": "Add func Median(values []float64) float64 to stats.go. It returns 0 for an empty slice, the middle value for an odd count and the average of the two middle values for an even count. It must not reorder the caller's slice. Add tests for it.",
+  "grade": ["go", "test", "./..."]
+}

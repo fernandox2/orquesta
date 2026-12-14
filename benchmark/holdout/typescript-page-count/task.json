@@ -1,0 +1,12 @@
+{
+  "kind": "logic",
+  "stratum": "tiny",
+  "language": "typescript",
+  "prompt": "pageCount in pagination.ts returns too few pages when the last page is only partly filled. Fix it so 21 items at 10 per page gives 3 pages, an exact multiple like 20 gives 2, and 0 items gives 0.",
+  "brief": "pageCount in pagination.ts returns too few pages when the last page is only partly filled. Fix it so 21 items at 10 per page gives 3 pages, an exact multiple like 20 gives 2, and 0 items gives 0.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}

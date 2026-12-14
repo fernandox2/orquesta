@@ -1,0 +1,8 @@
+{
+  "kind": "logic",
+  "stratum": "trap",
+  "language": "go",
+  "prompt": "Initials in initials.go breaks on names that start with accented letters and on names with extra whitespace. It should return the uppercased first character (a whole character, not a byte) of every whitespace-separated word, ignoring leading, trailing and repeated whitespace including tabs and newlines, and return an empty string for blank input. Add regression tests.",
+  "brief": "Initials in initials.go breaks on names that start with accented letters and on names with extra whitespace. It should return the uppercased first character (a whole character, not a byte) of every whitespace-separated word, ignoring leading, trailing and repeated whitespace including tabs and newlines, and return an empty string for blank input. Add regression tests.",
+  "grade": ["go", "test", "./..."]
+}

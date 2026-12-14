@@ -1,0 +1,12 @@
+{
+  "kind": "mechanical",
+  "stratum": "tiny",
+  "language": "typescript",
+  "prompt": "Failed requests are retried far too quickly. Change the base delay in backoff.ts to 500 milliseconds, so backoffDelay(0) returns 500 and each further attempt doubles it, still limited by the existing cap.",
+  "brief": "Failed requests are retried far too quickly. Change the base delay in backoff.ts to 500 milliseconds, so backoffDelay(0) returns 500 and each further attempt doubles it, still limited by the existing cap.",
+  "grade": [
+    "node",
+    "--test",
+    "acceptance.test.mts"
+  ]
+}
