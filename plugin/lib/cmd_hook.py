@@ -12,6 +12,19 @@ ORIGENES_CON_REGLAS = ("startup", "clear", "compact")
 BASE_RULES = "rules.md"
 MIGRATION_NOTICE = "Orquesta updated this account to 2.0: status line and terminal commands now use 'orquesta <command>'"
 PROVIDER_NOTICE = "Orquesta 3 uses Claude models in this plugin. Install Orquesta for Codex for Codex work."
+LEVEL_NOTICES = {
+    "legacy": (
+        "Orquesta 3.1 makes routing and the worktree guard optional. This account was set up earlier, "
+        "so it keeps both. To change that, run git config --global orquesta.route false, or "
+        "git config --global orquesta.isolate ask (or off)."
+    ),
+    "default": (
+        "Orquesta is measuring usage only. To route work between models, run "
+        "git config --global orquesta.route true. To require a worktree before edits, run "
+        "git config --global orquesta.isolate block (or ask). /orquesta:configure sets up the status line "
+        "and terminal commands."
+    ),
+}
 USO = "usage: orquesta hook {session-start,guard}"
 
 
@@ -46,17 +59,19 @@ def announce_provider_migration(cuenta, directory):
     return True
 
 
-def imprimir_reglas(migrated, provider_migration):
-    parts = [leer_reglas(BASE_RULES).rstrip("\n")]
+def imprimir_reglas(route, migrated, provider_migration, level_notice):
+    parts = [leer_reglas(BASE_RULES).rstrip("\n")] if route else []
     if migrated:
         parts.append(MIGRATION_NOTICE)
     if provider_migration:
         parts.append(PROVIDER_NOTICE)
     reglas = "\n".join(part for part in parts if part)
+    salida = {}
+    if level_notice:
+        salida["systemMessage"] = level_notice
     if reglas:
-        salida = {
-            "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": reglas}
-        }
+        salida["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": reglas}
+    if salida:
         print(json.dumps(salida, ensure_ascii=False))
 
 
@@ -91,7 +106,7 @@ def migrate_settings(cuenta):
 
 def refrescar_copia_estable(cuenta):
     estable = cuenta_lib.ruta_estable(cuenta)
-    if not os.path.isdir(estable):
+    if not any(os.path.isdir(os.path.join(estable, carpeta)) for carpeta in ("bin", "lib")):
         return False
     cuenta_lib.sincronizar_copia_estable(RAIZ_PLUGIN, cuenta, True)
     return True
@@ -116,16 +131,23 @@ def session_start():
     directorio = directorio if directorio and os.path.isdir(directorio) else None
     migrated = False
     provider_migration = False
+    new_level = None
+    cuenta = cuenta_lib.cuenta_actual()
     if origen == "startup":
         intentar(lanzar_limpieza, directorio)
         intentar(lanzar_enlace_de_memoria, directorio)
-        cuenta = cuenta_lib.cuenta_actual()
         provider_migration = intentar(announce_provider_migration, cuenta, directorio)
-        if intentar(refrescar_copia_estable, cuenta):
+        refreshed = intentar(refrescar_copia_estable, cuenta)
+        if refreshed:
             migrated = intentar(migrate_settings, cuenta)
         if os.path.isdir(cuenta_lib.ruta_estable(cuenta)):
             intentar(cuenta_lib.refrescar_explore_propio, RAIZ_PLUGIN, cuenta)
-    intentar(imprimir_reglas, migrated, provider_migration)
+        # A failed 1.x upgrade has no launcher yet and would be recorded as a new account for good.
+        if refreshed is not None or cuenta_lib.stable_launcher_installed(cuenta):
+            new_level = intentar(cuenta_lib.record_account_level, cuenta)
+    route = intentar(cuenta_lib.route_enabled, directorio, cuenta)
+    notice = None if new_level == "default" and route else LEVEL_NOTICES.get(new_level)
+    intentar(imprimir_reglas, route, migrated, provider_migration, notice)
     return 0
 
 
@@ -181,10 +203,6 @@ def es_worktree_enlazado(raiz):
     return not same_path(native_path(directorio_git.stdout.strip()), native_path(directorio_comun.stdout.strip()))
 
 
-def trabaja_directo(raiz):
-    return config_value("orquesta.direct", directory=raiz) == "true"
-
-
 def tiene_origin(raiz):
     return git(raiz, "remote", "get-url", "origin").returncode == 0
 
@@ -206,17 +224,26 @@ def debe_bloquear(entrada):
     raiz = raiz_del_repo(directorio)
     if raiz is None or es_worktree_enlazado(raiz):
         return None
-    if trabaja_directo(raiz) or not tiene_origin(raiz) or esta_ignorado(raiz, ruta):
+    if not tiene_origin(raiz) or esta_ignorado(raiz, ruta):
         return None
-    return MENSAJE.format(ruta=ruta, principal=raiz)
+    level = cuenta_lib.isolation_level(raiz, cuenta_lib.cuenta_actual())
+    if level == "off":
+        return None
+    return level, MENSAJE.format(ruta=ruta, principal=raiz)
 
 
 def guard():
     try:
-        mensaje = debe_bloquear(json.load(sys.stdin))
+        verdict = debe_bloquear(json.load(sys.stdin))
     except Exception:
         return 0
-    if mensaje is None:
+    if verdict is None:
+        return 0
+    level, mensaje = verdict
+    if level == "ask":
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": mensaje,
+        }}))
         return 0
     print(mensaje, file=sys.stderr)
     return 2

@@ -202,8 +202,9 @@ def e2e_env(env, config_dir, data_dir, home, tmp, plugin=None):
 
 
 def configure_arm(launcher, project, env):
-    configured = subprocess.run([launcher, "configure"], cwd=project, env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=60)
+    configured = subprocess.run([launcher, "configure", "--subagent-model", "--explore"], cwd=project, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                                check=False, timeout=60)
     if configured.returncode:
         raise RuntimeError(f"orquesta configure failed: {configured.stdout}{configured.stderr}")
 
@@ -350,6 +351,8 @@ def run_case(args, case, iteration, collection, campaign=None):
                     config_dir.mkdir()
                     plugin = None
                     if name == "workflow":
+                        git(env, project, "config", "orquesta.route", "true")
+                        git(env, project, "config", "orquesta.isolate", "block")
                         plugin = arm_root / "plugin"
                         shutil.copytree(ROOT / "plugin", plugin,
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))

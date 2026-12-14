@@ -13,7 +13,7 @@ class ShellTests(OrquestaTestCase):
         account = Path(self.home) / ".claude-test account"
         self.stable = account / "orquesta"
         self.env.update(CLAUDE_CONFIG_DIR=str(account), ORQUESTA_SHELL_RC=str(Path(self.home) / ".zshrc"))
-        result = self.run_orquesta("configure", "--no-explore")
+        result = self.run_orquesta("configure", "--all", "--no-explore")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def shell(self, name, command, *args, **options):

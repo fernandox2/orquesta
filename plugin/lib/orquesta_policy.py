@@ -16,6 +16,7 @@ from pathlib import Path
 from orquesta_platform import native_path, popen_group, terminate_tree, which
 
 POLICY_FILE = ".orquesta.json"
+SCHEMA_URL = "https://raw.githubusercontent.com/fernandox2/orquesta/main/schema/orquesta.schema.json"
 RISKS = ("mechanical", "logic", "critical")
 DOC_EXTENSIONS = {".md", ".rst", ".adoc"}
 CRITICAL_PATHS = ("**/migrations/**", "**/auth/**", "**/.github/workflows/**")
@@ -100,9 +101,20 @@ def in_scope(path, patterns):
     return any(matches(path, pattern) for pattern in patterns)
 
 
+POLICY_KEYS = ("$schema", "version", "isolation", "checks", "benchmarks", "critical_paths",
+               "mechanical_paths", "performance_paths", "time_margin")
+ENTRY_KEYS = ("id", "command", "paths", "cwd", "timeout", "minimum_risk")
+CHECK_KEYS = (*ENTRY_KEYS, "fast_feedback")
+BENCHMARK_KEYS = (*ENTRY_KEYS, "max_ratio")
+
+
 def validate_policy(policy):
     if not isinstance(policy, dict) or type(policy.get("version")) is not int or policy["version"] != 1:
         raise WorkflowError(f"{POLICY_FILE} must declare version 1")
+    if "$schema" in policy and not isinstance(policy["$schema"], str):
+        raise WorkflowError("$schema must be a string")
+    if "isolation" in policy and policy["isolation"] != "worktree":
+        raise WorkflowError('isolation must be "worktree" when set')
     identifiers = set(RESERVED_IDS)
     for field in ("checks", "benchmarks"):
         entries = policy.get(field, [])
@@ -179,6 +191,21 @@ def read_policy(root, base=None, required=True, allow_local=True):
     return load_policy(root, base, required, allow_local)[0]
 
 
+def read_marker(path):
+    try:
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def marker_scripts(path):
+    try:
+        scripts = json.loads(read_marker(path) or "{}").get("scripts")
+    except (ValueError, AttributeError, RecursionError):
+        return {}
+    return scripts if isinstance(scripts, dict) else {}
+
+
 def detect_checks(root):
     checks = []
     for marker, name, command in (
@@ -196,19 +223,37 @@ def detect_checks(root):
         })
     elif (root / "pyproject.toml").is_file() and (root / "tests").is_dir():
         checks.append({"id": "python", "paths": ["**"], "command": ["python", "-m", "pytest"]})
-    package = root / "package.json"
-    if package.is_file():
-        try:
-            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
-        except (ValueError, AttributeError):
-            scripts = {}
-        manager = next((name for lock, name in (
-            ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"),
-        ) if (root / lock).is_file()), "npm")
-        for name in ("test", "lint", "typecheck", "build"):
-            script = scripts.get(name) if isinstance(scripts, dict) else None
-            if isinstance(script, str) and "no test specified" not in script:
-                checks.append({"id": name, "paths": ["**"], "command": [manager, "run", name]})
+    scripts = marker_scripts(root / "package.json")
+    manager = next((name for lock, name in (
+        ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"),
+    ) if (root / lock).is_file()), "npm")
+    for name in ("test", "lint", "typecheck", "build"):
+        script = scripts.get(name)
+        if isinstance(script, str) and "no test specified" not in script:
+            checks.append({"id": name, "paths": ["**"], "command": [manager, "run", name]})
+
+    def add(name, *command):
+        checks.append({"id": name, "paths": ["**"], "command": list(command)})
+
+    if any(path.is_file() for pattern in ("*.sln", "*.csproj", "*.fsproj") for path in root.glob(pattern)):
+        add("dotnet", "dotnet", "test")
+    if (root / "deno.json").is_file() or (root / "deno.jsonc").is_file():
+        add("deno", "deno", "test")
+    if (root / "Gemfile").is_file():
+        if (root / "spec").is_dir():
+            add("rspec", "bundle", "exec", "rspec")
+        elif (root / "Rakefile").is_file():
+            add("ruby", "bundle", "exec", "rake", "test")
+    if "test" in marker_scripts(root / "composer.json"):
+        add("composer", "composer", "test")
+    elif (root / "phpunit.xml").is_file() or (root / "phpunit.xml.dist").is_file():
+        add("phpunit", "vendor/bin/phpunit")
+    if not checks:
+        makefile = next((root / name for name in ("GNUmakefile", "makefile", "Makefile")
+                         if (root / name).is_file()), None)
+        if makefile and re.search(r"(?m)^(?:[^\s#:=][^#:=\n]*[ \t])?test(?:[ \t][^#:=\n]*)?::?(?![:=])",
+                                  read_marker(makefile) or ""):
+            add("make", "make", "test")
     return checks
 
 
@@ -224,6 +269,7 @@ def prepare(root, local=False):
     if path.exists():
         return existing()
     policy = validate_policy({
+        "$schema": SCHEMA_URL,
         "version": 1,
         "checks": detect_checks(root),
         "critical_paths": list(CRITICAL_PATHS),

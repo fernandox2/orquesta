@@ -1,6 +1,6 @@
 ---
 name: deep
-description: Raises reasoning effort to maximum for the rest of the turn. Invoke before planning a complex or risky change, investigating the root cause of a difficult failure, reviewing a complex or risky diff, or making an architecture decision. Do not use for mechanical work.
+description: Raises reasoning effort to maximum for the rest of the turn. When Orquesta's session rules are loaded or the developer asks, invoke it before planning a complex or risky change, investigating the root cause of a difficult failure, reviewing a complex or risky diff, or making an architecture decision. Do not use for mechanical work.
 effort: max
 ---
 

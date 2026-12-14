@@ -60,7 +60,17 @@ Para instalar el canal estable desde una sesión, ejecuta estos comandos.
 /plugin install orquesta@orquesta
 ```
 
-Después corre `/orquesta:configure`. Muestra lo que haría, pregunta y aplica. Un plugin no puede definir la barra de estado ni el modelo de los subagentes, ni reemplazar al `Explore` integrado, ni agregar comandos a la terminal: de eso se encarga `orquesta configure`, sin pisar lo que ya tengas. Abre una terminal nueva al terminar.
+Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesiones y cuota en tu máquina, sin agregar reglas ni guardia. Los skills de Orquesta le piden a Claude que no los use hasta que actives el enrutamiento o se los pidas. Cada nivel se activa cuando lo quieras.
+
+| Nivel | Cómo se activa | Efecto |
+|---|---|---|
+| Medir | Activo al instalar | Registra el uso para `orquesta metrics report` y `orquesta tokens`. Sin reglas ni guardia. |
+| Enrutar | `git config --global orquesta.route true` | El director clasifica cada pedido, delega la implementación a Sonnet y las lecturas a Haiku, y verifica el resultado. |
+| Aislar | `git config --global orquesta.isolate block` (o `ask`) | Las ediciones en el checkout principal de un repo con remoto se bloquean, o piden tu aprobación, hasta que el trabajo pase a un worktree. |
+
+Sin `--global`, el nivel vale solo para ese repo. Las cuentas configuradas con `orquesta configure` antes de la 3.1 siguen enrutando y bloqueando, y la primera sesión después de actualizar lo avisa.
+
+`/orquesta:configure` ofrece los cambios de cuenta que un plugin no puede hacer solo: la barra de estado con la cuota, el agente `Explore`, el modelo de los subagentes y los comandos de terminal. Muestra una vista previa y aplica solo los que elijas. Si agregaste los comandos de terminal, abre una terminal nueva.
 
 La rama `estable` avanza cuando se promueve una versión. Para recibir sus actualizaciones, activa la actualización automática de `orquesta` en la pestaña Marketplaces de `/plugin`. [Historial de versiones](CHANGELOG.md)
 
@@ -102,7 +112,7 @@ Fija `language` desde `/config` en Claude Code o agrega `"language": "spanish"` 
 
 ## Uso
 
-En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos.
+Con el enrutamiento activo, en cualquier sesión basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos.
 
 | Comando | Qué hace |
 |---|---|
@@ -119,15 +129,15 @@ En cualquier sesión, basta con pedir. El director clasifica el pedido, elige la
 | `/orquesta:task <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
 | `/orquesta:deep` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
 | `/orquesta:prepare` | Prepara el proyecto actual para el método. |
-| `/orquesta:configure` | Configura la cuenta actual. |
+| `/orquesta:configure` | Ofrece la barra de estado, `Explore`, el modelo de los subagentes, los comandos de terminal y los niveles de adopción, y aplica los que elijas. |
 
 ## Qué pasa solo
 
-- **Reglas.** Al abrir una sesión (y en `/clear` y al compactar), un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
-- **Guardia.** Bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. En un repo donde se trabaja directo: `git config orquesta.direct true`.
+- **Reglas.** Con el enrutamiento activo, al abrir una sesión (y en `/clear` y al compactar) un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
+- **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `block` y con `ask`, `orquesta run` exige un worktree, porque una ejecución administrada no puede responder esa pregunta. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
-- **Aviso de contexto.** Si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.
+- **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `orquesta memory merge`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.cleanup true` (o con `/orquesta:configure --auto-cleanup`), y en un repo se apaga con `git config orquesta.cleanup false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`orquesta clean`) corre siempre.
 
@@ -171,7 +181,7 @@ Una vez que se unió, cada sesión nueva (solo al abrir, no en `/clear` ni al co
 
 ## Decisión y verificación
 
-Prepara el repositorio con `orquesta prepare`. Revisa `.orquesta.json` contra el
+Prepara el repositorio con `orquesta prepare`. Detecta checks para Go, Rust, Gradle, Maven, Python, scripts de `package.json`, .NET, Deno, Ruby, PHP y Make, y enlaza [el esquema de la política](schema/orquesta.schema.json) para que los editores validen el archivo. Revisa `.orquesta.json` contra el
 CI del proyecto y versiona el archivo. Si el repositorio no debe recibir ese
 archivo, `orquesta prepare --local` guarda la política en su directorio Git,
 compartida por todos sus worktrees. Orquesta lee la política del commit base,
@@ -306,7 +316,7 @@ Para bajarlo:
 - Delega las investigaciones largas y los cambios de varios archivos antes de
   que el contexto crezca. El aviso de contexto de «Qué pasa solo» se lo
   recuerda al director.
-- `orquesta configure` fija `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` en el
+- `orquesta configure --subagent-model` fija `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` en el
   `settings.json` de la cuenta si ningún ajuste ni variable de entorno lo
   define. Los subagentes sin modelo, incluidos los de Workflow y los de
   equipos, usan entonces Sonnet en vez del modelo del director. Los agentes y
@@ -322,7 +332,7 @@ claude plugin marketplace add fernandox2/orquesta#estable --scope project
 claude plugin install orquesta@orquesta --scope project
 ```
 
-Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. Ese archivo no instala el plugin: cada persona corre en el repo los mismos dos comandos, que no lo cambian, y luego `/orquesta:configure` en su cuenta.
+Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. Ese archivo no instala el plugin: cada persona corre en el repo los mismos dos comandos, que no lo cambian, y luego `/orquesta:configure` en su cuenta. Cada persona elige sus niveles. Para exigir worktrees a todos, agrega `"isolation": "worktree"` al `.orquesta.json` del repo.
 
 **Si el repo ya lo declaraba sin `#estable`**, agrega `"ref": "estable"` al `source` de `orquesta` en `.claude/settings.json` y commitea. Cada persona corre `claude plugin marketplace remove orquesta` y después los dos comandos de arriba.
 
@@ -331,6 +341,8 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Qué | Dónde |
 |---|---|
 | Limpieza automática | `git config orquesta.cleanup true` o `false` (global o por repo) |
+| Enrutamiento | `git config orquesta.route true` o `false` (global o por repo) |
+| Guardia de worktrees | `git config orquesta.isolate block`, `ask` u `off` (global o por repo), o `"isolation": "worktree"` en `.orquesta.json` |
 | Trabajo directo en el checkout principal, sin guardia | `git config orquesta.direct true` en el repo |
 | Cuentas que ven `orquesta quota`, `orquesta task` y `orquesta memory` | `ORQUESTA_ACCOUNTS`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
 | Modo de permisos de `orquesta task` | `ORQUESTA_PERMISSION_MODE`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |
@@ -338,12 +350,14 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Cuántos PR consulta `orquesta clean`, y `orquesta tasks` por rama | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
 | Modelos habilitados | `orquesta.claudeModels` u `orquesta.codexModels` con nombres separados por espacios |
 | Umbral del aviso de contexto | `git config orquesta.contextBudget <tokens>` (global o por repo): 150000 por defecto, `0` lo apaga |
-| Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure`, `inherit` para el del director |
+| Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure --subagent-model`, `inherit` para el del director |
 | Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |
 | Archivo de arranque del shell en macOS y Linux | `ORQUESTA_SHELL_RC` |
 
 
 ## Actualizar y desinstalar
+
+**Al actualizar a la 3.1.** Las cuentas donde `orquesta configure` instaló la copia estable siguen enrutando y con la guardia. Las demás solo miden hasta que actives los niveles. La primera sesión después de actualizar avisa qué nivel aplica.
 
 En la primera sesión con Claude tras actualizar desde 2.x, Orquesta informa
 del retiro de `orquesta.mode=mixed` u `orquesta.modo=mixto` si estaban
@@ -362,6 +376,18 @@ claude plugin uninstall orquesta
 ```
 
 `--remove` saca la barra de estado y el `Explore` si son nuestros, `CLAUDE_CODE_SUBAGENT_MODEL` si lo puso Orquesta y no cambió, la línea del archivo de arranque del shell (la entrada del PATH de usuario en Windows) y la carpeta `<cuenta>/orquesta/`. No toca `model` ni el esfuerzo de `settings.json` ni la config de git (para la limpieza: `git config --global --unset orquesta.cleanup`).
+
+## Estabilidad
+
+Desde la 3.1.0, la interfaz pública de Orquesta es:
+
+- los comandos `orquesta`, con sus opciones y códigos de salida;
+- la salida JSON que lleva un campo `version`;
+- el formato de `.orquesta.json` que describe [su esquema](schema/orquesta.schema.json);
+- los ajustes de Git `orquesta.*` y las variables de entorno `ORQUESTA_*`;
+- los comandos de barra del plugin.
+
+Una versión minor puede ampliar esa interfaz, pero no quita ni cambia lo que existe. Lo que se depreca sigue funcionando, con un aviso, durante al menos una versión minor, y se quita como pronto en la mayor siguiente. Sale como mucho una versión estable cada dos semanas; los arreglos de seguridad y de pérdida de datos pueden salir antes. Ver también la [política de seguridad](SECURITY.md) y [cómo contribuir](CONTRIBUTING.md).
 
 ## Desarrollo
 

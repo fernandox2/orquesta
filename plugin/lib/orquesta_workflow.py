@@ -77,6 +77,11 @@ def brief_from(source):
 def guard_worktree(root):
     if config_value("orquesta.direct", root, args=("--type=bool",)) == "true":
         return
+    if provider.NAME == "claude":
+        # The Codex package does not bundle orquesta_cuenta.
+        from orquesta_cuenta import cuenta_actual, isolation_level
+        if isolation_level(str(root), cuenta_actual()) == "off":
+            return
     if policy.git_text(root, "remote", "get-url", "origin", required=False) and (
         policy.git_path(root, "--git-dir") == policy.git_path(root, "--git-common-dir")
     ):

@@ -1,6 +1,6 @@
 ---
 name: task
-description: Implements and verifies a repository change in an isolated worktree. Use before editing code, tests or project configuration.
+description: Implements and verifies a repository change in an isolated worktree. When Orquesta's session rules are loaded or the developer asks, use it before editing code, tests or project configuration.
 argument-hint: <request>
 ---
 

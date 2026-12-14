@@ -231,6 +231,8 @@ iniciar_repo() {
   git init -q -b main
   git config user.email eval@example.com
   git config user.name eval
+  git config orquesta.route true
+  git config orquesta.isolate block
   git add -A
   git commit -qm inicio
   git remote add origin https://example.com/demo.git

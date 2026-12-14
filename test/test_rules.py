@@ -13,6 +13,14 @@ class RulesTests(OrquestaTestCase):
         context = "\n".join(path.read_text(encoding="utf-8") for path in RULES)
         self.assertLessEqual(len(context), 1024)
 
+    def test_skills_claude_can_invoke_wait_for_the_rules_or_a_request(self):
+        for path in sorted(PLUGIN_ROOT.glob("skills/*/SKILL.md")):
+            front = path.read_text(encoding="utf-8").split("---")[1]
+            if "disable-model-invocation: true" in front:
+                continue
+            with self.subTest(skill=path.parent.name):
+                self.assertIn("When Orquesta's session rules are loaded or the developer asks", front)
+
     def test_documented_commands_appear_in_help(self):
         result = self.run_orquesta("--help")
         self.assertEqual(result.returncode, 0, result.stderr)

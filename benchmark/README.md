@@ -104,9 +104,11 @@ as pyenv or asdf shims, need their real directories on `PATH`.
 
 Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
 `CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
-runs the plugin copy's `orquesta configure` in that arm, as installation
-requires: subagents without a model use Sonnet, and the Orquesta `Explore` agent
-is installed. The `baseline` arm gets neither. Live `--e2e` runs are not
+runs the plugin copy's `orquesta configure --subagent-model --explore` in that
+arm, so subagents without a model use Sonnet and the Orquesta `Explore` agent is
+installed. Its repository also gets `orquesta.route true` and
+`orquesta.isolate block`, so the arm measures routing with the worktree guard.
+The `baseline` arm gets neither. Live `--e2e` runs are not
 supported on Windows, where `configure` would change your user `PATH`;
 `--offline` works everywhere.
 

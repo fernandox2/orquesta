@@ -10,8 +10,22 @@ from orquesta_platform import IS_WINDOWS, is_dir_link, native_path, same_path, u
 from orquesta_registro import config_key_in_use, config_value, env_value
 
 RAIZ_PLUGIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-OPCIONES = ("--dry-run", "--auto-cleanup", "--no-explore", "--statusline", "--remove")
-USO = "usage: orquesta configure [--dry-run] [--auto-cleanup] [--no-explore] [--statusline] [--remove]"
+CHANGES = (
+    ("--statusline", "install the stable copy and set the Orquesta status line, replacing a custom one"),
+    ("--explore", "install the stable copy and the Orquesta Explore agent, keeping a custom one"),
+    ("--subagent-model", "set CLAUDE_CODE_SUBAGENT_MODEL=sonnet unless it is already defined"),
+    ("--terminal", "install the stable copy and add orquesta to the terminal "
+                   "(shell startup file; user PATH on Windows)"),
+    ("--all", "apply the four changes above, keeping a custom status line or Explore"),
+    ("--auto-cleanup", "set global git config orquesta.cleanup true"),
+)
+SELECTIONS = tuple(option for option, _ in CHANGES)
+OPCIONES = SELECTIONS + ("--dry-run", "--no-explore", "--remove")
+USO = (
+    "usage: orquesta configure [--statusline] [--explore] [--subagent-model] [--terminal] [--all]\n"
+    "                          [--auto-cleanup] [--no-explore] [--dry-run] [--remove]"
+)
+NO_EXPLORE_NOTICE = "--no-explore is deprecated; Explore is only installed with --explore or --all"
 SUBAGENT_MODEL = "CLAUDE_CODE_SUBAGENT_MODEL"
 SUBAGENT_MODEL_VALUE = "sonnet"
 SUBAGENT_MODEL_STATE = "subagent_model"
@@ -28,6 +42,9 @@ class Contexto:
         self.opciones = opciones
         self.acciones = []
         self.avisos = []
+
+    def selected(self, option):
+        return option in self.opciones or "--all" in self.opciones
 
     def registrar(self, texto):
         self.acciones.append(texto)
@@ -162,14 +179,12 @@ def explore_es_nuestro(cuenta):
 
 
 def configurar_explore(ctx):
-    if "--no-explore" in ctx.opciones:
-        return
     destino = cuenta_lib.ruta_explore(ctx.cuenta)
     origen = os.path.join(RAIZ_PLUGIN, cuenta_lib.EXPLORE_RELATIVO)
     if not os.path.lexists(destino):
         ctx.registrar(f"Explore copied to {destino}")
     elif not explore_es_nuestro(ctx.cuenta):
-        ctx.avisar(f"{destino} already has a custom Explore (use --no-explore to skip this check)")
+        ctx.avisar(f"{destino} already has a custom Explore, which was kept")
         return
     elif os.path.islink(destino):
         ctx.registrar(f"Explore: replaced legacy link with a copy at {destino}")
@@ -216,9 +231,11 @@ def mezclar_barra(ajustes, ctx, hechos):
     actual = cuenta_lib.comando_de_barra(ctx.cuenta)
     if comando == actual:
         return False
-    if existente is None or legacy_statusline_before_1x(comando) or "--statusline" in ctx.opciones:
+    ours = existente is None or legacy_statusline_before_1x(comando)
+    if ours or "--statusline" in ctx.opciones:
         ajustes["statusLine"] = {"type": "command", "command": actual}
-        hechos.append("settings.json: Orquesta status line")
+        replaced = "" if ours else ", replacing the custom one"
+        hechos.append(f"settings.json: Orquesta status line{replaced}")
     elif "orquesta-barra" not in comando:
         ctx.avisar("settings.json already has a custom status line (use --statusline to replace it)")
     return False
@@ -292,7 +309,10 @@ def procesar_ajustes(ctx, *transformaciones):
 
 
 def configurar_ajustes(ctx):
-    procesar_ajustes(ctx, mezclar_barra, merge_subagent_model)
+    changes = (("--statusline", mezclar_barra), ("--subagent-model", merge_subagent_model))
+    transforms = [transform for option, transform in changes if ctx.selected(option)]
+    if transforms:
+        procesar_ajustes(ctx, *transforms)
 
 
 def limpieza_global_activada():
@@ -354,12 +374,32 @@ def quitar_todo(ctx):
     ctx.avisar(f"Disable automatic cleanup with git config --global --unset {cleanup_key}")
 
 
+def keep_account_level(ctx):
+    # Without this marker, the stable copy installed here would make a new account look like a legacy one.
+    if ctx.aplicar and not os.path.isdir(cuenta_lib.ruta_estable(ctx.cuenta)):
+        os.makedirs(ctx.cuenta, exist_ok=True)
+        cuenta_lib.record_account_level(ctx.cuenta)
+
+
 def configurar_todo(ctx):
-    configurar_copia_estable(ctx)
+    explore = "--explore" in ctx.opciones or ("--all" in ctx.opciones and "--no-explore" not in ctx.opciones)
+    stable = explore or ctx.selected("--statusline") or ctx.selected("--terminal")
+    if stable or ctx.selected("--subagent-model"):
+        keep_account_level(ctx)
+    if stable:
+        configurar_copia_estable(ctx)
     configurar_ajustes(ctx)
-    configurar_explore(ctx)
-    configurar_shell_rc(ctx)
+    if explore:
+        configurar_explore(ctx)
+    if ctx.selected("--terminal"):
+        configurar_shell_rc(ctx)
     configurar_limpieza_automatica(ctx)
+
+
+def print_changes():
+    print("No changes selected")
+    for option, effect in CHANGES:
+        print(f"{option}: {effect}")
 
 
 def shell_rc():
@@ -398,8 +438,13 @@ def main(argumentos):
     ctx = Contexto(cuenta_lib.cuenta_actual(), shell_rc(), tuple(argumentos))
     if not ctx.aplicar:
         print("Dry run")
+    if "--no-explore" in argumentos:
+        ctx.avisar(NO_EXPLORE_NOTICE)
+    selected = set(argumentos) & set(SELECTIONS + ("--remove",))
     try:
-        if "--remove" in argumentos:
+        if not selected:
+            print_changes()
+        elif "--remove" in argumentos:
             quitar_todo(ctx)
         else:
             configurar_todo(ctx)
@@ -409,7 +454,7 @@ def main(argumentos):
     prefijo = "Would apply: " if not ctx.aplicar else ""
     for accion in ctx.acciones:
         print(f"{prefijo}{accion}")
-    if not ctx.acciones:
+    if selected and not ctx.acciones:
         print("No changes")
     for aviso in ctx.avisos:
         print(f"Notice: {aviso}")
