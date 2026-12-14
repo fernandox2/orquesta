@@ -162,6 +162,7 @@ def run_arm(args, project, env, base, case, task, name, settings):
         print(f"{case.name} {name}: {error or 'no task result'} (exit {exit_code})", file=sys.stderr)
     provider, row = attempts_for(launcher, project, env, run.get("task"))
     attempts = export_attempts(row.get("attempts", []))
+    spent = [attempt.get("api_usd") for attempt in row.get("attempts", [])]
     evidence, changed = capture_change(project, env, base, args.save_patches)
     passes = run.get("status") == "accepted" and exit_code == 0 and seconds <= args.budget
     grade = judge(case, project, env, args.budget) if changed else {"status": "skipped"}
@@ -171,6 +172,7 @@ def run_arm(args, project, env, base, case, task, name, settings):
         "accepted": bool(passes and grade["status"] == "pass"),
         "first_pass": bool(row.get("first_pass")), "escaped_defects": int(passes and grade["status"] == "fail"),
         "tokens": total_tokens(row) if attempts else (0 if row else None),
+        "usd": None if not row or None in spent else round(sum(spent), 6),
         "seconds": seconds, "attempts": attempts, "retries": sum(item["stage"] == "retry" for item in attempts),
         "status": run.get("status") or ("timeout" if exit_code == 124 else "failed"), "exit_code": exit_code,
         "within_budget": seconds <= args.budget, "grader": grade, "change": evidence,
@@ -178,13 +180,16 @@ def run_arm(args, project, env, base, case, task, name, settings):
     }
 
 
-def e2e_env(env, config_dir, data_dir, home, plugin=None):
-    clean = {
-        key: value for key, value in env.items()
-        if key == "CLAUDE_CODE_OAUTH_TOKEN"
-        or not key.startswith(("CLAUDE_CODE_", "ORQUESTA_"))
-        and key not in ("CLAUDECODE", "ANTHROPIC_MODEL", "PWD", "OLDPWD", "ZDOTDIR", "BASH_ENV", "ENV")
-    }
+E2E_PASSTHROUGH = (
+    "CLAUDE_CODE_OAUTH_TOKEN", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME", "SHELL",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+)
+
+
+def e2e_env(env, config_dir, data_dir, home, tmp, plugin=None):
+    kept = {key: env[key] for key in E2E_PASSTHROUGH if key in env}
     path = [
         folder for folder in env.get("PATH", os.defpath).split(os.pathsep)
         if not any(os.path.isfile(launcher) and os.access(launcher, os.X_OK)
@@ -192,8 +197,8 @@ def e2e_env(env, config_dir, data_dir, home, plugin=None):
     ]
     if plugin:
         path.insert(0, str(plugin / "bin"))
-    return {**clean, "PATH": os.pathsep.join(path), "HOME": str(home), "CLAUDE_CONFIG_DIR": str(config_dir),
-            "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
+    return {**kept, "PATH": os.pathsep.join(path), "HOME": str(home), "TMPDIR": str(tmp),
+            "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "DISABLE_AUTOUPDATER": "1"}
 
 
 def configure_arm(launcher, project, env):
@@ -352,7 +357,9 @@ def run_case(args, case, iteration, collection, campaign=None):
                                         ignore=shutil.ignore_patterns("evals", "__pycache__"))
                     home = arm_root / "home"
                     home.mkdir()
-                    arm_env = e2e_env(env, config_dir, arm_root / "measurements", home, plugin)
+                    tmp = arm_root / "tmp"
+                    tmp.mkdir()
+                    arm_env = e2e_env(env, config_dir, arm_root / "measurements", home, tmp, plugin)
                     if shutil.which("claude", path=env.get("PATH")) and not shutil.which("claude", path=arm_env["PATH"]):
                         raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
                     measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
@@ -360,6 +367,7 @@ def run_case(args, case, iteration, collection, campaign=None):
                     results[name] = measurement
                     if measurement["usd"] is None:
                         campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
+                        campaign["unknown"] = True
                     else:
                         campaign["spent"] += measurement["usd"]
                         if name == "workflow":
@@ -399,24 +407,30 @@ def run_case(args, case, iteration, collection, campaign=None):
 
 
 def run_campaign(args, selected, fixtures, collection, data):
-    campaign = {"spent": 0.0, "managed": 0.0, "stop": None}
+    campaign = {"spent": 0.0, "managed": 0.0, "stop": None, "unknown": False}
     capped = args.e2e and not args.offline
-    for index in range(args.runs):
-        for case_index, name in enumerate(selected):
-            if capped and not campaign["stop"]:
-                reserve = 2 * args.max_run_usd + campaign["managed"]
-                if round(campaign["spent"] + reserve, 6) > args.max_cost_usd:
-                    campaign["stop"] = (f"the next pair reserves {reserve:g} USD, "
-                                        f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
-            if campaign["stop"]:
-                break
-            trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
-            if trial:
-                data["pairs"].append(trial)
-                write_json(args.results, data)
-                print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
-    if campaign["stop"]:
-        print(f"Stopped after {campaign['spent']:.2f} USD: {campaign['stop']}", flush=True)
+    finished = False
+    try:
+        for index in range(args.runs):
+            for case_index, name in enumerate(selected):
+                if capped and not campaign["stop"]:
+                    reserve = 2 * args.max_run_usd + campaign["managed"]
+                    if round(campaign["spent"] + reserve, 6) > args.max_cost_usd:
+                        campaign["stop"] = (f"the next pair reserves {reserve:g} USD, "
+                                            f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
+                if campaign["stop"]:
+                    break
+                trial = run_case(args, fixtures[name], index + case_index, collection, campaign)
+                if trial:
+                    data["pairs"].append(trial)
+                    write_json(args.results, data)
+                    print(f"{name} · {trial['provider']} · {trial['trial']}", flush=True)
+        finished = True
+    finally:
+        if capped:
+            lower = campaign["unknown"] or not finished
+            spent = f"{'At least ' if lower else ''}{campaign['spent']:.2f} USD spent"
+            print(f"{spent}. Stopped: {campaign['stop']}" if campaign["stop"] else spent, flush=True)
 
 
 def main():

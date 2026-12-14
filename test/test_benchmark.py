@@ -70,6 +70,23 @@ class BenchmarkTests(unittest.TestCase):
         argv, = calls
         return argv
 
+    def managed_usd(self, attempts):
+        args = Namespace(launcher=Path("orquesta"), budget=60, retries=0, save_patches=False, variant=None)
+        with patch("benchmark.process_output", return_value=(0, "{}", "")), \
+                patch("benchmark.attempts_for", return_value=("claude", {"attempts": attempts} if attempts is not None else {})), \
+                patch("benchmark.export_attempts", return_value=[]), \
+                patch("benchmark.capture_change", return_value=({}, False)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _, measured = run_arm(args, Path.cwd(), {}, "base", Path("case"),
+                                  {"kind": "logic", "brief": "Fix it"}, "workflow", None)
+        return measured["usd"]
+
+    def test_managed_arms_record_the_usd_of_their_attempts(self):
+        self.assertEqual(self.managed_usd([{"api_usd": 0.25}, {"api_usd": 0.5}]), 0.75)
+        self.assertEqual(self.managed_usd([]), 0)
+        self.assertIsNone(self.managed_usd([{"api_usd": 0.25}, {"api_usd": None}]))
+        self.assertIsNone(self.managed_usd(None))
+
     def test_workflow_arm_is_the_full_review_control_only_in_a_variant_experiment(self):
         argv = self.arm_argv("workflow", "compact")
         self.assertEqual(argv[argv.index("--variant"):], ["--variant", "full"])
@@ -98,13 +115,18 @@ class EndToEndTests(unittest.TestCase):
 
     def test_environment_keeps_only_the_token_from_the_outer_session(self):
         env = e2e_env({
-            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
-            "ANTHROPIC_MODEL": "other", "ORQUESTA_MANAGED": "1", "ORQUESTA_DATOS": "old", "CLAUDE_CONFIG_DIR": "mine",
-            "PWD": "repo", "OLDPWD": "repo", "HOME": "mine", "ZDOTDIR": "mine", "BASH_ENV": "mine", "ENV": "mine",
-        }, "config", "data", "home")
+            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "LANG": "C.UTF-8", "HTTPS_PROXY": "proxy",
+            "GIT_CONFIG_GLOBAL": os.devnull, "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "1",
+            "ANTHROPIC_MODEL": "other", "ANTHROPIC_API_KEY": "key", "ANTHROPIC_BASE_URL": "url",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "other", "MAX_THINKING_TOKENS": "1", "DISABLE_PROMPT_CACHING": "1",
+            "ORQUESTA_MANAGED": "1", "ORQUESTA_BENCHMARK": "1", "CLAUDE_CONFIG_DIR": "mine", "GOCACHE": "shared",
+            "PWD": "repo", "OLDPWD": "repo", "HOME": "mine", "TMPDIR": "shared", "ZDOTDIR": "mine",
+            "BASH_ENV": "mine", "ENV": "mine",
+        }, "config", "data", "home", "tmp")
         self.assertEqual(env, {
-            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "CLAUDE_CONFIG_DIR": "config",
-            "ORQUESTA_DATA": "data", "ORQUESTA_BENCHMARK": "1", "HOME": "home",
+            "PATH": "bin", "CLAUDE_CODE_OAUTH_TOKEN": "token", "LANG": "C.UTF-8", "HTTPS_PROXY": "proxy",
+            "GIT_CONFIG_GLOBAL": os.devnull, "CLAUDE_CONFIG_DIR": "config", "ORQUESTA_DATA": "data",
+            "HOME": "home", "TMPDIR": "tmp", "DISABLE_AUTOUPDATER": "1",
         })
 
     def installation(self, folder, name="orquesta"):
@@ -120,8 +142,8 @@ class EndToEndTests(unittest.TestCase):
         clean = self.folder / "clean"
         clean.mkdir()
         path = os.pathsep.join(map(str, (installed, clean, windows)))
-        baseline = e2e_env({"PATH": path}, "config", "data", "home")
-        workflow = e2e_env({"PATH": path}, "config", "data", "home", Path("copy"))
+        baseline = e2e_env({"PATH": path}, "config", "data", "home", "tmp")
+        workflow = e2e_env({"PATH": path}, "config", "data", "home", "tmp", Path("copy"))
         self.assertEqual(baseline["PATH"], str(clean))
         self.assertEqual(workflow["PATH"].split(os.pathsep), [str(Path("copy") / "bin"), str(clean)])
 
@@ -156,7 +178,7 @@ class EndToEndTests(unittest.TestCase):
 
         args = Namespace(director_model="opus", budget=60, launcher="orquesta", save_patches=False)
         with patch("benchmark.process_output", side_effect=director), patch("benchmark.subprocess.run", run):
-            env = e2e_env(GIT_ENV, "config", "data", self.folder)
+            env = e2e_env(GIT_ENV, "config", "data", self.folder, self.folder)
             return run_e2e_arm(args, project, env, base, case, "Set VALUE to 2", "baseline", 5)
 
     def test_usd_and_tokens_exclude_the_director_attempts(self):
@@ -213,11 +235,12 @@ class EndToEndTests(unittest.TestCase):
     def test_the_reserve_grows_with_the_largest_managed_spend(self):
         budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 14.9, managed=[3.0, 1.0])
         self.assertEqual((len(budgets), len(written)), (4, 2))
-        self.assertIn("Stopped after 8.00 USD: the next pair reserves 7 USD", self.output.getvalue())
+        self.assertIn("8.00 USD spent. Stopped: the next pair reserves 7 USD", self.output.getvalue())
 
     def test_a_pair_that_exactly_fits_the_reserve_still_runs(self):
         budgets, written = self.campaign([1.0, 4.0, 1.0, 2.0, 9.0, 9.0], 15.0, managed=[3.0, 1.0])
         self.assertEqual((len(budgets), len(written)), (6, 3))
+        self.assertEqual(self.output.getvalue().splitlines()[-1], "26.00 USD spent")
 
     def test_both_arms_get_the_full_budget_and_the_cap_stops_before_a_pair(self):
         budgets, written = self.campaign([1.5, 1.0, 0.5, 9.0], 6.5)
@@ -227,9 +250,25 @@ class EndToEndTests(unittest.TestCase):
     def test_a_cap_below_one_reserve_starts_no_pair(self):
         self.assertEqual(self.campaign([], 3.9), ([], []))
 
+    def test_the_total_is_reported_as_a_lower_bound_after_an_error(self):
+        def case(args, fixture, iteration, collection, campaign):
+            if iteration:
+                raise RuntimeError("configure failed")
+            campaign["spent"] += 3.0
+            return None
+
+        args = Namespace(e2e=True, offline=False, runs=2, max_cost_usd=100, max_run_usd=2.0,
+                         results=self.folder / "results.json")
+        output = io.StringIO()
+        with patch("benchmark.run_case", side_effect=case), contextlib.redirect_stdout(output), \
+                self.assertRaisesRegex(RuntimeError, "configure failed"):
+            run_campaign(args, ["sample"], {"sample": None}, {}, {"version": 1, "pairs": []})
+        self.assertEqual(output.getvalue().splitlines()[-1], "At least 3.00 USD spent")
+
     def test_an_unknown_cost_stops_right_away(self):
         budgets, written = self.campaign([None], 100)
         self.assertEqual((len(budgets), written), (1, []))
+        self.assertIn("At least 0.00 USD spent. Stopped: unknown cost", self.output.getvalue())
 
     def test_an_unknown_cost_in_the_last_arm_keeps_the_pair(self):
         budgets, written = self.campaign([1.0, None], 100)
@@ -250,6 +289,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertNotIn(key, env)
             home = Path(env["HOME"])
             self.assertEqual((home.parent, list(home.iterdir())), (project.parent, []))
+            self.assertEqual(Path(env["TMPDIR"]).parent, project.parent)
             self.assertEqual(project.name, "project")
             self.assertTrue(project.parent.name.startswith("repo-"))
             for value in env.values():

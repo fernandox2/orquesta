@@ -2,8 +2,8 @@
   "kind": "logic",
   "stratum": "multi-file",
   "language": "python",
-  "prompt": "Rename inventory.get_stock to inventory.stock_level and update every caller, test and the README. Do not leave the old name behind as an alias.",
-  "brief": "Rename inventory.get_stock to inventory.stock_level and update every caller, test and the README. Do not leave the old name behind as an alias.",
+  "prompt": "Rename inventory.get_stock to inventory.stock_level and update every caller, test and the README, so that nothing refers to get_stock any more. Do not leave the old name behind as an alias.",
+  "brief": "Rename inventory.get_stock to inventory.stock_level and update every caller, test and the README, so that nothing refers to get_stock any more. Do not leave the old name behind as an alias.",
   "grade": [
     "python",
     "-m",

@@ -92,10 +92,15 @@ Each arm runs in its own temporary directory, deleted before the next arm
 starts. Its repository has a local `origin`, as most real repositories do, so
 the plugin's checkout guard behaves as it does in real use. The `workflow` arm loads a copy of the plugin without its evals.
 
-Each arm starts with an empty `HOME` and a `PATH` without other Orquesta
-installations, so your shell startup files cannot swap the code under test. The
-`workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner stops if
-removing those directories would also hide `claude`.
+Each arm starts with an empty `HOME` and `TMPDIR` and a `PATH` without other
+Orquesta installations, so your shell startup files cannot swap the code under
+test. The `workflow` arm puts the plugin copy's `bin` first on `PATH`. The runner
+stops if removing those directories would also hide `claude`. From your shell,
+the arms keep only `CLAUDE_CODE_OAUTH_TOKEN` and the locale, terminal, user,
+shell, proxy and certificate variables: API keys, base URLs, model aliases and
+other Claude Code settings cannot change one arm and not the other. Both arms
+run with `DISABLE_AUTOUPDATER=1`. Tools that find themselves through `HOME`, such
+as pyenv or asdf shims, need their real directories on `PATH`.
 
 Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
 `CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
@@ -107,15 +112,17 @@ The `baseline` arm gets neither. Live `--e2e` runs are not
 supported on Windows, where `configure` would change your user `PATH`;
 `--offline` works everywhere.
 
-`--max-run-usd` (default 5) caps only the director session, through Claude
-Code's `--max-budget-usd`, so both arms share it. Managed runs are bounded by
-their time budget and counted once the arm ends. Before each pair the runner
-reserves twice `--max-run-usd` plus the largest managed spend of any `workflow`
-arm so far in the campaign (0 at the start). The cap guarantees only this: the
-campaign stops before a pair when the spent total plus that reserve would pass
-`--max-cost-usd`. A pair whose managed runs cost more than any earlier pair's
-can still exceed the cap by that difference, and the final line reports the
-total spent. The campaign also stops when a cost is unknown. `--director-model`
+`--max-run-usd` (default 5) limits each director session through Claude Code's
+`--max-budget-usd`, the same in both arms. Claude Code checks that limit between
+turns, so a session can finish above it. Managed runs are bounded by their time
+budget and counted once the arm ends. Before each pair the runner reserves twice
+`--max-run-usd` plus the largest managed spend of any `workflow` arm so far in
+the campaign (0 at the start), and it stops when the spent total plus that
+reserve would pass `--max-cost-usd`. The cap is an estimate: a director that
+finishes above its limit, or managed runs costlier than any earlier pair's, can
+take the total past it. The campaign also stops when a cost is unknown. Its
+final line reports the total spent, even after an error or an interruption, and
+says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
 
@@ -161,10 +168,12 @@ from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the defau
 `--variant full` to remain the control; without one it measures the default.
 
 Freeze the chosen variant before running `--split holdout` without `--case`.
-This exercises the five reserved Python cases. Use a new results file for each
+This exercises all 25 reserved cases in Python, TypeScript and Go; repeat
+`--case` to run a subset, such as the Python ones. Use a new results file for each
 campaign and commit the runner, launcher and fixtures ahead of each run.
 `orquesta benchmark <file> --json` reports the direct and full-workflow
-comparisons. `--release-check` applies the existing release gate.
+comparisons. These are managed pairs, so `--release-check` fails on them: release
+evidence comes from an [end-to-end campaign](#end-to-end-trials).
 
 The version 1 format accepts earlier pairs and adds `variant` to matched
 comparisons. New attempts include requested and observed models, configured and
@@ -206,8 +215,10 @@ groups so repeated trials of one task do not substitute for different workloads.
 A group qualifies on held-out cases when the candidate has no more escaped
 defects than direct, the 5th percentile of the acceptance rate difference is at
 least -5 points, and the lower bound of the USD savings interval is positive.
-This needs at least five distinct cases and `usd` on every run. Token and time
-intervals are informative.
+This needs at least five distinct cases and `usd` on every run. Claude runs
+record it from the cost of each attempt. Codex runs do not record cost yet, so
+Codex groups cannot qualify or enable adaptive routing with `--certify` until
+they do. Token and time intervals are informative.
 
 The release check uses only `e2e` pairs, and groups never mix modes. It also
 requires 24 distinct held-out cases, at least four in each stratum, and a median candidate-to-direct cost ratio of at most 1.10 in
