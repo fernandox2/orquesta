@@ -2,6 +2,10 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.4 · 2026-12-14
+
+- **Fixes.** A background `orquesta run --task` or `review --task` keeps its task when the turn ends and records its checks and review.
+
 ## 3.1.0-rc.3 · 2026-12-14
 
 - **Experimental features need an opt-in.** `impact`, `rename`, `follow`, `resume`, `review --incremental` and `run --incremental-review` are off until `git config orquesta.experimental true` or `ORQUESTA_EXPERIMENTAL=1`. They are outside the public interface, and the task skills no longer mention them. [Experimental features](docs/experimental.md)

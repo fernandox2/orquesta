@@ -3,6 +3,7 @@ import json
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import orquesta_ledger as ledger
@@ -438,9 +439,13 @@ def explore(root, task, selected, questions, time_left):
     return [investigate(question) for question in questions]
 
 
+def gate_seconds(data):
+    return 2 * sum(item.get("timeout", 300) for item in (*data.get("checks", []), *data.get("benchmarks", [])))
+
+
 def execute(root, data, base, kind, decision, task, brief, questions, timeout, retries,
             baseline=False, budget=None, variant="full", cache=False, review_variant="compact", fast_feedback=False,
-            incremental_review=False):
+            incremental_review=False, held=None):
     selected = decision["selected"]
     if kind != "query":
         guard_worktree(root)
@@ -455,9 +460,7 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
     fallback_possible = (review_variant != "full" and kind in ("mechanical", "logic") and not baseline
                          and (incremental_review or "compact" in provider.REVIEW_VARIANTS))
     agent_calls = 3 if fallback_possible else 2
-    ttl = (timeout + 30) * (len(questions) + agent_calls * (retries + 1)) + sum(
-        item.get("timeout", 300) for item in (*data.get("checks", []), *data.get("benchmarks", []))
-    ) * 2 * (retries + 1) + 60
+    ttl = (timeout + 30) * (len(questions) + agent_calls * (retries + 1)) + gate_seconds(data) * (retries + 1) + 60
     if fast_feedback:
         ttl += sum(item.get("timeout", 300) for item in data.get("checks", []) if item.get("fast_feedback")) * (retries + 1)
     deadline = time.monotonic() + budget if budget else None
@@ -469,8 +472,10 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
         return remaining
 
     try:
-        with ledger.reserve(account, capacity(windows), slots, ttl,
-                            root if kind != "query" else None, allow_serial=True) as granted:
+        with ExitStack() as local:
+            granted = (held or local).enter_context(ledger.reserve(
+                account, capacity(windows), slots, ttl, root if kind != "query" else None,
+                allow_serial=True, task=task))
             if selected["parallel"] and granted == 1:
                 sequential = {**selected, "parallel": False}
                 sequential["signature"] = signature(sequential)
@@ -546,7 +551,7 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     report = policy.apply_review(report, review)
                     report["review"] = review
                 if report["status"] == "pass":
-                    # The caller publishes this candidate after releasing the lease and recording quota.
+                    # The caller publishes this candidate after recording quota.
                     return "accepted", result["text"], report
                 ledger.record_check(task, provider.NAME, report)
                 if attempt == retries or "pending" in check_states:
