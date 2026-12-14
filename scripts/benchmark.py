@@ -202,8 +202,9 @@ def e2e_env(env, config_dir, data_dir, home, tmp, plugin=None):
 
 
 def configure_arm(launcher, project, env):
-    configured = subprocess.run([launcher, "configure", "--subagent-model", "--explore"], cwd=project, env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=60)
+    configured = subprocess.run([launcher, "configure", "--subagent-model", "--explore"], cwd=project, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                                check=False, timeout=60)
     if configured.returncode:
         raise RuntimeError(f"orquesta configure failed: {configured.stdout}{configured.stderr}")
 
