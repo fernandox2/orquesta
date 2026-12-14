@@ -398,7 +398,7 @@ def new_symbol_links(root, comparison, time_left):
             location = f"{link['path']}:{link['line']}:{sites[0].start() + 1}"
             args = [sys.executable, "-B", str(Path(__file__).with_name("orquesta_main.py")), "impact", location, "--json"]
             try:
-                code, output, _ = process_output(args, root, "", timeout, os.environ)
+                code, output, _ = process_output(args, root, "", timeout, {**os.environ, "ORQUESTA_EXPERIMENTAL": "1"})
             except OSError:
                 code, output = 1, ""
             analysis = json_object(output) if code == 0 and len(output) <= 512 * 1024 else {}

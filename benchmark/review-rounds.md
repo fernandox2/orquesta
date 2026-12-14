@@ -63,6 +63,8 @@ python3 scripts/benchmark_review_rounds.py --provider codex \
   --runs 3 --timeout 180 --results codex-review-rounds.json
 ```
 
+`review --incremental` is [experimental](../docs/experimental.md). The runner sets `ORQUESTA_EXPERIMENTAL=1`, and running it by hand needs that or `git config orquesta.experimental true`.
+
 All arms use the same brief and fixed model. Both controls and all first rounds request `review --full --risk logic`. The evidence arm adds `--incremental` to its seed and uses `--incremental` alone in its second round. The two controls use ordinary independent review throughout. The first round presents the PR-base diff in every arm. Each second
 round checks out the same committed head. The **full PR** arm receives the
 original base and fresh review state. The **latest diff** arm receives the

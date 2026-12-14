@@ -20,6 +20,7 @@ class SuccessiveReviewTests(unittest.TestCase):
         fixture = fixtures.WorkflowTests("test_standalone_packages_execute_and_use_only_their_own_provider")
         fixture.setUp()
         fixture.env.pop("PYTHONPATH", None)
+        fixture.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.addCleanup(fixture.doCleanups)
         if provider == "codex":
             fixture.use_codex()

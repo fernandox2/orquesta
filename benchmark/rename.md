@@ -13,6 +13,8 @@ The size checks deliberately make a change to an identifier observable outside t
 
 ## Using the result
 
+`rename` is [experimental](../docs/experimental.md). Turn it on with `git config --global orquesta.experimental true` or `ORQUESTA_EXPERIMENTAL=1`.
+
 ```sh
 orquesta rename model.py:1:5 --to quantity
 orquesta rename model.py:1:5 --to quantity --check --json

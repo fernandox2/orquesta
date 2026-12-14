@@ -25,10 +25,29 @@ class TaskTests(OrquestaTestCase):
     def task(self, *args, cwd=None, env=None):
         return self.run_orquesta("task", *args, cwd=cwd or self.repo, env_extra=env)
 
+    def test_task_stays_in_the_current_account_by_default(self):
+        for env, label, config_dir in (
+            ({}, "default", None),
+            ({"CLAUDE_CONFIG_DIR": str(self.second)}, "second", str(self.second)),
+        ):
+            with self.subTest(label=label):
+                result = self.task("new-task", env=env)
+                self.assertEqual((result.returncode, result.stdout), (0, f"task new-task in {label}\n"), result.stderr)
+                self.assertEqual(self.fake_calls("claude")[-1]["env"].get("CLAUDE_CONFIG_DIR"), config_dir)
+        self.assertEqual(len(self.fake_calls("claude")), 2)
+
+    def test_account_pick_setting_and_explicit_label(self):
+        for scope in ("--global", "--local"):
+            with self.subTest(scope=scope):
+                self.git("config", scope, "orquesta.accountPick", "auto", cwd=self.repo)
+                self.assertEqual(self.task("new-task").stdout, "task new-task in second\n")
+                self.assertEqual(self.task("new-task", "-a", "default").stdout, "task new-task in default\n")
+                self.git("config", scope, "--unset", "orquesta.accountPick", cwd=self.repo)
+
     def test_new_task_picks_account_and_launches_from_main_checkout(self):
         caller = Path(self.tmp, "linked worktree")
         self.git("worktree", "add", "-qb", "caller", str(caller), cwd=self.repo)
-        result = self.task("new-task", "add a café", cwd=caller)
+        result = self.task("new-task", "add a café", "--account", "auto", cwd=caller)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "task new-task in second\n", ""))
         calls = self.fake_calls("claude")
         self.assertEqual(len(calls), 3)
@@ -109,7 +128,7 @@ class TaskTests(OrquestaTestCase):
 
     def test_selection_failure_does_not_start_task(self):
         self.env["ORQUESTA_ACCOUNTS"] = str(self.default)
-        result = self.task("task")
+        result = self.task("task", "--account", "auto")
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("no accounts are signed in", result.stderr)
         self.assertEqual([call["argv"] for call in self.fake_calls("claude")], [["auth", "status", "--json"]])

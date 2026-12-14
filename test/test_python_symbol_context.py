@@ -16,6 +16,7 @@ class PythonSymbolContextTests(OrquestaTestCase):
         super().setUp()
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
         self.rename_fixture_checks(self.repo)
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.model = self.repo / "pricing.py"
         self.model.write_text("def price(): return 7\ncurrency = 'CLP'\n")
         (self.repo / ".gitignore").write_text("__pycache__/\n.venv/\n")

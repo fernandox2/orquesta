@@ -77,7 +77,8 @@ def replay(launcher, case):
         feed = root / "observation.json"
         env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
                "ORQUESTA_FOLLOW_FIXTURE": str(feed), "ORQUESTA_DATA": str(root / "data"),
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "ORQUESTA_PYTHON": sys.executable}
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "ORQUESTA_PYTHON": sys.executable,
+               "ORQUESTA_EXPERIMENTAL": "1"}
         command = [sys.executable, str(launcher)] if launcher.suffix == ".py" else [str(launcher)]
         required = [flag for name in case["required"] for flag in ("--require", name)]
         feed.write_text(json.dumps(view(case, case["initial"])), encoding="utf-8")

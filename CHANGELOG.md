@@ -2,6 +2,11 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.3 · 2026-12-14
+
+- **Experimental features need an opt-in.** `impact`, `rename`, `follow`, `resume`, `review --incremental` and `run --incremental-review` are off until `git config orquesta.experimental true` or `ORQUESTA_EXPERIMENTAL=1`. They are outside the public interface, and the task skills no longer mention them. [Experimental features](docs/experimental.md)
+- **`orquesta task` stays in the current account.** `--account auto`, or `git config orquesta.accountPick auto`, picks the account with the most remaining quota as before. [Using several accounts](docs/accounts.md)
+
 ## 3.1.0-rc.2 · 2026-12-13
 
 - **Adoption levels.** A new installation only measures. Hooks record usage, with no rules, routing guidance or edit guard. `git config orquesta.route true` turns on routing. `git config orquesta.isolate block` or `ask`, or `"isolation": "worktree"` in `.orquesta.json`, requires a worktree before edits in a shared checkout, and `orquesta run` needs one under both. The `orquesta:task` and `orquesta:deep` skills tell Claude to wait until routing is on or you ask. Accounts set up with `orquesta configure` before 3.1 keep routing and blocking, and each account shows its level once.

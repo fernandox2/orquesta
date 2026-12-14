@@ -13,6 +13,7 @@ import orquesta_policy as policy
 import orquesta_provider as provider
 import orquesta_route as router
 import orquesta_workflow as workflow
+from orquesta_registro import experimental_enabled, experimental_notice
 from orquesta_usage import json_object, session_cursor
 
 
@@ -78,7 +79,8 @@ def parser_for(command):
     if command == "review":
         parser.add_argument("--model")
         parser.add_argument("--full", action="store_true", help="use full independent review for this round")
-        parser.add_argument("--incremental", action="store_true", help="pilot: collect and compare review evidence across rounds")
+        parser.add_argument("--incremental", action="store_true",
+                            help="experimental: collect and compare review evidence across rounds")
         parser.add_argument("--output", type=Path, help="write the review evidence for CI")
     if command == "verify":
         parser.add_argument("--ci", action="store_true", help="verify an unmodified committed checkout")
@@ -86,7 +88,8 @@ def parser_for(command):
         parser.add_argument("--output", type=Path, help="write verification results as JSON")
     if command == "run":
         parser.add_argument("--fast-feedback", action="store_true", help="try the configured focused tests before full checks")
-        parser.add_argument("--incremental-review", action="store_true", help="pilot: reuse evidence in successive independent reviews")
+        parser.add_argument("--incremental-review", action="store_true",
+                            help="experimental: reuse evidence in successive independent reviews")
         parser.add_argument("--retries", type=int, choices=range(4), default=0)
         parser.add_argument("--baseline", action="store_true", help="measure direct implementation and project checks")
         parser.add_argument("--budget", type=positive, help="total seconds available to agents and checks")
@@ -550,6 +553,15 @@ def main(command, argv):
             return track(args.event)
         if command == "quota":
             return quota_command(args)
+        option = next((flag for flag, name in (("--incremental", "incremental"),
+                                               ("--incremental-review", "incremental_review"))
+                       if getattr(args, name, False)), None)
+        if option and not experimental_enabled():
+            error = policy.WorkflowError(experimental_notice(option))
+            if not args.json:
+                raise error
+            print_json({"error": str(error)})
+            return 1
         root, repo, base, data, attached, source = action_context(command, args)
         if command == "route":
             return route_command(args, root, repo, base, data, attached, source)

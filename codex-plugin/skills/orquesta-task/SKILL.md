@@ -12,4 +12,4 @@ Use the bundled launcher from the session context or the package's `bin/orquesta
 5. For direct logic or critical changes, pass the original brief to `orquesta review --brief -`. It runs the checks first and stops on a failed or pending required check. Run `orquesta verify` for every change. Use the same task ID for review and verification. Fix confirmed blockers and verify again against the final content.
 6. Report the change, the evidence, and any remaining blockers. Integrate only with explicit user or project authorization. Use `orquesta wait-ci <number>` when waiting for a PR's checks.
 
-Use `impact FILE:LINE:COLUMN` to locate references before a refactor. Preview `rename ... --to NAME` before applying it. During retries, `run --fast-feedback` can use focused tests configured by the project. For a failed CI run use `wait-ci <number> --diagnose`. When following a PR across sessions use `follow <number> --until approval` and `resume <number>` to recover the current head and next action.
+During retries, `run --fast-feedback` can use focused tests configured by the project. For a failed CI run use `wait-ci <number> --diagnose`.

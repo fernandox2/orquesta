@@ -67,6 +67,7 @@ class FollowTests(OrquestaTestCase):
                 sys.exit(4)
         """)
         self.env["ORQUESTA_PYTHON"] = sys.executable
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.env["TEST_PR_STATE"] = str(self.feed)
         # Ordinary PR publications follow the fixture's reviews at 08:55 UTC.
         self.fixture_clock = int(datetime(2026, 12, 12, 8, 55, tzinfo=timezone.utc).timestamp())

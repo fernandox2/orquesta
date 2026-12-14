@@ -72,9 +72,12 @@ LEGACY_NAMES = {
 
 
 def usage():
+    from orquesta_registro import experimental_enabled
+    hidden = () if experimental_enabled() else SHARED_COMMANDS
     width = max(len(name) for name in COMMANDS)
     lines = ["usage: orquesta <command> [args...]", "", "commands:"]
-    lines += ["  %-*s  %s" % (width, name, description) for name, (_, description) in COMMANDS.items()]
+    lines += ["  %-*s  %s" % (width, name, description)
+              for name, (_, description) in COMMANDS.items() if name not in hidden]
     lines += ["", "options:", "  -h, --help  show this help", "  --version   show the version"]
     return "\n".join(lines) + "\n"
 
@@ -99,6 +102,11 @@ def unknown_command(name):
 
 
 def dispatch(name, args):
+    if name in SHARED_COMMANDS:
+        from orquesta_registro import experimental_enabled, experimental_notice
+        if not experimental_enabled():
+            sys.stderr.write(experimental_notice("orquesta %s" % name) + "\n")
+            return EXIT_USAGE
     module_name = COMMANDS[name][0]
     path = os.path.join(LIB_DIR, (module_name or "cmd_workflow") + ".py")
     if not os.path.isfile(path):

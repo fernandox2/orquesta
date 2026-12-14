@@ -13,6 +13,7 @@ class TypeScriptModuleNamespaceTests(OrquestaTestCase):
         library = os.environ.get("ORQUESTA_TEST_TYPESCRIPT")
         if not library:
             self.skipTest("Set ORQUESTA_TEST_TYPESCRIPT to a local TypeScript package")
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
         self.rename_fixture_checks(self.repo)
         (self.repo / ".gitignore").write_text("node_modules/\n")

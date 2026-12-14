@@ -138,6 +138,16 @@ def config_value(key, directory=None, default=None, args=()):
     return default
 
 
+def experimental_enabled():
+    return (os.environ.get("ORQUESTA_EXPERIMENTAL") == "1"
+            or config_value("orquesta.experimental", args=("--type=bool",)) == "true")
+
+
+def experimental_notice(feature):
+    return (f"{feature} is experimental. Turn it on with git config --global orquesta.experimental true"
+            " or ORQUESTA_EXPERIMENTAL=1.")
+
+
 def config_key_in_use(key, directory=None, args=()):
     old = CONFIG_ALIASES.get(key)
     if not old or _config_entry(key, directory, args):

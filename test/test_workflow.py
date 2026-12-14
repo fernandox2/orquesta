@@ -587,6 +587,7 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(len(self.fake_calls("claude")), 1)
 
     def test_claimless_seed_uses_full_review_with_read_tools(self):
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         write_file(self.root / "code.py", "ANSWER = 42\n")
         self.git("add", "-A", cwd=self.root)
         self.git("commit", "-qm", "first head", cwd=self.root)
