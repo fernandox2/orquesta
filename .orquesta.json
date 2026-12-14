@@ -1,4 +1,5 @@
 {
+  "$schema": "https://raw.githubusercontent.com/fernandox2/orquesta/main/schema/orquesta.schema.json",
   "version": 1,
   "checks": [
     {
