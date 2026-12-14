@@ -166,7 +166,8 @@ from Git and Python syntax before editing. Since 3.0.0-rc.5 compact is the defau
 `--variant full` to remain the control; without one it measures the default.
 
 Freeze the chosen variant before running `--split holdout` without `--case`.
-This exercises the five reserved Python cases. Use a new results file for each
+This exercises all 25 reserved cases in Python, TypeScript and Go; repeat
+`--case` to run a subset, such as the Python ones. Use a new results file for each
 campaign and commit the runner, launcher and fixtures ahead of each run.
 `orquesta benchmark <file> --json` reports the direct and full-workflow
 comparisons. These are managed pairs, so `--release-check` fails on them: release
