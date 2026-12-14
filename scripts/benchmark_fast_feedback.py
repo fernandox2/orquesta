@@ -79,6 +79,7 @@ def trial(args, language, wide, fast):
         case.setUp()
         command, runner = python_fixture(case, wide) if language == "python" else typescript_fixture(case, args, wide)
         case.policy["checks"] = [{"id": "suite", "paths": ["**"], "command": command, "fast_feedback": runner}]
+        case.policy["review_threshold"] = {"files": 0, "lines": 0}
         case.commit_policy()
         flags = ["--fast-feedback"] if fast else []
         cli = Path(case.plugin_root) / "bin" / ("orquesta.cmd" if os.name == "nt" else "orquesta")

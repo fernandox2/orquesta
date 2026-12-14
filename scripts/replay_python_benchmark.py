@@ -36,7 +36,7 @@ def replay(project, case, trial, arm, env):
         if report["fingerprint"] != current["fingerprint"]:
             raise ValueError("The verification does not match the saved change")
         receipt = report.get("review")
-        if receipt:
+        if receipt and receipt.get("required", True):
             editors = {a["session"] for a in arm["attempts"] if a["stage"] in ("implement", "retry")}
             if receipt["fingerprint"] != current["fingerprint"] or receipt["base"] != base or receipt["session"] in editors:
                 raise ValueError("Invalid independent review receipt")

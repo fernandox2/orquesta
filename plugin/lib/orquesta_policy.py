@@ -102,7 +102,8 @@ def in_scope(path, patterns):
 
 
 POLICY_KEYS = ("$schema", "version", "isolation", "checks", "benchmarks", "critical_paths",
-               "mechanical_paths", "performance_paths", "time_margin")
+               "mechanical_paths", "performance_paths", "time_margin", "review_threshold")
+REVIEW_THRESHOLD = {"files": 2, "lines": 30}
 ENTRY_KEYS = ("id", "command", "paths", "cwd", "timeout", "minimum_risk")
 CHECK_KEYS = (*ENTRY_KEYS, "fast_feedback")
 BENCHMARK_KEYS = (*ENTRY_KEYS, "max_ratio")
@@ -147,6 +148,10 @@ def validate_policy(policy):
     margin = policy.get("time_margin", 0.10)
     if not number(margin) or not 0 <= margin <= 1:
         raise WorkflowError("time_margin must be between 0 and 1")
+    threshold = policy.get("review_threshold", {})
+    if not isinstance(threshold, dict) or set(threshold) - set(REVIEW_THRESHOLD) or not all(
+            type(value) is int and value >= 0 for value in threshold.values()):
+        raise WorkflowError("review_threshold accepts files and lines as integers of 0 or more")
     return policy
 
 
@@ -359,6 +364,68 @@ def snapshot(root, base, policy):
     contents = [(path, mode, hashes[path] if digest is None else digest) for path, mode, digest in entries_]
     fingerprint = hashlib.sha256(json.dumps([base, policy, contents], sort_keys=True).encode()).hexdigest()
     return {"base": base, "fingerprint": fingerprint, "paths": paths, "untracked": untracked}
+
+
+def new_file_lines(file):
+    if file.is_symlink():
+        return 1
+    if not file.is_file():
+        return None
+    data = file.read_bytes()
+    if b"\0" in data[:8000]:
+        return None
+    return data.count(b"\n") + bool(data and not data.endswith(b"\n"))
+
+
+def change_summary(root, current):
+    rows = {}
+    stats = git(root, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                "--ignore-submodules=none", current["base"], "--")
+    for entry in split_paths(stats):
+        added, removed, path = entry.split("\t", 2)
+        # A submodule shows as one changed line whatever it brings in, so it counts like a binary file.
+        opaque = added == "-" or ((root / path).is_dir() and not (root / path).is_symlink())
+        rows[path] = (None, None) if opaque else (int(added), int(removed))
+    for path in current["untracked"]:
+        added, removed = rows.get(path, (0, 0))
+        lines = new_file_lines(root / path)
+        rows[path] = (None, None) if added is None or lines is None else (added + lines, removed)
+    files = [{"path": path, "insertions": added, "deletions": removed}
+             for path, (added, removed) in sorted(rows.items())]
+    return {"files": files, "insertions": sum(row["insertions"] or 0 for row in files),
+            "deletions": sum(row["deletions"] or 0 for row in files)}
+
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def change_lines(changes, limit=20, width=20):
+    files = changes["files"]
+    lines = []
+    for row in files[:limit]:
+        added, removed = row["insertions"], row["deletions"]
+        if added is None:
+            lines.append(f" {row['path']} | Bin")
+            continue
+        scale = min(1, width / max(added + removed, 1))
+        bar = "+" * math.ceil(added * scale) + "-" * math.ceil(removed * scale)
+        lines.append(f" {row['path']} | {added + removed} {bar}".rstrip())
+    if len(files) > limit:
+        lines.append(f" {plural(len(files) - limit, 'more file')}")
+    lines.append(f" {plural(len(files), 'file')} changed, {plural(changes['insertions'], 'insertion')}(+), "
+                 f"{plural(changes['deletions'], 'deletion')}(-)")
+    return lines
+
+
+def small_change(changes, policy):
+    limits = {**REVIEW_THRESHOLD, **policy.get("review_threshold", {})}
+    files = changes["files"]
+    lines = changes["insertions"] + changes["deletions"]
+    if (not files or len(files) > limits["files"] or lines > limits["lines"]
+            or any(row["insertions"] is None for row in files)):
+        return None
+    return f"small change: {plural(len(files), 'file')}, {plural(lines, 'line')}"
 
 
 def verification_state_matches(root, data, current, head):
@@ -863,6 +930,7 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         raise WorkflowError("Cannot identify the verification state in this worktree")
     extra = extra_gate_keys(benchmarks, review_task if risk != "mechanical" else None, current["fingerprint"])
     generations = {key: check_generation(cache_file, key) for key in extra.values()}
+    small = small_change(change_summary(root, current), policy) if risk == "logic" else None
     git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
     if not git_check:
         invalidate_generation(cache_file, extra["git-diff"])
@@ -924,11 +992,12 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         report["review_task"] = review_task
         if check_generation(cache_file, extra["independent-review"]) != generations[extra["independent-review"]]:
             report["checks"].append({"id": "snapshot", "status": "pending", "detail": "a newer review invalidated verification"})
-    return apply_review(report, review, require_review)
+    return apply_review(report, review, require_review, small)
 
 
-def apply_review(report, review, require_review=True):
+def apply_review(report, review, require_review=True, small=None):
     risk = report["risk"]
+    report = {key: value for key, value in report.items() if key != "review"}
     results = [result for result in report["checks"] if result["id"] != "independent-review"]
     if risk != "mechanical" and require_review:
         valid = (isinstance(review, dict) and review.get("version") == 1
@@ -942,9 +1011,14 @@ def apply_review(report, review, require_review=True):
             if generation is not None:
                 valid = review.get("task") == task and review.get("review_generation") == generation
         status = "pending" if not valid else ("fail" if review["blocking"] else "pass")
-        results.append({"id": "independent-review", "status": status,
-                        "reviewer": review.get("model") if valid else None,
-                        "findings": len(review["blocking"]) if valid else None})
+        blocked_before = task and report["check_generations"].get(
+            review_generation_key(task, report["fingerprint"])) is not None
+        if small and not valid and not blocked_before:
+            report["review"] = {"required": False, "reason": small}
+        else:
+            results.append({"id": "independent-review", "status": status,
+                            "reviewer": review.get("model") if valid else None,
+                            "findings": len(review["blocking"]) if valid else None})
     state = "pass" if all(result["status"] == "pass" for result in results) else (
         "fail" if any(result["status"] == "fail" for result in results) else "pending"
     )

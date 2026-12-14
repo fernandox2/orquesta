@@ -580,7 +580,8 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                     report["fast_feedback"] = list(feedback_history)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]
                 review = None
-                if not baseline and risk != "mechanical" and all(state == "pass" for state in check_states):
+                if (not baseline and risk != "mechanical" and "review" not in report
+                        and all(state == "pass" for state in check_states)):
                     if capacity(provider.quota()) == 0:
                         raise policy.WorkflowError("Quota reached the reserve limit before independent review")
                     reviewer = selected["review"] if risk == kind else None

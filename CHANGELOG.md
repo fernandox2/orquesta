@@ -2,6 +2,12 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.7 · 2026-12-14
+
+- **Review threshold.** A `logic` change that touches at most 2 files and 30 changed lines against the base, new files included, no longer requires independent review. Binary files and submodules always count as over the limit. Critical changes are still always reviewed. Set `"review_threshold": {"files": 2, "lines": 30}` in `.orquesta.json`; 0 and 0 reviews every logic change. A review that exists is still recorded and can block.
+- **Fast path for small changes.** The director makes them in its own session, without the task skill or `orquesta route`, and then runs `orquesta verify --task <id> --risk <mechanical|logic>`. On a task without a route, `verify` records one, so the task can end accepted.
+- **Change summary.** The `orquesta run` receipt lists the changed files with their insertions and deletions, as text and as `changes` in JSON.
+
 ## 3.1.0-rc.6 · 2026-12-14
 
 - **Fewer director turns.** `orquesta run` started for a change from a guarded main checkout creates the task worktree and runs there, and reports its path. It still refuses when tracked files have uncommitted changes, or when `.orquesta.json` is there but untracked.

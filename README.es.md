@@ -7,8 +7,8 @@ Claude. **Orquesta para Codex** usa modelos de Codex. Comparten el motor que
 elige cómo resolver una tarea y cómo verificar el cambio.
 
 Cada plugin asigna un director, un implementador y un modelo para las
-investigaciones. Los cambios de lógica y los críticos pasan por una revisión
-independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
+investigaciones. Los cambios críticos, y los de lógica que no son chicos, pasan
+por una revisión independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
 la revisión, los reintentos y los intentos que fallan.
 
 ## Versiones disponibles
@@ -112,7 +112,7 @@ Fija `language` desde `/config` en Claude Code o agrega `"language": "spanish"` 
 
 ## Uso
 
-Con el enrutamiento activo, en cualquier sesión basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos.
+Con el enrutamiento activo, en cualquier sesión basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos. Un cambio chico, de hasta 2 archivos y 30 líneas cambiadas y no crítico, lo hace la sesión actual directamente y lo comprueba con `orquesta verify --task <id> --risk <mechanical|logic>`, que además registra la ruta de la tarea.
 
 | Comando | Qué hace |
 |---|---|
@@ -177,14 +177,19 @@ compartida por todos sus worktrees. Orquesta lee la política del commit base,
 después la del árbol de trabajo y por último la local, y `route --explain` y
 `verify` indican cuál usaron. Declara los comandos de la política como
 listas de argumentos y acota sus rutas por componente. El código requiere un
-control aplicable. Los cambios de lógica también requieren una revisión
-independiente. En las rutas sensibles a rendimiento, mide la misma operación
+control aplicable. Los cambios críticos siempre requieren una revisión
+independiente y los mecánicos nunca. Un cambio de lógica la requiere cuando,
+contra la base, toca más de 2 archivos o más de 30 líneas entre agregadas y
+quitadas, con los archivos nuevos incluidos; un archivo binario o un submódulo
+siempre cuentan como por encima del límite. El límite se cambia con
+`"review_threshold": {"files": 2, "lines": 30}`; con 0 y 0 se revisa todo cambio
+de lógica. Una revisión que ya existe se registra igual y puede bloquear. En las rutas sensibles a rendimiento, mide la misma operación
 antes y después con el umbral de la política.
 
 | Comando | Uso |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Muestra ruta, modelo, esfuerzo, cuota y tamaño de la muestra. `--json` permite automatizar. |
-| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión según el riesgo. Desde un checkout principal protegido, crea el worktree de la tarea. |
+| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión cuando corresponde. Su recibo resume los archivos cambiados. Desde un checkout principal protegido, crea el worktree de la tarea. |
 | `orquesta review --brief -` | Ejecuta los controles del cambio y lo revisa con su encargo original. Se detiene si un control falla. |
 | `orquesta verify --base <sha>` | Ejecuta los controles y valida la revisión para el contenido del cambio. |
 | `orquesta metrics report --json` | Exporta tokens, tiempo, resultados e intentos. |

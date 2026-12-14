@@ -7,7 +7,7 @@ uses Claude models. **Orquesta for Codex** uses Codex models. Both support local
 routing, worktree isolation, project checks, independent review, and usage measurement.
 
 Each plugin assigns a director, an implementer and a model for investigations.
-Logic and critical changes receive independent review from a new session.
+Critical changes, and logic changes above a small size, receive independent review from a new session.
 Orquesta measures coordination, verification, review, retries and failed attempts.
 
 ## Available versions
@@ -112,7 +112,7 @@ Set `language` from `/config` in Claude Code or add `"language": "spanish"` to `
 
 ## Usage
 
-With routing on, make a request in any session. The director classifies it, chooses a route and effort, delegates, and creates the worktree when the request requires file changes.
+With routing on, make a request in any session. The director classifies it, chooses a route and effort, delegates, and creates the worktree when the request requires file changes. A small change, up to 2 files and 30 changed lines and not critical, is made directly in the current session and checked with `orquesta verify --task <id> --risk <mechanical|logic>`, which also records the task's route.
 
 | Command | What it does |
 |---|---|
@@ -177,14 +177,19 @@ directory instead, where every worktree shares it. Orquesta reads the base
 commit's policy, then the working tree's, then the local one, and
 `route --explain` and `verify` name the one they used. Each check declares its
 command as an argument array and scopes it to file patterns. Changes to source files need a
-matching check. Critical paths and changed behavior require independent review.
+matching check. Critical changes always require independent review, and
+mechanical ones never do. A logic change requires it when, against the base, it
+touches more than 2 files or more than 30 added plus removed lines, new files
+included; a binary file or a submodule always counts as over the limit. Change
+the limit with `"review_threshold": {"files": 2, "lines": 30}`; 0 and 0 reviews
+every logic change. A review that exists is still recorded and can block.
 Use `performance_paths` and `benchmarks` to measure performance-sensitive
 changes with the same command on the base and the proposed tree.
 
 | Command | Use |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Inspect the route, effort, quota and sample size. Use `--json` for automation. |
-| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review. From a guarded main checkout, it creates the task's linked worktree. |
+| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review when required. Its receipt summarizes the changed files. From a guarded main checkout, it creates the task's linked worktree. |
 | `orquesta review --brief -` | Run the change's checks, then obtain review evidence for it, using the original brief from stdin. Stops if a check fails. |
 | `orquesta verify --base <sha>` | Execute the relevant checks and validate the review for that content. |
 | `orquesta metrics report --json` | Export attempts, elapsed time, token usage, quota observations and outcomes. |
