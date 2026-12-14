@@ -165,6 +165,28 @@ first pair at `2a01de6` is excluded: Claude Code had removed the token from its
 commands, so the managed runs could not log in and the director made the change
 itself. [Results](results/claude-e2e-pilot.json)
 
+#### Second round: 3.1.0-rc.6
+
+A second round ran the same cases once each at `4e1f5ae`, with Claude Code
+2.1.347. That revision lets `orquesta run` create the task worktree, tells the
+director not to repeat checks that already passed, and uses the recommended
+`auto` isolation in the workflow arm.
+
+| Case | Claude Code alone | With Orquesta | Ratio | Time, alone → with Orquesta | Director turns, first → second round |
+|---|---|---|---|---|---|
+| `python-page` | US$0.114 | US$0.216 | 1.9× | 17 s → 46 s | 9 → 7 |
+| `go-unique` | US$0.099 | US$0.215 | 2.2× | 17 s → 49 s | 10 → 7 |
+| `typescript-group` | US$0.125 | US$0.221 | 1.8× | 22 s → 41 s | 10 → 7 |
+| `docs-retry` | US$0.070 | US$0.138 | 2.0× | 8 s → 20 s | 9 → 6 |
+| **Total** | **US$0.41** | **US$0.79** | **1.9×** | | |
+
+Every change passed its grader in both arms and ended in the worktree that
+`orquesta run` created. The director session fell to US$0.12 to US$0.15 and the
+managed runs stayed at US$0.02 to US$0.07, so the plugin arm cost 20% less than
+in the first round, while Claude Code alone cost the same US$0.41. The plugin
+arm's director still takes 6 or 7 turns, against 3 to 5 for Claude Code alone.
+Two pairs ran with Claude Code alone first. [Results](results/claude-e2e-pilot-rc6.json)
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed

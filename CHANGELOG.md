@@ -7,6 +7,7 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 - **Fewer director turns.** `orquesta run` started for a change from a guarded main checkout creates the task worktree and runs there, and reports its path. It still refuses when tracked files have uncommitted changes.
 - **`auto` isolation.** `git config orquesta.isolate auto` allows direct edits in the main checkout unless the task is critical or an older session is active there. `orquesta run` still uses a task worktree, and `orquesta route` reports the decision. It is the recommended level and `block` the strict one. Accounts and policies that resolve to `block` keep it.
 - **No repeated verification.** The managed implementer is told that Orquesta runs the checks and review, and the task skills tell the director not to repeat them after `Verification pass`.
+- **Pilot, second round.** On the same four cases, the plugin arm cost 20% less than in the first round, US$0.79 against US$0.98, or 1.9 times Claude Code alone. Its director took 6 or 7 turns instead of 9 or 10. [Second round](benchmark/README.md#second-round-310-rc6)
 
 ## 3.1.0-rc.5 · 2026-12-14
 
