@@ -187,6 +187,30 @@ in the first round, while Claude Code alone cost the same US$0.41. The plugin
 arm's director still takes 6 or 7 turns, against 3 to 5 for Claude Code alone.
 Two pairs ran with Claude Code alone first. [Results](results/claude-e2e-pilot-rc6.json)
 
+#### Third round: 3.1.0-rc.7
+
+A third round ran the same cases once each at `00caf6a`, with Claude Code
+2.1.347. That revision lets a logic change of at most 2 files and 30 lines skip
+the independent review, and its session rules send small changes straight to
+the current session, followed by `orquesta verify`.
+
+| Case | Claude Code alone | With Orquesta | Ratio | Time, alone → with Orquesta | Director turns, alone / with Orquesta |
+|---|---|---|---|---|---|
+| `python-page` | US$0.118 | US$0.110 | 0.93× | 17 s → 17 s | 4 / 4 |
+| `go-unique` | US$0.095 | US$0.175 | 1.85× | 18 s → 30 s | 3 / 8 |
+| `typescript-group` | US$0.133 | US$0.127 | 0.95× | 29 s → 25 s | 5 / 5 |
+| `docs-retry` | US$0.080 | US$0.073 | 0.92× | 8 s → 8 s | 4 / 3 |
+| **Total** | **US$0.43** | **US$0.49** | **1.14×** | | |
+
+In three cases the director made the change itself, without managed runs, in the
+same number of turns as Claude Code alone or one fewer, at 0.92 to 0.95 times its
+cost. In `go-unique` it took 8 turns and ran a compact independent review. The
+plugin arm cost 1.14 times Claude Code alone, against 1.9 in the second round
+and 2.4 in the first. Every change passed its grader in both arms and stayed in
+the main checkout under `auto` isolation. With one run per case, differences of a
+few cents are within run-to-run variation. Two pairs ran with Claude Code alone
+first. [Results](results/claude-e2e-pilot-rc7.json)
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed
