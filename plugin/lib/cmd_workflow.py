@@ -144,12 +144,21 @@ def action_context(command, args):
     attached = ledger.get_task(args.task, provider.NAME, repo) if args.task else None
     if attached and attached["status"] != "open":
         raise policy.WorkflowError("The task has ended")
+    worktree = None
+    if command == "run" and args.kind != "query":
+        worktree = args.worktree = workflow.task_worktree(root, args.task)
+        root = worktree or root
     previous = attached["route"] if attached else None
-    base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
     kind = getattr(args, "kind", None)
     # Use the base policy for every existing repository, including checks in CI.
     required = command not in ("route",) and not (command == "run" and kind == "query")
-    data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
+    try:
+        base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
+        data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
+    except (policy.WorkflowError, OSError) as error:
+        if not worktree:
+            raise
+        raise policy.WorkflowError(f"{error} (worktree: {worktree})") from error
     return root, repo, base, data, attached, source
 
 
@@ -181,13 +190,19 @@ def route_command(args, root, repo, base, data, attached, source):
     decision = decision_for(args, root, repo, base, data, attached)
     if attached:
         ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
+    session = attached["session"] if attached else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    isolation = workflow.route_isolation(root, session)
     if args.json:
-        print_json({**decision, "policy_source": source})
-    elif args.explain:
+        print_json({**decision, "policy_source": source, **({"isolation": isolation} if isolation else {})})
+        return 0
+    if args.explain:
         print_plan(decision, source)
     else:
         selected = decision["selected"]
         print(f"{selected['strategy']} {selected['implement']['model'] or 'current/default'}")
+    if isolation:
+        reason = f" ({isolation['reason']})" if isolation["reason"] else ""
+        print(f"Isolation: {isolation['decision'].replace('-', ' ')}{reason}")
     return 0
 
 
@@ -333,6 +348,8 @@ def run_held(args, root, repo, base, data, attached, held):
     ledger.decide_task(task, provider.NAME, repo, root, kind, decision)
     status = "failed"
     finished = False
+    worktree = getattr(args, "worktree", None)
+    location = {"worktree": str(worktree)} if worktree else {}
     try:
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
@@ -352,17 +369,22 @@ def run_held(args, root, repo, base, data, attached, held):
             if report["status"] == "pass":
                 status = "accepted"
         if args.json:
-            print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
+            print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report,
+                        **location})
         else:
             print(response)
+            if worktree:
+                print(f"Worktree: {worktree}")
             if report is not None:
                 print_report(report)
             print(f"Task {task} · {status}")
         return 0 if status in ("accepted", "answered") else 1
     except policy.WorkflowError as error:
         if not args.json:
+            if worktree:
+                print(f"Worktree: {worktree}")
             raise
-        print_json({"task": task, "status": status, "error": str(error)})
+        print_json({"task": task, "status": status, "error": str(error), **location})
         return 1
     except KeyboardInterrupt:
         status = "abandoned"

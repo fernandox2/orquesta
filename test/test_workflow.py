@@ -238,26 +238,133 @@ class WorkflowTests(OrquestaTestCase):
         report = self.payload("verify", "--json", status=1)
         self.assertEqual({entry["id"]: entry["status"] for entry in report["checks"]}["unit"], "pending")
 
-    def test_run_requires_a_linked_worktree_unless_isolation_is_off(self):
+    def guard_checkout(self, level="block"):
         self.git("remote", "add", "origin", "file:///unused-orquesta-test", cwd=self.root)
-        for level in ("block", "ask", "off"):
+        self.git("config", "orquesta.isolate", level, cwd=self.root)
+
+    def test_run_creates_a_worktree_unless_isolation_is_off(self):
+        self.guard_checkout()
+        for level in ("block", "ask", "auto", "off"):
             with self.subTest(level=level):
                 self.git("config", "orquesta.isolate", level, cwd=self.root)
-                write_file(self.root / "code.py", "ANSWER = 0\n")
-                result = self.payload("run", "--brief", "-", "--json", input="Fix it",
-                                      status=0 if level == "off" else 1)
+                result = self.payload("run", "--brief", "-", "--json", input="Fix it")
+                self.assertEqual(result["status"], "accepted")
                 if level == "off":
-                    self.assertEqual(result["status"], "accepted")
-                else:
-                    self.assertIn("linked Git worktree", result["error"])
-                    self.assertFalse(self.fake_calls("claude"))
+                    self.assertNotIn("worktree", result)
+                    self.assertEqual((self.root / "code.py").read_text(), "ANSWER = 42\n")
+                    continue
+                worktree = Path(result["worktree"])
+                suffix = worktree.name[len("orquesta-"):]
+                self.assertEqual(worktree.parent, (self.root / ".claude" / "worktrees").resolve())
+                self.assertEqual(len(suffix), 8)
+                self.assertEqual(self.git("branch", "--show-current", cwd=worktree), f"orquesta/{suffix}")
+                self.assertEqual((worktree / "code.py").read_text(), "ANSWER = 42\n")
+                self.assertEqual((self.root / "code.py").read_text(), "ANSWER = 0\n")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.root), "")
+        exclude = (self.root / ".git" / "info" / "exclude").read_text()
+        self.assertEqual(exclude.splitlines().count("/.claude/worktrees/"), 1)
 
-    def test_guard_and_quota_reservations(self):
-        self.git("remote", "add", "origin", "file:///unused-orquesta-test", cwd=self.root)
-        self.git("config", "orquesta.isolate", "block", cwd=self.root)
-        result = self.payload("run", "--brief", "-", "--json", input="Fix it", status=1)
-        self.assertIn("linked Git worktree", result["error"])
+    def test_route_reports_the_isolation_decision(self):
+        self.assertNotIn("isolation", self.payload("route", "--json"))
+        self.guard_checkout()
+        for level in ("block", "ask"):
+            with self.subTest(level=level):
+                self.git("config", "orquesta.isolate", level, cwd=self.root)
+                self.assertEqual(self.payload("route", "--json")["isolation"],
+                                 {"decision": "worktree", "reason": None})
+                self.assertIn("Isolation: worktree", self.call("route").stdout.splitlines())
+        self.git("config", "orquesta.isolate", "off", cwd=self.root)
+        self.assertNotIn("isolation", self.payload("route", "--json"))
+        self.assertNotIn("Isolation", self.call("route", "--explain").stdout)
+        self.git("config", "orquesta.isolate", "auto", cwd=self.root)
+        with self.patched_environ():
+            import orquesta_workflow
+            root = self.root.resolve()
+            repo = orquesta_workflow.identity(root)
+            other = ledger.start_task("claude", repo, root, "unclassified", session="other")
+            mine = ledger.start_task("claude", repo, root, "unclassified", session="mine")
+            self.assertIsNone(ledger.isolation_reason("claude", "other", repo, root, claim=True))
+        reason = "another session is editing this main checkout"
+        for args, env in ((("--task", mine), {}), ((), {"CLAUDE_CODE_SESSION_ID": "mine"})):
+            with self.subTest(args=args):
+                decision = self.payload("route", "--json", *args, env_extra=env)
+                self.assertEqual(decision["isolation"], {"decision": "worktree", "reason": reason})
+                for flags in ((), ("--explain",)):
+                    lines = self.call("route", *flags, *args, env_extra=env).stdout.splitlines()
+                    self.assertIn(f"Isolation: worktree ({reason})", lines)
+        with self.patched_environ():
+            ledger.finish_task(other, "claude", "abandoned")
+            with ledger.connect() as db, db:
+                db.execute("UPDATE tasks SET ended=ended-3600 WHERE id=?", (other,))
+        self.assertEqual(self.payload("route", "--json", "--task", mine)["isolation"],
+                         {"decision": "in-place", "reason": None})
+        for flags in ((), ("--explain",)):
+            self.assertIn("Isolation: in place", self.call("route", *flags, "--task", mine).stdout.splitlines())
+        with self.patched_environ(), ledger.connect() as db:
+            self.assertEqual([row["session"] for row in db.execute("SELECT session FROM checkout_claims")], ["other"])
+        critical = self.payload("route", "--json", "--kind", "critical", "--task", mine)
+        self.assertEqual(critical["isolation"], {"decision": "worktree", "reason": "the current task is critical"})
+
+    def test_run_reuses_the_worktree_of_its_task(self):
+        self.guard_checkout()
+        with self.patched_environ():
+            import orquesta_workflow
+            repo = orquesta_workflow.identity(self.root.resolve())
+            task = ledger.start_task("claude", repo, self.root.resolve(), "unclassified")
+        first = self.payload("run", "--task", task, "--brief", "-", "--json", input="Fix it")
+        second = self.call("run", "--task", task, "--brief", "-", input="Fix it").stdout
+        self.assertEqual(Path(first["worktree"]).name, f"orquesta-{task[:8]}")
+        self.assertIn(f"Worktree: {first['worktree']}\n", second.replace("\r\n", "\n"))
+
+    def test_run_refuses_to_leave_tracked_changes_behind(self):
+        self.guard_checkout()
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        result = self.run_orquesta("run", "--brief", "-", input="Fix it", cwd=self.root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("linked Git worktree", result.stderr)
+        self.assertFalse((self.root / ".claude" / "worktrees").exists())
         self.assertFalse(self.fake_calls("claude"))
+
+    def test_run_refuses_an_untracked_policy_before_creating_a_worktree(self):
+        self.guard_checkout()
+        self.git("rm", "-q", "--cached", ".orquesta.json", cwd=self.root)
+        self.git("commit", "-qm", "untrack policy", cwd=self.root)
+        result = self.call("run", "--brief", "-", input="Fix it", status=1)
+        self.assertIn("Commit .orquesta.json before orquesta run creates the task worktree, or keep it out of "
+                      "the repository with orquesta prepare --local", result.stderr)
+        self.assertFalse((self.root / ".claude" / "worktrees").exists())
+        self.assertFalse(self.fake_calls("claude"))
+
+    def test_run_names_the_worktree_when_its_policy_is_invalid(self):
+        self.guard_checkout()
+        write_file(self.root / ".orquesta.json", "{not json")
+        self.git("commit", "-qam", "break policy", cwd=self.root)
+        result = self.call("run", "--brief", "-", input="Fix it", status=1)
+        worktree, = (self.root / ".claude" / "worktrees").iterdir()
+        self.assertIn("Invalid .orquesta.json", result.stderr)
+        self.assertIn(f"(worktree: {worktree.resolve()})", result.stderr)
+        self.assertFalse(self.fake_calls("claude"))
+
+    def test_query_runs_in_the_guarded_checkout(self):
+        self.guard_checkout()
+        result = self.payload("run", "--kind", "query", "--brief", "-", "--json", input="What is the answer?")
+        self.assertEqual(result["status"], "answered")
+        self.assertNotIn("worktree", result)
+        self.assertFalse((self.root / ".claude" / "worktrees").exists())
+
+    def test_implementer_is_told_that_orquesta_runs_the_checks(self):
+        self.payload("run", "--brief", "-", "--json", input="Fix it")
+        implement = next(call["argv"] for call in self.fake_calls("claude")
+                         if call["argv"][call["argv"].index("--permission-mode") + 1] == "acceptEdits")
+        option = next(arg for arg in implement if arg.startswith("--append-system-prompt"))
+        if option.endswith("-file"):
+            self.skipTest("cmd.exe launchers receive the instructions in a temporary file")
+        instructions = implement[implement.index(option) + 1]
+        self.assertIn("You cannot run commands.", instructions)
+        self.assertIn("Orquesta runs the project's checks", instructions)
+
+    def test_direct_mode_and_quota_reservations(self):
+        self.guard_checkout()
         self.claude_quota(24, age=901)
         self.assertEqual(self.payload("route", "--json")["quota"]["state"], "unknown")
         self.claude_quota(96)

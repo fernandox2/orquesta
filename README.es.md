@@ -19,7 +19,7 @@ La 3.0 permite probar primero los archivos relacionados durante un reintento y l
 
 ## Mediciones recientes
 
-**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo, con todos los cambios aceptados en ambos brazos: en cambios chicos, su director cuesta más de lo que ahorra el enrutamiento. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases)
+**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo, y 1,9 veces desde que la 3.1.0-rc.6 recortó los turnos del director, con todos los cambios aceptados en ambos brazos: en cambios chicos, su director todavía cuesta más de lo que ahorra el enrutamiento. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases)
 
 **Comparación de ejecuciones administradas (3.0.0).** Los dos brazos corrieron dentro del arnés de Orquesta con el tipo de tarea dado, y no se midió la sesión del director. En cinco tareas Python reservadas, Claude Code 2.1.346 ejecutó una vez cada tarea por ruta en el commit `82576c5`. El CLI directo usó Opus 5.5. Orquesta delegó la implementación a Sonnet 5.5 y la revisión independiente a Opus 5.5.
 
@@ -66,7 +66,7 @@ Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesio
 |---|---|---|
 | Medir | Activo al instalar | Registra el uso para `orquesta metrics report` y `orquesta tokens`. Sin reglas ni guardia. |
 | Enrutar | `git config --global orquesta.route true` | El director clasifica cada pedido, delega la implementación a Sonnet y las lecturas a Haiku, y verifica el resultado. |
-| Aislar | `git config --global orquesta.isolate block` (o `ask`) | Las ediciones en el checkout principal de un repo con remoto se bloquean, o piden tu aprobación, hasta que el trabajo pase a un worktree. |
+| Aislar | `git config --global orquesta.isolate auto` (recomendado), `block` (estricto) o `ask` | En el checkout principal de un repo con remoto, `auto` pasa las ediciones a un worktree solo cuando la tarea lo necesita. `block` lo hace siempre, y `ask` pide tu aprobación en cada edición. |
 
 Sin `--global`, el nivel vale solo para ese repo. Las cuentas configuradas con `orquesta configure` antes de la 3.1 siguen enrutando y bloqueando, y la primera sesión después de actualizar lo avisa.
 
@@ -136,7 +136,7 @@ Con el enrutamiento activo, en cualquier sesión basta con pedir. El director cl
 ## Qué pasa solo
 
 - **Reglas.** Con el enrutamiento activo, al abrir una sesión (y en `/clear` y al compactar) un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
-- **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `block` y con `ask`, `orquesta run` exige un worktree, porque una ejecución administrada no puede responder esa pregunta. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
+- **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `auto`, una tarea crítica siempre necesita un worktree. Además, la primera sesión que edita el checkout principal lo conserva mientras esté activa o tenga allí cambios sin commitear; las demás usan un worktree de tarea. Está activa si tiene en el repo una tarea abierta que empezó en las últimas 12 horas, o una que terminó en los últimos 30 minutos, y los cambios sin commitear son los de archivos versionados. `orquesta route` muestra la decisión como `Isolation:` sin reservar el checkout. Con `auto`, `block` y `ask`, un cambio lanzado con `orquesta run` desde el checkout principal se ejecuta en un worktree vinculado que Orquesta crea en `.claude/worktrees/`, porque una ejecución administrada no puede responder esa pregunta. Se niega si allí hay archivos versionados con cambios sin commitear, o si allí está `.orquesta.json` sin que Git lo versione. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
 - **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.
@@ -184,7 +184,7 @@ antes y después con el umbral de la política.
 | Comando | Uso |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Muestra ruta, modelo, esfuerzo, cuota y tamaño de la muestra. `--json` permite automatizar. |
-| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión según el riesgo. Ejecútalo dentro del worktree de la tarea. |
+| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión según el riesgo. Desde un checkout principal protegido, crea el worktree de la tarea. |
 | `orquesta review --brief -` | Ejecuta los controles del cambio y lo revisa con su encargo original. Se detiene si un control falla. |
 | `orquesta verify --base <sha>` | Ejecuta los controles y valida la revisión para el contenido del cambio. |
 | `orquesta metrics report --json` | Exporta tokens, tiempo, resultados e intentos. |
@@ -326,7 +326,7 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 |---|---|
 | Limpieza automática | `git config orquesta.cleanup true` o `false` (global o por repo) |
 | Enrutamiento | `git config orquesta.route true` o `false` (global o por repo) |
-| Guardia de worktrees | `git config orquesta.isolate block`, `ask` u `off` (global o por repo), o `"isolation": "worktree"` en `.orquesta.json` |
+| Guardia de worktrees | `git config orquesta.isolate auto`, `block`, `ask` u `off` (global o por repo), o `"isolation": "worktree"` en `.orquesta.json` |
 | Trabajo directo en el checkout principal, sin guardia | `git config orquesta.direct true` en el repo |
 | Cuentas que ven `orquesta quota`, `orquesta task` y `orquesta memory` | `ORQUESTA_ACCOUNTS`, rutas separadas por `:` en macOS y Linux o por `;` en Windows |
 | Modo de permisos de `orquesta task` | `ORQUESTA_PERMISSION_MODE`, por ejemplo `plan` o `acceptEdits`; sin definirla no se pasa ninguno |

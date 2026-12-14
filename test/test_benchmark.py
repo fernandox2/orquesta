@@ -336,7 +336,7 @@ class EndToEndTests(unittest.TestCase):
             levels = [subprocess.run(["git", "config", "--local", "--get", key], cwd=project, env=env,
                                      capture_output=True, encoding="utf-8", check=False).stdout.strip()
                       for key in ("orquesta.route", "orquesta.isolate")]
-            self.assertEqual(levels, ["true", "block"] if "--plugin-dir" in argv else ["", ""])
+            self.assertEqual(levels, ["true", "auto"] if "--plugin-dir" in argv else ["", ""])
             plugin = None
             if "--plugin-dir" in argv:
                 plugin = Path(argv[argv.index("--plugin-dir") + 1])

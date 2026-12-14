@@ -4,11 +4,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import skipUnless
 
 from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, find_shell, wait_until, write_file
 
+import orquesta_ledger as ledger
+import orquesta_policy as policy
 from orquesta_cuenta import instalar_explore, sincronizar_copia_estable
 
 
@@ -343,6 +346,114 @@ class GuardTests(OrquestaTestCase):
                         if value:
                             self.git("config", "--unset", key, cwd=self.repo)
         self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+
+    def record(self, session, minutes_ago, ended_minutes_ago=None, root=None, provider="claude",
+               kind="unclassified", status=None):
+        now = time.time()
+        with self.patched_environ():
+            repo = ledger.repository_key(self.repo, policy.git_path(self.repo, "--git-common-dir"))
+            task = ledger.start_task(provider, repo, root or self.repo, kind, session=session)
+            ended = None if ended_minutes_ago is None else now - ended_minutes_ago * 60
+            with ledger.connect() as db, db:
+                db.execute("UPDATE tasks SET started=?, ended=?, status=? WHERE id=?",
+                           (now - minutes_ago * 60, ended,
+                            status or ("open" if ended is None else "accepted"), task))
+        return repo, task
+
+    def auto_guard(self, session="me"):
+        return self.run_orquesta("hook", "guard", input=json.dumps({
+            "tool_name": "Edit", "tool_input": {"file_path": str(self.repo / "tracked.txt")},
+            "session_id": session,
+        }))
+
+    def clear_tasks(self):
+        with self.patched_environ(), ledger.connect() as db, db:
+            db.execute("DELETE FROM tasks")
+
+    def claimant(self):
+        with self.patched_environ(), ledger.connect() as db:
+            rows = db.execute("SELECT session FROM checkout_claims").fetchall()
+        return [row["session"] for row in rows]
+
+    def assert_allowed(self, session="me"):
+        result = self.auto_guard(session)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def assert_claimed_by_another(self, session="me"):
+        result = self.auto_guard(session)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("another session is editing this main checkout", result.stderr)
+
+    def test_auto_lets_a_lone_session_claim_the_checkout(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        self.assert_allowed(None)
+        self.assertEqual(self.claimant(), [])
+        self.assert_allowed()
+        self.assertEqual(self.claimant(), ["me"])
+        self.assert_allowed()
+        self.record("me", 5)
+        self.assert_claimed_by_another(None)
+        self.assertEqual(self.claimant(), ["me"])
+
+    def test_auto_keeps_the_claim_of_an_active_session(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for label, task in (
+            ("open", dict(minutes_ago=60)),
+            ("stopping", dict(minutes_ago=60, status="stopping")),
+            ("ended recently", dict(minutes_ago=60, ended_minutes_ago=10)),
+        ):
+            with self.subTest(label):
+                self.clear_tasks()
+                self.record("other", **task)
+                self.assert_allowed("other")
+                self.assert_claimed_by_another()
+                self.assertEqual(self.claimant(), ["other"])
+
+    def test_auto_passes_the_claim_of_an_inactive_session_only_from_a_clean_checkout(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for label, task in (
+            ("ended long ago", dict(minutes_ago=60, ended_minutes_ago=31)),
+            ("abandoned open task", dict(minutes_ago=13 * 60)),
+        ):
+            with self.subTest(label):
+                self.clear_tasks()
+                with self.patched_environ(), ledger.connect() as db, db:
+                    db.execute("DELETE FROM checkout_claims")
+                self.assert_allowed("other")
+                self.record("other", **task)
+                write_file(self.repo / "tracked.txt", "uncommitted\n")
+                self.assert_claimed_by_another()
+                self.assertEqual(self.claimant(), ["other"])
+                write_file(self.repo / "tracked.txt", "tracked\n")
+                write_file(self.repo / "untracked.txt", "untracked\n")
+                self.assert_allowed()
+                self.assertEqual(self.claimant(), ["me"])
+
+    def test_auto_blocks_a_resumed_older_session_and_keeps_the_one_editing(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        self.record("older", 2000, ended_minutes_ago=1999)
+        self.record("me", 60)
+        self.assert_allowed()
+        write_file(self.repo / "tracked.txt", "edited\n")
+        self.record("older", 1)
+        self.assert_claimed_by_another("older")
+        self.assert_allowed()
+        self.assertEqual(self.claimant(), ["me"])
+
+    def test_auto_blocks_a_critical_task(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for kind, route_kind in (("critical", None), ("logic", "critical")):
+            with self.subTest(kind=kind, route_kind=route_kind):
+                self.clear_tasks()
+                repo, task = self.record("me", 5, kind=kind)
+                if route_kind:
+                    with self.patched_environ():
+                        ledger.decide_task(task, "claude", repo, self.repo, kind, {"kind": route_kind})
+                result = self.auto_guard()
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("the current task is critical", result.stderr)
+                self.assertIn("EnterWorktree", result.stderr)
+                self.assertEqual(self.claimant(), [])
 
     def test_unmarked_account_is_legacy_only_with_an_installed_launcher(self):
         self.marker.unlink()
