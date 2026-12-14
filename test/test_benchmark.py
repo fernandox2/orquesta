@@ -369,7 +369,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertFalse(arms[1]["root"].exists())
         pair, = data["pairs"]
         self.assertIsNone(pair["baseline"]["orquesta_launcher"])
-        self.assertEqual(Path(pair["workflow"]["orquesta_launcher"]).parent, arms[1]["plugin"] / "bin")
+        self.assertEqual(Path(pair["workflow"]["orquesta_launcher"]).parent, Path("plugin", "bin"))
         for name in ("baseline", "workflow"):
             self.assertEqual(pair[name]["grader"]["status"], "pass")
             self.assertIn("+VALUE = 2", pair[name]["change"]["patch"])

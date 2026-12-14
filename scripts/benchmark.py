@@ -325,7 +325,7 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
         "tokens": None if tokens is None or managed["tokens"] is None else tokens + managed["tokens"],
         "seconds": seconds, "attempts": attempts or [], "retries": managed["retries"] or 0,
         "status": status, "exit_code": exit_code, "within_budget": seconds <= args.budget,
-        "grader": grade, "change": evidence, "tree": label, "orquesta_launcher": resolved,
+        "grader": grade, "change": evidence, "tree": label, "orquesta_launcher": resolved and Path(resolved).relative_to(plugin.parent).as_posix(),
         "director": {
             "cost_usd": cost, "turns": result.get("num_turns"), "duration_ms": result.get("duration_ms"),
             "is_error": result.get("is_error"), "subtype": result.get("subtype"), "models": result.get("modelUsage"),
