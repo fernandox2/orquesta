@@ -2,6 +2,7 @@ import difflib
 import json
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,6 +19,9 @@ EDIT = (
     "Implement the requested change in this Git worktree. Read the relevant files and project guidance. "
     "Use the smallest correct diff, preserve behavior outside its scope, cover edge cases, and add relevant tests. "
     "Leave commits, publication and integration to the caller. Report the result concisely."
+    + (" You cannot run commands." if provider.NAME == "claude" else "")
+    + " Orquesta runs the project's checks and any required independent review after you finish, "
+    "so do not ask the caller to run them."
 )
 QUERY = "Answer from the relevant project files. Be concise and give file and line references for code claims."
 EXPLORE = "Investigate only your assigned question. Return relevant paths, line numbers and constraints concisely."
@@ -75,18 +79,46 @@ def brief_from(source):
     return text.strip()
 
 
-def guard_worktree(root):
+def needs_worktree(root):
     if config_value("orquesta.direct", root, args=("--type=bool",)) == "true":
-        return
+        return False
     if provider.NAME == "claude":
         # The Codex package does not bundle orquesta_cuenta.
         from orquesta_cuenta import cuenta_actual, isolation_level
         if isolation_level(str(root), cuenta_actual()) == "off":
-            return
-    if policy.git_text(root, "remote", "get-url", "origin", required=False) and (
+            return False
+    return bool(policy.git_text(root, "remote", "get-url", "origin", required=False)) and (
         policy.git_path(root, "--git-dir") == policy.git_path(root, "--git-common-dir")
-    ):
-        raise policy.WorkflowError("Run changes in a linked Git worktree")
+    )
+
+
+def refuse_checkout():
+    raise policy.WorkflowError("Run changes in a linked Git worktree")
+
+
+def guard_worktree(root):
+    if needs_worktree(root):
+        refuse_checkout()
+
+
+def task_worktree(root, task):
+    if not needs_worktree(root):
+        return None
+    if policy.git(root, "status", "--porcelain", "-z", "--untracked-files=no"):
+        refuse_checkout()
+    common = policy.git_path(root, "--git-common-dir")
+    exclude = common / "info" / "exclude"
+    pattern = b"/.claude/worktrees/"
+    excluded = exclude.read_bytes() if exclude.is_file() else b""
+    if pattern not in excluded.splitlines():
+        exclude.parent.mkdir(exist_ok=True)
+        separator = b"\n" if excluded and not excluded.endswith(b"\n") else b""
+        exclude.write_bytes(excluded + separator + pattern + b"\n")
+    suffix = task[:8] if task else uuid.uuid4().hex[:8]
+    path = root / ".claude" / "worktrees" / f"orquesta-{suffix}"
+    if not ((path / ".git").is_file() and policy.git_path(path, "--git-common-dir") == common):
+        policy.git(root, "worktree", "add", "-b", f"orquesta/{suffix}", str(path), "HEAD")
+    return path.resolve()
 
 
 def invoke(root, task, role, chosen, instructions, brief, timeout, attempts=None, before_launch=None):

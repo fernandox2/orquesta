@@ -136,7 +136,7 @@ With routing on, make a request in any session. The director classifies it, choo
 ## Automatic behavior
 
 - **Rules.** With routing on, a hook delivers the director's rules on session start, `/clear`, and compaction. They cover classification, delegation, effort, and quota. Project guidance and memory take precedence.
-- **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. Under `block` and `ask`, `orquesta run` needs a worktree, because a managed run cannot answer that prompt. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
+- **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. Under `block` and `ask`, a change started with `orquesta run` from the main checkout runs in a linked worktree that Orquesta creates under `.claude/worktrees/`, because a managed run cannot answer that prompt. It refuses when tracked files there have uncommitted changes. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
 - **Stable copy.** On session start, the hook refreshes the stable copy in `<account>/orquesta/` if installed by `orquesta configure`. It includes the launchers, commands, rules, and implementer. The account's `Explore` also refreshes as long as you have left it unmodified.
 - **Status line.** Shows the model, effort, worktree, branch, context usage, 5-hour and 7-day usage with reset times, and PR. It saves usage to `<account>/orquesta-cuota.json` for `orquesta quota` and `orquesta task`, and appends to the metrics history every 10 minutes if usage changed.
 - **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Set the key with `git config`, globally or per repo. `0` turns the notice off.
@@ -184,7 +184,7 @@ changes with the same command on the base and the proposed tree.
 | Command | Use |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Inspect the route, effort, quota and sample size. Use `--json` for automation. |
-| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review. Run it inside the task's linked worktree. |
+| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review. From a guarded main checkout, it creates the task's linked worktree. |
 | `orquesta review --brief -` | Run the change's checks, then obtain review evidence for it, using the original brief from stdin. Stops if a check fails. |
 | `orquesta verify --base <sha>` | Execute the relevant checks and validate the review for that content. |
 | `orquesta metrics report --json` | Export attempts, elapsed time, token usage, quota observations and outcomes. |

@@ -2,6 +2,11 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.6 · 2026-12-14
+
+- **Fewer director turns.** `orquesta run` started for a change from a guarded main checkout creates the task worktree and runs there, and reports its path. It still refuses when tracked files have uncommitted changes.
+- **No repeated verification.** The managed implementer is told that Orquesta runs the checks and review, and the task skills tell the director not to repeat them after `Verification pass`.
+
 ## 3.1.0-rc.5 · 2026-12-14
 
 - **Fixes.** `orquesta verify --task` also keeps its task when the turn ends while its checks run, and records the result. A verify for a task that has already ended stops before running any check.

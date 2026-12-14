@@ -144,6 +144,9 @@ def action_context(command, args):
     attached = ledger.get_task(args.task, provider.NAME, repo) if args.task else None
     if attached and attached["status"] != "open":
         raise policy.WorkflowError("The task has ended")
+    if command == "run" and args.kind != "query":
+        args.worktree = workflow.task_worktree(root, args.task)
+        root = args.worktree or root
     previous = attached["route"] if attached else None
     base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
     kind = getattr(args, "kind", None)
@@ -333,6 +336,8 @@ def run_held(args, root, repo, base, data, attached, held):
     ledger.decide_task(task, provider.NAME, repo, root, kind, decision)
     status = "failed"
     finished = False
+    worktree = getattr(args, "worktree", None)
+    location = {"worktree": str(worktree)} if worktree else {}
     try:
         status, response, report = workflow.execute(
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
@@ -352,17 +357,22 @@ def run_held(args, root, repo, base, data, attached, held):
             if report["status"] == "pass":
                 status = "accepted"
         if args.json:
-            print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report})
+            print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report,
+                        **location})
         else:
             print(response)
+            if worktree:
+                print(f"Worktree: {worktree}")
             if report is not None:
                 print_report(report)
             print(f"Task {task} · {status}")
         return 0 if status in ("accepted", "answered") else 1
     except policy.WorkflowError as error:
         if not args.json:
+            if worktree:
+                print(f"Worktree: {worktree}")
             raise
-        print_json({"task": task, "status": status, "error": str(error)})
+        print_json({"task": task, "status": status, "error": str(error), **location})
         return 1
     except KeyboardInterrupt:
         status = "abandoned"
