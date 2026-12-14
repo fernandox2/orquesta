@@ -124,6 +124,14 @@ class SessionStartTests(OrquestaTestCase):
         self.assertNotIn("systemMessage", self.output())
         self.wait_for_probes(2)
 
+    def test_startup_installs_no_stable_copy_that_configure_did_not(self):
+        self.marker.unlink()
+        write_file(self.account / "orquesta" / "estado.json", "{}")
+        self.assertEqual(self.output()["systemMessage"][:33], "Orquesta is measuring usage only.")
+        self.assertEqual([path.name for path in (self.account / "orquesta").iterdir()], ["estado.json"])
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+        self.wait_for_probes(1)
+
     def test_route_config_overrides_the_account_level(self):
         self.git("init", "-q", cwd=self.cwd)
         rules = self.rules.read_text(encoding="utf-8").strip()

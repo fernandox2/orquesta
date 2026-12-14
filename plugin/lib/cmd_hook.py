@@ -106,7 +106,7 @@ def migrate_settings(cuenta):
 
 def refrescar_copia_estable(cuenta):
     estable = cuenta_lib.ruta_estable(cuenta)
-    if not os.path.isdir(estable):
+    if not any(os.path.isdir(os.path.join(estable, carpeta)) for carpeta in ("bin", "lib")):
         return False
     cuenta_lib.sincronizar_copia_estable(RAIZ_PLUGIN, cuenta, True)
     return True
