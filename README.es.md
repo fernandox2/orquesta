@@ -60,7 +60,7 @@ Para instalar el canal estable desde una sesión, ejecuta estos comandos.
 /plugin install orquesta@orquesta
 ```
 
-Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesiones y cuota en tu máquina, y Claude Code funciona como siempre. Cada nivel se activa cuando lo quieras.
+Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesiones y cuota en tu máquina, sin agregar reglas ni guardia. Los skills de Orquesta le piden a Claude que no los use hasta que actives el enrutamiento o se los pidas. Cada nivel se activa cuando lo quieras.
 
 | Nivel | Cómo se activa | Efecto |
 |---|---|---|
@@ -134,7 +134,7 @@ Con el enrutamiento activo, en cualquier sesión basta con pedir. El director cl
 ## Qué pasa solo
 
 - **Reglas.** Con el enrutamiento activo, al abrir una sesión (y en `/clear` y al compactar) un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
-- **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
+- **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `block` y con `ask`, `orquesta run` exige un worktree, porque una ejecución administrada no puede responder esa pregunta. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
 - **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.

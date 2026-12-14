@@ -59,7 +59,7 @@ To install the stable channel from a session, run these commands.
 /plugin install orquesta@orquesta
 ```
 
-From 3.1, Orquesta starts by measuring only. Its hooks record prompts, sessions and quota on your machine, and Claude Code works as before. Turn on each level when you want it.
+From 3.1, Orquesta starts by measuring only. Its hooks record prompts, sessions and quota on your machine and add no rules or guard. Orquesta's skills tell Claude to use them only once routing is on or you ask for them. Turn on each level when you want it.
 
 | Level | How to turn it on | Effect |
 |---|---|---|
@@ -134,7 +134,7 @@ With routing on, make a request in any session. The director classifies it, choo
 ## Automatic behavior
 
 - **Rules.** With routing on, a hook delivers the director's rules on session start, `/clear`, and compaction. They cover classification, delegation, effort, and quota. Project guidance and memory take precedence.
-- **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
+- **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. Under `block` and `ask`, `orquesta run` needs a worktree, because a managed run cannot answer that prompt. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
 - **Stable copy.** On session start, the hook refreshes the stable copy in `<account>/orquesta/` if installed by `orquesta configure`. It includes the launchers, commands, rules, and implementer. The account's `Explore` also refreshes as long as you have left it unmodified.
 - **Status line.** Shows the model, effort, worktree, branch, context usage, 5-hour and 7-day usage with reset times, and PR. It saves usage to `<account>/orquesta-cuota.json` for `orquesta quota` and `orquesta task`, and appends to the metrics history every 10 minutes if usage changed.
 - **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Set the key with `git config`, globally or per repo. `0` turns the notice off.

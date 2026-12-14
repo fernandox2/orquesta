@@ -224,19 +224,19 @@ class WorkflowTests(OrquestaTestCase):
         report = self.payload("verify", "--json", status=1)
         self.assertEqual({entry["id"]: entry["status"] for entry in report["checks"]}["unit"], "pending")
 
-    def test_run_requires_a_linked_worktree_only_when_isolation_blocks(self):
+    def test_run_requires_a_linked_worktree_unless_isolation_is_off(self):
         self.git("remote", "add", "origin", "file:///unused-orquesta-test", cwd=self.root)
         for level in ("block", "ask", "off"):
             with self.subTest(level=level):
                 self.git("config", "orquesta.isolate", level, cwd=self.root)
                 write_file(self.root / "code.py", "ANSWER = 0\n")
                 result = self.payload("run", "--brief", "-", "--json", input="Fix it",
-                                      status=1 if level == "block" else 0)
-                if level == "block":
+                                      status=0 if level == "off" else 1)
+                if level == "off":
+                    self.assertEqual(result["status"], "accepted")
+                else:
                     self.assertIn("linked Git worktree", result["error"])
                     self.assertFalse(self.fake_calls("claude"))
-                else:
-                    self.assertEqual(result["status"], "accepted")
 
     def test_guard_and_quota_reservations(self):
         self.git("remote", "add", "origin", "file:///unused-orquesta-test", cwd=self.root)
