@@ -5,9 +5,14 @@ import sys
 
 import cmd_quota as cuota
 import orquesta_platform as platform
-from orquesta_registro import env_value, list_worktrees
+from orquesta_cuenta import cuenta_actual
+from orquesta_registro import config_value, env_value, list_worktrees
 
-USO = 'usage: orquesta task <name> ["<request>"] [-a | --account <label>]'
+USO = 'usage: orquesta task <name> ["<request>"] [-a | --account <label>|auto]'
+ACCOUNT_HELP = (
+    "Runs in the current account. --account auto, or git config orquesta.accountPick auto, "
+    "picks the account with the most remaining quota."
+)
 WINDOWS_HELP = (
     'On Windows, use claude.exe for requests containing &, % or ". '
     'cmd.exe interprets these characters when Claude is a .cmd or .bat file.'
@@ -70,7 +75,7 @@ def task_error(message, code=1):
 def main(argv) -> int:
     argumentos = list(argv)
     if argumentos in (["-h"], ["--help"]):
-        print(f"{USO}\n{WINDOWS_HELP}")
+        print(f"{USO}\n{ACCOUNT_HELP}\n{WINDOWS_HELP}")
         return 0
     options = read_args(argumentos)
     if options is None:
@@ -82,7 +87,10 @@ def main(argv) -> int:
     if principal is None:
         return task_error("run this command inside a Git repository")
     try:
-        cuenta = cuota.account_path(label) if label else cuota.pick_account()
+        if label == "auto" or (label is None and config_value("orquesta.accountPick") == "auto"):
+            cuenta = cuota.pick_account()
+        else:
+            cuenta = cuota.account_path(label) if label else cuenta_actual()
     except cuota.NoAccount as error:
         return task_error(error)
     if cuenta is None:

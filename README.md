@@ -14,7 +14,7 @@ Orquesta measures coordination, verification, review, retries and failed attempt
 
 **Orquesta 3.0.0** is the stable release for Claude Code as of December 13, 2026. It includes the changes from 3.0.0-rc.7. The same tag contains **Orquesta for Codex 0.5.0**, available as a local preview. [Release notes](CHANGELOG.md#300--2026-12-13)
 
-With 3.0 you can run related tests first during a retry, locate the CI job that failed on the PR commit, and check a rename before applying it. You can also resume a PR in another session with `follow` and `resume`, and try reusing evidence between reviews. [Commands and examples](#faster-feedback-while-working-on-a-change)
+With 3.0 you can run related tests first during a retry and locate the CI job that failed on the PR commit. [Commands and examples](#faster-feedback-while-working-on-a-change)
 
 ## Recent measurements
 
@@ -35,7 +35,7 @@ Median time fell **33.8%** (paired 95% interval 23.97% to 49.26%). Observed toke
 |---|---|
 | Compact Claude review | In 15 trials on five Python tasks with Sonnet implementing in all three arms, adjusted grading accepted 15/15 changes per arm. Compact used 54,848 tokens per accepted change, 25.7% below full review (73,858). Direct used 42,356. [Model-matched comparison](benchmark/claude-python.md#reserved-cases) |
 | Focused tests on a retry | Across 24 local runs with a simulated provider, median time through failure and correction fell 47.9% on the larger Python suite and 30.4% on TypeScript. When the suite contained only the related tests, the extra diagnostic added 8.2% and 12.0%, respectively. [Timings and protocol](benchmark/fast-feedback.md) |
-| Incremental review | Across 120 live reviews of ten PR histories, the pilot detected all six seeded defects on each provider. All 20 second rounds in the pilot required full review. It used 13.0% more total tokens on Claude and 16.3% more on Codex than always reviewing the full PR. It remains opt-in. [Results and follow-up controls](benchmark/review-rounds-results.md) |
+| Incremental review | Across 120 live reviews of ten PR histories, the pilot detected all six seeded defects on each provider. All 20 second rounds in the pilot required full review. It used 13.0% more total tokens on Claude and 16.3% more on Codex than always reviewing the full PR. It remains [experimental](docs/experimental.md#incremental-review). [Results and follow-up controls](benchmark/review-rounds-results.md) |
 
 ## Requirements
 
@@ -116,16 +116,18 @@ With routing on, make a request in any session. The director classifies it, choo
 
 | Command | What it does |
 |---|---|
-| `orquesta task <name> ["<request>"] [-a\|--account <account>]` | Terminal. Starts a session in worktree `<name>`. With no `--account`, it uses your account with the most remaining quota. If the worktree already exists, it resumes the conversation. |
-| `orquesta handoff <name> [--to <account>] [--dry-run]` | Terminal. Transfers a worktree's conversation to another of your accounts and resumes it with `claude --resume`. With no `--to`, it chooses the account with the most remaining quota, excluding the source. See “Handoff between accounts.” |
+| `orquesta task <name> ["<request>"] [-a\|--account <account>\|auto]` | Terminal. Starts a session in worktree `<name>`. With no `--account`, it uses the current account. If the worktree already exists, it resumes the conversation. |
+| `orquesta handoff <name> [--to <account>] [--dry-run]` | Terminal. Transfers a worktree's conversation to another of your accounts. See [Using several accounts](docs/accounts.md#handoff-between-accounts). |
 | `orquesta tasks [--all] [--json]` | Terminal. Lists the repo's linked worktrees with branch, uncommitted changes, commits ahead of `origin/<default branch>`, PR status (open, draft, merged, or closed), PR CI (green, red, or pending), and whether a process is inside (`in use`). Asks `gh` for each worktree's branch in parallel. With `--all`, it also lists the repositories where Orquesta recorded tasks, adds a REPO column and works from any directory. With `--json`, it prints the same data as JSON, including each entry's repository. |
 | `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Waits for PR CI and exits with 0 for green, 1 for failures, 2 for timeout, or 3 when `gh` is missing or cannot read the PR three times in a row, with `gh`'s message. Used by `orquesta:task` to wait for CI. |
 | `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <text>] [--all] [--sessions] [--json]` | Terminal. Shows token usage by model from saved conversations, with separate counts for the director and subagents. With `--sessions`, it lists director sessions by cost. See “Director spend.” |
-| `orquesta memory status`, `orquesta memory merge <source-account> <central-account> [--dry-run]`, `orquesta memory link` | Terminal. Shares a single memory per project across accounts. See “Shared memory across accounts.” |
+| `orquesta memory status`, `orquesta memory merge <source-account> <central-account> [--dry-run]`, `orquesta memory link` | Terminal. Shares a single memory per project across accounts. See [Using several accounts](docs/accounts.md#shared-memory-across-accounts). |
 | `orquesta quota` | Terminal. Shows 5-hour and 7-day usage for each Claude account (`*` marks the current account and the data comes from the status line). |
 | `orquesta formats` | Terminal. Checks the Claude Code transcript and quota formats. Exits with 1 on a mismatch. |
 | `orquesta metrics report [--since 30d] [--json]` | Terminal. Reports verification outcomes, per-task token usage and elapsed time for routed work, and counts the other prompts apart. See “Measuring the new workflow.” |
 | `orquesta clean [--dry-run] [--remote]` | Terminal. Runs cleanup manually. With `--remote`, also deletes branches on origin with merged PRs. |
+| `orquesta impact`, `orquesta rename` | Terminal. [Experimental](docs/experimental.md#impact-and-rename). Inspects references to a symbol, and previews or applies its rename. |
+| `orquesta follow`, `orquesta resume` | Terminal. [Experimental](docs/experimental.md#follow-and-resume). Tracks a PR and recovers its next decision. |
 | `/orquesta:task <request>` | In a session, runs the full procedure for a change. The director invokes it automatically. |
 | `/orquesta:deep` | Raises reasoning effort to maximum for the rest of the turn. The director invokes it for difficult work. |
 | `/orquesta:prepare` | Prepares the current project for the workflow. |
@@ -160,24 +162,11 @@ To preview cleanup, run `orquesta clean --dry-run`.
 
 ## Handoff between accounts
 
-`orquesta handoff <name> [--to <account>]` transfers the conversation to another of your accounts.
-
-1. It finds worktree `<name>` in the repo's `.claude/worktrees/`.
-2. It uses the account with the most recent conversation for that worktree as the source. The destination is the account specified by `--to`. With no `--to`, `orquesta quota --pick` chooses the account with the most remaining quota, skipping the source and any signed-out accounts.
-3. It copies the conversation, its subagent directory, and tool results to the destination. It preserves destination files newer than the source and leaves the source intact.
-4. It opens `claude --resume <id>` in the worktree with the destination account and the same model and permission mode as `orquesta task` (`ORQUESTA_MODEL` and `ORQUESTA_PERMISSION_MODE`).
-
-If a process is still in the worktree, the command advises closing the previous session and proceeds. With `--dry-run`, it shows the files it would copy and the session it would resume.
+`orquesta handoff` continues a worktree's conversation in another of your accounts. See [Using several accounts](docs/accounts.md#handoff-between-accounts).
 
 ## Shared memory across accounts
 
-Each account saves its own project memory, so sessions in different accounts cannot see what others learn. `orquesta memory` shares one memory per project across accounts using links.
-
-- `orquesta memory status` shows how each account's memory relates to the central memory.
-- `orquesta memory merge <source-account> <central-account> [--dry-run] [--project <text>]` merges the source account's memory into the central memory and creates links. It first backs up what it replaces to `<account>/orquesta/respaldo-memoria/`. `<account>/orquesta/memoria-central` records which memory is central. With `--dry-run`, it previews the changes.
-- `orquesta memory link` links projects that are not yet connected to the central memory.
-
-After merging, each new session runs `orquesta memory link --quiet` in the background if `<account>/orquesta/memoria-central` exists. This links new projects at session start only, excluding `/clear` and compaction.
+`orquesta memory` shares one memory per project across your accounts. See [Using several accounts](docs/accounts.md#shared-memory-across-accounts).
 
 ## Routing and verification
 
@@ -274,13 +263,8 @@ expects the named check to pass.
 - `run --fast-feedback --retries 1 --brief -` can return a focused test failure to the implementer before running a full suite. Set `"fast_feedback": "vitest"`, `"pytest"` or `"unittest"` on the corresponding check in the base policy. Unrecognized commands fall back to the project's check. The full required checks must pass before review. The [paired retry measurements](benchmark/fast-feedback.md) include the cost of the successful retry.
 - The TypeScript measurements used `npm test` with a plain `vitest run` script. With npm 7 or later, Orquesta runs matching `.test` and `.spec` files through that script. It also supports direct `vitest run` and `pnpm exec vitest run` checks. Scripts launched through `pnpm test`, `yarn test` or older npm releases use the full suite to preserve the package manager's lifecycle environment.
 - `wait-ci 42 --require unit --diagnose` locates the failed Actions job on the observed commit. When available, it shows the failed step or test and a link to its log.
-- `impact src/price.ts:8:12` lists references to the symbol at the one-based position. `rename src/price.ts:8:12 --to unitPrice` previews a patch. TypeScript uses the project's compiler and tsconfig. Python uses Rope from the project's `.venv` or the launcher's Python environment.
-- Add `--check` to run the project's applicable checks against the proposed rename in a disposable local Git checkout. This optional preview leaves your source files and index in place. Use `--apply` in the task worktree to run the checks and write the patch if they pass and the inputs are still current. You can go straight from the ordinary preview to `--apply`. Running both `--check` and `--apply` runs the checks twice. A failing check or a project that Orquesta cannot reproduce leaves the proposed edits in preview.
-- The result identifies the checks that ran. A test of the public API can catch a broken consumer. A policy that runs only `git diff --check` provides whitespace evidence. In eight local Python and TypeScript scenarios, verification blocked all four renames that broke the configured test and applied the four that preserved it. A recognized test runner must report a passing test. When the project has no committed policy, local rules supplement the detected checks. Performance budgets compare the candidate with the trusted Git base. [Scenarios, commands and limits](benchmark/rename.md)
-- Python's automatic rename supports ordinary module-level functions with verifiable static callers, including the module initialization and helper bodies needed for analysis. TypeScript supports module constants with primitive literal values and synchronous functions that return a literal or use verified numeric inputs. For example, `price(n) { return n * 2 + 1 }` can be renamed when its visible callers use values such as `price(5)`. A static caller can combine that numeric result with a literal. Exponentiation requires an ES2016 target or later, and BigInt arithmetic requires ES2020 or later. An unknown numeric input, a dynamic lookup or a consumer that can observe an edited function's source requires manual review. Other preview-only cases include Python classes and parameters, TypeScript properties and JSX components. When `markdown-it-py` is available, Orquesta uses CommonMark to find executable examples in documentation. Otherwise it scans potential code blocks conservatively.
-- Verification copies Git-visible working files, staged state and supported local dependencies. It invokes no model. Project checks run as your user in a temporary directory and can access resources your account permits. Use checks you trust. If relevant files, dependencies or Git state change during verification, rerun the command on the new inputs. After applying, Orquesta prints a recovery directory under the shared Git directory. Its manifest maps edited paths to their displaced originals. Keep it until editors have finished saving, then remove it to reclaim disk space.
-- To try evidence reuse, use `review --incremental` or `run --incremental-review` and keep the same worktree, PR base and brief so Orquesta can check earlier claims against the new revision. The pilot narrows a review only when it can verify the earlier revision, its references and the specific test execution. The required check always runs with its configured command on a fresh check or a witness replay. After an eligible Python check passes, the pilot runs it once more to observe the specific unittest method and the source function it calls. A direct Node test uses the original run. A cached witness gets the project check’s configured timeout. When the total budget cannot fit an optional observation, the reviewer receives the full change. If Orquesta times out during a replay, it retains the original cached pass. A failure or signal from the required command invalidates that pass. For Python, a nested package consumer needs a verifiable explicit relative import. Contract or caller changes reopen the full PR. Use `review --full --base <sha> --brief -` to request a fresh review of the whole change. Compare full-PR review, latest-diff review and reusable evidence with the [Python and TypeScript benchmark](benchmark/review-rounds.md). In the [120 live review invocations](benchmark/review-rounds-results.md), every second round required full review. The pilot remains opt-in.
-- `follow 42 --until approval --require unit` starts a local background watcher. `resume 42` shows the current head, changes since the last visit and the next action from either provider. `--once` takes a single observation. `resume 42 --stop` stops the watcher. If GitHub confirms the PR identity but restricts details, `resume` reports its current SHA and state, marks checks and reviews as unavailable, and labels the previous result with its SHA and time. If the PR identity cannot be refreshed, it returns the last observation with its time and exits with code 3. The offline replay returned the expected decision and SHA for all ten synthetic histories. The three-developer study still awaits human timing and accuracy measurements. [Follow protocol](benchmark/follow.md)
+
+Symbol references and renames, incremental review, and PR tracking with `follow` and `resume` are [experimental features](docs/experimental.md) that need an opt-in.
 
 ## Measuring the new workflow
 
@@ -351,6 +335,8 @@ Commit the `.claude/settings.json` written by the two commands. That file does n
 | `orquesta task` model | `ORQUESTA_MODEL`, defaults to the Claude `opus` alias |
 | Number of PRs queried by `orquesta clean`, and per branch by `orquesta tasks` | `ORQUESTA_PR_LIMIT`, 300 by default and 2000 for cleanup with `--remote` |
 | Model allowlist | `orquesta.claudeModels` or `orquesta.codexModels` with space-separated model names |
+| Experimental commands and options | `git config orquesta.experimental true` (global or per repo), or `ORQUESTA_EXPERIMENTAL=1`. See [Experimental features](docs/experimental.md). |
+| Account for `orquesta task` without `--account` | The current one. `git config orquesta.accountPick auto` (global or per repo) picks the one with the most remaining quota. |
 | Context notice threshold | `git config orquesta.contextBudget <tokens>` (global or per repo), 150000 by default, `0` turns it off |
 | Model for subagents without one | `CLAUDE_CODE_SUBAGENT_MODEL` in the `env` of the account's `settings.json`: `sonnet` from `orquesta configure --subagent-model`, `inherit` for the director's model |
 | Metrics storage | `ORQUESTA_DATA`, with `~/.local/share/orquesta` or `%LOCALAPPDATA%\orquesta` depending on the system |
@@ -359,7 +345,7 @@ Commit the `.claude/settings.json` written by the two commands. That file does n
 
 ## Update and uninstall
 
-**Updating to 3.1.** Accounts where `orquesta configure` installed the stable copy keep routing and the guard. Other accounts only measure until you turn the levels on. The first session after the update says which level applies.
+**Updating to 3.1.** Accounts where `orquesta configure` installed the stable copy keep routing and the guard. Other accounts only measure until you turn the levels on. The first session after the update says which level applies. `orquesta task` now uses the current account; pass `--account auto` or set `orquesta.accountPick` for the previous choice. Experimental features need the [opt-in](docs/experimental.md).
 
 On the first Claude session after updating from 2.x, Orquesta reports the
 retirement of `orquesta.mode=mixed` and `orquesta.modo=mixto` when configured.
@@ -387,6 +373,8 @@ From 3.1.0, Orquesta's public interface is:
 - the `.orquesta.json` format described by [its schema](schema/orquesta.schema.json);
 - the `orquesta.*` Git settings and `ORQUESTA_*` environment variables;
 - the plugin's slash commands.
+
+[Experimental commands and options](docs/experimental.md) are outside that interface and can change or go away in any release.
 
 A minor release can add to that interface but does not remove or change what exists. A deprecated feature keeps working, with a notice, for at least one minor release and is removed no earlier than the next major release. A stable release ships at most once every two weeks; security and data-loss fixes can ship sooner. See also the [security policy](SECURITY.md) and [how to contribute](CONTRIBUTING.md).
 

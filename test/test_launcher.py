@@ -120,6 +120,10 @@ class DispatchTableTests(unittest.TestCase):
 
 
 class LauncherTests(OrquestaTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
+
     def plugin_version(self):
         with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json"), encoding="utf-8") as handle:
             return json.load(handle)["version"]

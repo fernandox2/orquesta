@@ -201,7 +201,7 @@ def replay_round(replay, case_name, provider, arm, index, base, head, history):
 
 
 def live_round(args, root, env, data_dir, brief, base, arm, index):
-    env = {**env, "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1"}
+    env = {**env, "ORQUESTA_DATA": str(data_dir), "ORQUESTA_BENCHMARK": "1", "ORQUESTA_EXPERIMENTAL": "1"}
     argv = [str(args.launcher), "review", "--base", base, "--brief", "-", "--risk", "logic", "--json",
             "--model", args.model, "--timeout", str(args.timeout)]
     if arm == "reusable-evidence":

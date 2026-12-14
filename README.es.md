@@ -15,7 +15,7 @@ la revisión, los reintentos y los intentos que fallan.
 
 **Orquesta 3.0.0** es la versión estable para Claude Code desde el 13 de diciembre de 2026. Incluye los cambios de 3.0.0-rc.7. El mismo tag contiene **Orquesta para Codex 0.5.0**, disponible como vista previa de instalación local. [Notas de la versión](CHANGELOG.md#300--2026-12-13)
 
-La 3.0 permite probar primero los archivos relacionados durante un reintento, localizar el job de CI que falló en el commit del PR y comprobar un renombre antes de aplicarlo. También permite retomar un PR desde otra sesión con `follow` y `resume` y probar la reutilización de evidencia entre revisiones. [Comandos y ejemplos](#diagnóstico-y-continuidad-durante-un-cambio)
+La 3.0 permite probar primero los archivos relacionados durante un reintento y localizar el job de CI que falló en el commit del PR. [Comandos y ejemplos](#diagnóstico-y-continuidad-durante-un-cambio)
 
 ## Mediciones recientes
 
@@ -36,7 +36,7 @@ La mediana de tiempo bajó un **33,8 %** (intervalo pareado del 95 % del 23,97 %
 |---|---|
 | Revisión compacta de Claude | En 15 ensayos sobre cinco tareas Python con Sonnet como implementador en las tres rutas, se aceptaron 15/15 cambios por ruta tras ajustar el evaluador. La compacta usó 54.848 tokens por cambio, un 25,7 % menos que la completa (73.858). La ejecución directa usó 42.356. [Comparación con modelos fijos](benchmark/claude-python.md#reserved-cases) |
 | Pruebas focalizadas en un reintento | En 24 ejecuciones locales con un proveedor simulado, la mediana del ciclo fallo–corrección bajó un 47,9 % en la suite Python y un 30,4 % en la de TypeScript. Al ejecutar solo las pruebas relacionadas, el diagnóstico adicional alargó el ciclo un 8,2 % y un 12,0 %, respectivamente. [Tiempos y protocolo](benchmark/fast-feedback.md) |
-| Revisión incremental | En 120 revisiones reales de diez historiales de PR, el piloto detectó los seis defectos sembrados en cada proveedor. Las 20 segundas rondas del piloto requirieron revisión completa. Usó un 13,0 % más de tokens totales en Claude y un 16,3 % más en Codex que revisar siempre el PR completo. Sigue siendo opcional. [Resultados y controles posteriores](benchmark/review-rounds-results.md) |
+| Revisión incremental | En 120 revisiones reales de diez historiales de PR, el piloto detectó los seis defectos sembrados en cada proveedor. Las 20 segundas rondas del piloto requirieron revisión completa. Usó un 13,0 % más de tokens totales en Claude y un 16,3 % más en Codex que revisar siempre el PR completo. Sigue siendo [experimental](docs/experimental.md#incremental-review). [Resultados y controles posteriores](benchmark/review-rounds-results.md) |
 
 ## Requisitos
 
@@ -116,16 +116,18 @@ Con el enrutamiento activo, en cualquier sesión basta con pedir. El director cl
 
 | Comando | Qué hace |
 |---|---|
-| `orquesta task <nombre> ["<pedido>"] [-a\|--account <cuenta>]` | Terminal. Abre una sesión en el worktree `<nombre>`. Sin `--account` usa la cuenta con más cuota libre. Si el worktree ya existe, retoma la conversación. |
-| `orquesta handoff <nombre> [--to <cuenta>] [--dry-run]` | Terminal. Pasa la conversación de un worktree a otra de tus cuentas y la retoma con `claude --resume`. Sin `--to` elige la cuenta con más cuota libre, sin contar la de origen. Más abajo, en «Traspaso entre cuentas». |
+| `orquesta task <nombre> ["<pedido>"] [-a\|--account <cuenta>\|auto]` | Terminal. Abre una sesión en el worktree `<nombre>`. Sin `--account` usa la cuenta actual. Si el worktree ya existe, retoma la conversación. |
+| `orquesta handoff <nombre> [--to <cuenta>] [--dry-run]` | Terminal. Pasa la conversación de un worktree a otra de tus cuentas. Ver [Uso de varias cuentas](docs/accounts.md#handoff-between-accounts) (en inglés). |
 | `orquesta tasks [--all] [--json]` | Terminal. Tablero de los worktrees enlazados del repo: rama, cambios sin commitear, commits por delante de `origin/<rama por defecto>`, PR (abierto, borrador, fusionado o cerrado), CI del PR (verde, rojo o en curso) y si hay un proceso adentro (`in use`). Consulta a `gh` por la rama de cada worktree, en paralelo. Con `--all` suma los repos donde Orquesta registró tareas, agrega la columna REPO y funciona desde cualquier carpeta. Con `--json` imprime los mismos datos como JSON, con el repo de cada entrada. |
 | `orquesta wait-ci <pr> [--sha <sha>] [--interval <s>] [--max-minutes <m>]` | Terminal. Espera el CI de un PR y sale con 0 si quedó verde, 1 si hubo fallas, 2 si se acabó el tiempo y 3 si falta `gh` o no logra leer el PR tres veces seguidas, con el mensaje de `gh`. Es lo que usa `orquesta:task` para esperar el CI. |
 | `orquesta tokens [--since 7d\|YYYY-MM-DD] [--project <texto>] [--all] [--sessions] [--json]` | Terminal. Tokens gastados por modelo, separando el director de los subagentes, calculados desde las conversaciones guardadas. Con `--sessions`, las sesiones del director ordenadas por costo (ver «Gasto del director»). |
-| `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Más abajo, en «Memoria compartida entre cuentas». |
+| `orquesta memory status`, `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run]`, `orquesta memory link` | Terminal. Una sola memoria por proyecto, compartida entre cuentas. Ver [Uso de varias cuentas](docs/accounts.md#shared-memory-across-accounts) (en inglés). |
 | `orquesta quota` | Terminal. Muestra el uso de 5 horas y 7 días de cada cuenta de Claude (el `*` marca la actual; lo lee de lo que guarda la barra de estado). |
 | `orquesta formats` | Terminal. Revisa los formatos que usa Claude Code para conversar y guardar cuota. Sale con 1 si cambian. |
 | `orquesta metrics report [--since 30d] [--json]` | Terminal. Resultados de verificación, consumo por tarea y tiempo del trabajo con ruta; los demás prompts se cuentan aparte. Ver «Medir el uso del flujo de trabajo». |
 | `orquesta clean [--dry-run] [--remote]` | Terminal. Corre la limpieza a mano. Con `--remote` también borra en origin las ramas con PR fusionado. |
+| `orquesta impact`, `orquesta rename` | Terminal. [Experimental](docs/experimental.md#impact-and-rename). Muestra las referencias a un símbolo, y previsualiza o aplica su renombre. |
+| `orquesta follow`, `orquesta resume` | Terminal. [Experimental](docs/experimental.md#follow-and-resume). Sigue un PR y recupera su siguiente decisión. |
 | `/orquesta:task <pedido>` | Dentro de una sesión, corre el procedimiento completo de un cambio. El director lo usa solo. |
 | `/orquesta:deep` | Sube el razonamiento al máximo por el resto del turno. El director lo usa solo en lo difícil. |
 | `/orquesta:prepare` | Prepara el proyecto actual para el método. |
@@ -160,24 +162,11 @@ Para ver qué haría sin borrar, corre `orquesta clean --dry-run`.
 
 ## Traspaso entre cuentas
 
-`orquesta handoff <nombre> [--to <cuenta>]` pasa la conversación a otra de tus cuentas:
-
-1. Busca el worktree `<nombre>` en `.claude/worktrees/` del repo.
-2. Toma como origen la cuenta con la conversación más reciente de ese worktree. El destino es la cuenta de `--to` o, si no hay, la que `orquesta quota --pick` ve con más cuota libre, sin contar la de origen y saltando las que no tienen sesión iniciada.
-3. Copia al destino esa conversación, con su carpeta de subagentes y resultados de herramientas. No pisa archivos más nuevos que los del origen, y el origen queda intacto.
-4. Abre `claude --resume <id>` en el worktree con la cuenta destino, con el mismo modelo y modo de permisos que `orquesta task` (`ORQUESTA_MODEL` y `ORQUESTA_PERMISSION_MODE`).
-
-Si algún proceso sigue dentro del worktree avisa que la sesión anterior está abierta y conviene cerrarla, pero no se detiene. Con `--dry-run` indica qué archivos copiaría y qué sesión retomaría.
+`orquesta handoff` continúa la conversación de un worktree en otra de tus cuentas. Ver [Uso de varias cuentas](docs/accounts.md#handoff-between-accounts) (en inglés).
 
 ## Memoria compartida entre cuentas
 
-Cada cuenta guarda la memoria de un proyecto por separado, así que lo que una sesión aprende no lo ve la otra. `orquesta memory` deja una sola memoria por proyecto, compartida entre las cuentas mediante enlaces:
-
-- `orquesta memory status` muestra cómo está la memoria de cada cuenta respecto de la central.
-- `orquesta memory merge <cuenta-origen> <cuenta-central> [--dry-run] [--project <texto>]` une la memoria de la cuenta de origen con la de la central y deja enlaces. Antes respalda lo que reemplaza en `<cuenta>/orquesta/respaldo-memoria/`, y `<cuenta>/orquesta/memoria-central` guarda cuál es la central. Con `--dry-run` solo dice qué haría.
-- `orquesta memory link` enlaza a la central los proyectos que todavía no lo están.
-
-Una vez que se unió, cada sesión nueva (solo al abrir, no en `/clear` ni al compactar) corre `orquesta memory link --quiet` en segundo plano si existe `<cuenta>/orquesta/memoria-central`; así los proyectos nuevos quedan enlazados solos.
+`orquesta memory` comparte una sola memoria por proyecto entre tus cuentas. Ver [Uso de varias cuentas](docs/accounts.md#shared-memory-across-accounts) (en inglés).
 
 ## Decisión y verificación
 
@@ -269,13 +258,8 @@ del control indicado.
 - `run --fast-feedback --retries 1 --brief -` puede devolverle al implementador una prueba fallida antes de correr la suite completa. Agrega `"fast_feedback": "vitest"`, `"pytest"` o `"unittest"` al control correspondiente en la política base. Si el comando no se reconoce, se usa el control del proyecto. Los controles obligatorios deben pasar antes de iniciar la revisión. La [medición de reintentos](benchmark/fast-feedback.md) incluye el coste del intento que pasa.
 - La medición TypeScript usó `npm test` con un script que ejecuta `vitest run`. Con npm 7 o superior, Orquesta usa el mismo script para probar los archivos `.test` y `.spec` cuyo nombre coincide con el módulo editado. También admite controles que invoquen directamente `vitest run` o `pnpm exec vitest run`. Los scripts iniciados con `pnpm test`, `yarn test` o versiones anteriores de npm ejecutan la suite completa para conservar el entorno del gestor.
 - `wait-ci 42 --require unit --diagnose` localiza el job de Actions que falló en el commit observado. Si GitHub lo proporciona, muestra el paso o prueba que falló y un enlace al log.
-- `impact src/price.ts:8:12` muestra las referencias al símbolo. La línea y la columna se cuentan desde uno. `rename src/price.ts:8:12 --to unitPrice` muestra el parche. TypeScript usa el compilador y el tsconfig del proyecto. Python usa Rope desde el `.venv` del proyecto o el entorno Python del lanzador.
-- Añade `--check` para ejecutar los controles del proyecto que correspondan al renombre en una copia Git local y temporal. Esta vista previa opcional conserva tus archivos y el índice. Usa `--apply` en el worktree de la tarea para ejecutar los controles y escribir el parche si pasan y las entradas siguen vigentes. Puedes pasar de la vista previa ordinaria directamente a `--apply`. Si usas primero `--check` y después `--apply`, los controles se ejecutan dos veces. Si falla un control o no se puede reproducir el proyecto, el parche queda para revisión manual.
-- El resultado identifica qué controles se ejecutaron. Cuando reconoce el ejecutor de pruebas, exige que al menos una pase. Sin una política versionada, los controles locales se suman a las pruebas detectadas. Para rutas con requisitos de rendimiento se compara el resultado con la base Git. Una prueba de la API pública puede detectar un consumidor roto. Una política que solo ejecuta `git diff --check` comprueba espacios en blanco. En ocho escenarios locales de Python y TypeScript, la verificación bloqueó los cuatro renombres que rompían la prueba configurada y aplicó los cuatro que la conservaban. [Escenarios, comandos y límites](benchmark/rename.md)
-- En Python, el renombre automático admite funciones ordinarias de módulo con consumidores estáticos verificables. El análisis incluye la inicialización del módulo y las funciones auxiliares necesarias. En TypeScript admite constantes de módulo con un valor literal primitivo y funciones síncronas que devuelven un literal u operan sobre entradas numéricas verificadas. Por ejemplo, `price(n) { return n * 2 + 1 }` puede renombrarse si las llamadas visibles usan valores como `price(5)`. Un consumidor estático puede combinar ese resultado numérico con un literal. La exponenciación requiere ES2016 o posterior, y la aritmética con BigInt requiere ES2020 o posterior. Un argumento numérico de origen desconocido, un nombre que se resuelve durante la ejecución o un consumidor que puede leer el cuerpo editado como texto requieren revisión manual. También quedan en vista previa las clases y los parámetros de Python, las propiedades de TypeScript y los componentes JSX. Si está disponible `markdown-it-py`, Orquesta usa CommonMark para localizar ejemplos ejecutables en la documentación. En su ausencia, examina los posibles bloques de código y puede pedir revisión manual.
-- La verificación copia los archivos de trabajo visibles para Git, los cambios preparados en el índice y las dependencias locales que puede reproducir. Orquesta no invoca modelos. Los controles se ejecutan con tus permisos en un directorio temporal y pueden acceder a los recursos que permita tu cuenta. Usa controles de confianza. Si cambian archivos relevantes, dependencias o el estado de Git durante la verificación, vuelve a ejecutar el comando. Al aplicar, Orquesta muestra un directorio de recuperación dentro del directorio Git compartido. Su manifiesto indica dónde se conservó el original de cada archivo editado. Guárdalo hasta que los editores terminen de escribir. Después puedes eliminarlo para recuperar espacio.
-- Para probar la reutilización de evidencia, usa `review --incremental` o `run --incremental-review` y conserva el worktree, la base del PR y el encargo. Orquesta reduce el alcance solo si puede verificar la revisión anterior, sus referencias y la ejecución de la prueba concreta. Tanto la ejecución inicial del check como su revalidación usan el comando configurado. Si una prueba Python apta pasa, el piloto la ejecuta una vez más para observar el método de unittest y la función que llama. Para una prueba directa de Node basta la ejecución original. La revalidación usa el plazo configurado para el check. Si el presupuesto total resulta insuficiente para la observación opcional, el revisor recibe el cambio completo. Si Orquesta agota el plazo de revalidación, conserva el éxito original en caché. Un fallo del comando requerido o una señal que lo termina sí invalidan ese resultado. En Python, un consumidor de un paquete anidado necesita un import relativo explícito que se pueda verificar. Un cambio de contrato o de consumidor vuelve a abrir el PR completo. `review --full --base <sha> --brief -` solicita una revisión nueva de todo el cambio. El [benchmark de Python y TypeScript](benchmark/review-rounds.md) compara tres estrategias. En las [120 invocaciones de revisión reales](benchmark/review-rounds-results.md), todas las segundas rondas requirieron revisión completa. El piloto sigue siendo opcional.
-- `follow 42 --until approval --require unit` inicia el seguimiento local en segundo plano. Desde cualquiera de los dos plugins, `resume 42` muestra el SHA actual, qué cambió desde la última consulta y la siguiente acción. `--once` hace una sola lectura. `resume 42 --stop` detiene el seguimiento. Si GitHub confirma la identidad del PR pero restringe el acceso a sus detalles, `resume` muestra el SHA y el estado actuales, marca los checks y las revisiones como no disponibles e identifica el resultado anterior con su SHA y hora. Si no puede actualizar la identidad del PR, devuelve la última lectura con su hora y sale con código 3. La reproducción local acertó la decisión y el SHA en los diez historiales sintéticos. El estudio con tres desarrolladores aún no tiene mediciones de tiempo ni de precisión. [Protocolo de seguimiento](benchmark/follow.md)
+
+Las referencias y renombres de símbolos, la revisión incremental y el seguimiento de PR con `follow` y `resume` son [funciones experimentales](docs/experimental.md) (en inglés) que hay que activar.
 
 ## Medir el uso del flujo de trabajo
 
@@ -349,6 +333,8 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Modelo de `orquesta task` | `ORQUESTA_MODEL`, con el alias `opus` de Claude por defecto |
 | Cuántos PR consulta `orquesta clean`, y `orquesta tasks` por rama | `ORQUESTA_PR_LIMIT`: 300 por defecto, 2000 con `--remote` en la limpieza |
 | Modelos habilitados | `orquesta.claudeModels` u `orquesta.codexModels` con nombres separados por espacios |
+| Comandos y opciones experimentales | `git config orquesta.experimental true` (global o por repo), o `ORQUESTA_EXPERIMENTAL=1`. Ver [funciones experimentales](docs/experimental.md). |
+| Cuenta de `orquesta task` sin `--account` | La actual. `git config orquesta.accountPick auto` (global o por repo) elige la de más cuota libre. |
 | Umbral del aviso de contexto | `git config orquesta.contextBudget <tokens>` (global o por repo): 150000 por defecto, `0` lo apaga |
 | Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure --subagent-model`, `inherit` para el del director |
 | Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |
@@ -357,7 +343,7 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 
 ## Actualizar y desinstalar
 
-**Al actualizar a la 3.1.** Las cuentas donde `orquesta configure` instaló la copia estable siguen enrutando y con la guardia. Las demás solo miden hasta que actives los niveles. La primera sesión después de actualizar avisa qué nivel aplica.
+**Al actualizar a la 3.1.** Las cuentas donde `orquesta configure` instaló la copia estable siguen enrutando y con la guardia. Las demás solo miden hasta que actives los niveles. La primera sesión después de actualizar avisa qué nivel aplica. `orquesta task` ahora usa la cuenta actual; pasa `--account auto` o fija `orquesta.accountPick` para la elección anterior. Las funciones experimentales hay que [activarlas](docs/experimental.md).
 
 En la primera sesión con Claude tras actualizar desde 2.x, Orquesta informa
 del retiro de `orquesta.mode=mixed` u `orquesta.modo=mixto` si estaban
@@ -386,6 +372,8 @@ Desde la 3.1.0, la interfaz pública de Orquesta es:
 - el formato de `.orquesta.json` que describe [su esquema](schema/orquesta.schema.json);
 - los ajustes de Git `orquesta.*` y las variables de entorno `ORQUESTA_*`;
 - los comandos de barra del plugin.
+
+Los [comandos y opciones experimentales](docs/experimental.md) quedan fuera de esa interfaz y pueden cambiar o desaparecer en cualquier versión.
 
 Una versión minor puede ampliar esa interfaz, pero no quita ni cambia lo que existe. Lo que se depreca sigue funcionando, con un aviso, durante al menos una versión minor, y se quita como pronto en la mayor siguiente. Sale como mucho una versión estable cada dos semanas; los arreglos de seguridad y de pérdida de datos pueden salir antes. Ver también la [política de seguridad](SECURITY.md) y [cómo contribuir](CONTRIBUTING.md).
 

@@ -225,6 +225,7 @@ class WaitCiTests(OrquestaTestCase):
             self.assertIn("per_page=100", args)
         repository = Path(self.tmp) / "retry-worktree"
         self.git_repo(str(repository), remote=False)
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         result = self.run_orquesta("follow", "7", "--once", "--json", cwd=repository)
         self.assertEqual(result.returncode, 0, result.stderr)
         observation = json.loads(result.stdout)

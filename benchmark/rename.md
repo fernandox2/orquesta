@@ -13,6 +13,8 @@ The size checks deliberately make a change to an identifier observable outside t
 
 ## Using the result
 
+`rename` is [experimental](../docs/experimental.md). Turn it on with `git config --global orquesta.experimental true` or `ORQUESTA_EXPERIMENTAL=1`.
+
 ```sh
 orquesta rename model.py:1:5 --to quantity
 orquesta rename model.py:1:5 --to quantity --check --json
@@ -55,7 +57,7 @@ import tempfile
 compiler = Path(os.environ["ORQUESTA_TEST_TYPESCRIPT"]).resolve(strict=True)
 old_cli = os.environ.get("RENAME_BASELINE")
 launcher = Path(old_cli or "plugin/bin/orquesta").resolve(strict=True)
-env = dict(os.environ, ORQUESTA_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1")
+env = dict(os.environ, ORQUESTA_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1", ORQUESTA_EXPERIMENTAL="1")
 
 def run(root, *args, check=True):
     return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, check=check)

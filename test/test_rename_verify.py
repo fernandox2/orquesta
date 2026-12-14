@@ -23,6 +23,7 @@ class RenameVerificationTests(OrquestaTestCase):
         super().setUp()
         self.repo = Path(self.git_repo(str(Path(self.tmp) / "project"), remote=False))
         self.env["ORQUESTA_PYTHON"] = sys.executable
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.write(".gitignore", "node_modules/\n__pycache__/\n")
 
     def write(self, name, contents):

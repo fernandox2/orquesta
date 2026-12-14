@@ -10,7 +10,7 @@ At the 3.0.0-rc.7 tag, the offline replay passed all ten histories. Each decisio
 python3 scripts/benchmark_follow.py
 ```
 
-The runner creates a temporary Git repository for each history, puts a fixture `gh` on its PATH, and invokes `orquesta follow <number> --once` followed by `orquesta resume --json` against the second observation. It checks the decision, full head SHA, freshness, head transition and, where applicable, the named blocking check. Exit code zero requires every history to pass. Use `--launcher dist/codex/orquesta-codex/bin/orquesta` for a built Codex package, or the corresponding `.cmd` launcher on Windows. The test uses no GitHub account or model service.
+The runner creates a temporary Git repository for each history, puts a fixture `gh` on its PATH, and invokes `orquesta follow <number> --once` followed by `orquesta resume --json` against the second observation. It checks the decision, full head SHA, freshness, head transition and, where applicable, the named blocking check. Exit code zero requires every history to pass. Use `--launcher dist/codex/orquesta-codex/bin/orquesta` for a built Codex package, or the corresponding `.cmd` launcher on Windows. The test uses no GitHub account or model service. Both commands are [experimental](../docs/experimental.md); the runner sets `ORQUESTA_EXPERIMENTAL=1`, and running them by hand needs that or `git config orquesta.experimental true`.
 
 ## Run the developer study
 

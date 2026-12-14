@@ -18,6 +18,7 @@ class SymbolTests(OrquestaTestCase):
         super().setUp()
         self.repo = Path(self.git_repo(os.path.join(self.tmp, "repo"), remote=False))
         self.rename_fixture_checks(self.repo)
+        self.env["ORQUESTA_EXPERIMENTAL"] = "1"
         self.previous = Path.cwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, self.previous)
