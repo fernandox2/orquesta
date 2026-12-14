@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS leases (
     worktree TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS lease_worktree ON leases (worktree) WHERE worktree IS NOT NULL;
+-- Older builds sharing this database insert into leases by position, so it cannot gain columns.
+CREATE TABLE IF NOT EXISTS lease_tasks (
+    lease TEXT PRIMARY KEY REFERENCES leases(id) ON DELETE CASCADE, task TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS quota_samples (
     provider TEXT NOT NULL, account TEXT NOT NULL, window TEXT NOT NULL,
     observed REAL NOT NULL, resets REAL NOT NULL, used REAL NOT NULL,
@@ -142,7 +146,7 @@ def decide_task(task, provider, repo, root, kind, route):
     with connect() as db, db:
         row = db.execute(
             """UPDATE tasks SET kind=?, root=?, route=?
-               WHERE id=? AND provider=? AND repo=? AND status='open'""",
+               WHERE id=? AND provider=? AND repo=? AND status IN ('open', 'stopping')""",
             (kind, str(root), json.dumps(route), task, provider, repo),
         )
         if row.rowcount != 1:
@@ -255,7 +259,8 @@ def proof_matches(row, proof):
 def publish_verification(task, provider, result, count_check, finish_as=None, on_pass=None):
     with connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT id, kind, root, route, session FROM tasks WHERE id=? AND provider=? AND status='open'",
+        row = db.execute("""SELECT id, kind, root, route, session FROM tasks
+                            WHERE id=? AND provider=? AND status IN ('open', 'stopping')""",
                          (task, provider)).fetchone()
         if row is None:
             raise WorkflowError("Cannot record verification for an inactive task")
@@ -298,27 +303,41 @@ def finish_task(task, provider, status, verification=None, on_pass=None):
                    (status, time.time(), task, provider))
 
 
+def busy(db, task):
+    return db.execute("""SELECT 1 FROM lease_tasks JOIN leases ON leases.id=lease_tasks.lease
+                         WHERE lease_tasks.task=? AND leases.expires>?""", (task, time.time())).fetchone() is not None
+
+
+def confirmed(db, row, status):
+    if status != "accepted":
+        return status
+    latest = db.execute("SELECT kind, root, route, checks FROM tasks WHERE id=? AND status IN ('open', 'stopping')",
+                        (row["id"],)).fetchone()
+    base = json.loads(row["route"] or "{}").get("base")
+    try:
+        generations = json.loads(row["checked_generations"])
+    except (TypeError, ValueError):
+        generations = None
+    proof = {"base": base, "fingerprint": row["fingerprint"], "head": row["checked_head"],
+             "risk": row["checked_risk"], "check_generations": generations}
+    if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
+            or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
+            or not proof_matches(row, proof)):
+        return "unverified"
+    return status
+
+
 def finish_session(row, status, event, result):
     now = time.time()
     with connect() as db, db:
-        if status == "accepted":
-            # While the hook waits for the writer, both the worktree and the saved verification can change.
-            db.execute("BEGIN IMMEDIATE")
-            latest = db.execute("SELECT kind, root, route, checks FROM tasks WHERE id=? AND status='open'",
-                                (row["id"],)).fetchone()
-            base = json.loads(row["route"] or "{}").get("base")
-            try:
-                generations = json.loads(row["checked_generations"])
-            except (TypeError, ValueError):
-                generations = None
-            proof = {"base": base, "fingerprint": row["fingerprint"], "head": row["checked_head"],
-                     "risk": row["checked_risk"], "check_generations": generations}
-            if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
-                    or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
-                    or not proof_matches(row, proof)):
-                status = "unverified"
+        # While the hook waits for the writer, the worktree, the saved verification and the leases can change.
+        db.execute("BEGIN IMMEDIATE")
+        if busy(db, row["id"]):
+            status, ended = "stopping", None
+        else:
+            status, ended = confirmed(db, row, status), now
         updated = db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='open'",
-                             (status, now, row["id"]))
+                             (status, ended, row["id"]))
         if updated.rowcount == 1:
             db.execute(
                 """INSERT INTO attempts (id, task, role, started, duration, status, session, model, usage,
@@ -330,6 +349,29 @@ def finish_session(row, status, event, result):
             )
 
 
+def stopped_tasks(provider, task=None):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return []
+    with connect() as db:
+        rows = db.execute(
+            """SELECT tasks.*, proof.head AS checked_head, proof.generations AS checked_generations,
+                      proof.risk AS checked_risk, attempts.status AS event
+               FROM tasks JOIN attempts ON attempts.task=tasks.id AND attempts.role='session'
+               LEFT JOIN task_verifications AS proof ON proof.task=tasks.id
+               WHERE tasks.provider=? AND tasks.status='stopping' AND (? IS NULL OR tasks.id=?)""",
+            (provider, task, task),
+        ).fetchall()
+        return [dict(row) for row in rows if not busy(db, row["id"])]
+
+
+def finish_stopped(row, status):
+    with connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not busy(db, row["id"]):
+            db.execute("UPDATE tasks SET status=?, ended=? WHERE id=? AND status='stopping'",
+                       (confirmed(db, row, status), time.time(), row["id"]))
+
+
 def active_slots(account):
     if not (Path(resolve_data_dir()) / DB_NAME).is_file():
         return 0
@@ -339,7 +381,7 @@ def active_slots(account):
 
 
 @contextmanager
-def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False):
+def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False, task=None):
     identifier = str(uuid.uuid4())
     with connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -349,13 +391,15 @@ def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False
                           (account,)).fetchone()[0]
         available = capacity - used
         slots = min(available, requested) if allow_serial else requested
-        if slots < 1 or slots > available:
+        if requested and not 1 <= slots <= available:
             raise WorkflowError("No capacity left for this account. Wait for an active task or a quota reset")
         try:
             db.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?)",
                        (identifier, account, slots, now + ttl, str(worktree) if worktree else None))
         except sqlite3.IntegrityError as error:
             raise WorkflowError("Another Orquesta run is using this worktree") from error
+        if task:
+            db.execute("INSERT INTO lease_tasks VALUES (?, ?)", (identifier, task))
     try:
         yield slots
     finally:

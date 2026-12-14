@@ -5,6 +5,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -217,7 +218,22 @@ def verify_command(args, root, base, data, attached, source):
     return 0 if report["status"] == "pass" else 1
 
 
+@contextmanager
+def operation(task, data):
+    with ExitStack() as held:
+        if task:
+            held.callback(settle, task=task)
+            # Zero slots: the task stays busy before the capacity lease exists, while review runs its checks.
+            held.enter_context(ledger.reserve("", 0, 0, workflow.gate_seconds(data) + 60, task=task))
+        yield held
+
+
 def review_command(args, root, repo, base, data, attached):
+    with operation(args.task, data) as held:
+        return review_held(args, root, repo, base, data, attached, held)
+
+
+def review_held(args, root, repo, base, data, attached, held):
     brief = workflow.brief_from(args.brief)
     current = policy.snapshot(root, base, data)
     risk = risk_for(args, attached, current, data)
@@ -250,10 +266,11 @@ def review_command(args, root, repo, base, data, attached):
         cached = {entry["id"] for entry in report["checks"] if entry.get("cached")}
         witness_seconds = sum(policy.test_replay_timeout(entry) for entry in data.get("checks", [])
                               if args.incremental and not args.full and entry["id"] in cached)
-        with ledger.reserve(account, router.capacity(windows), 1, 2 * args.timeout + witness_seconds + 60):
-            receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
-                                             lambda: args.timeout, report=report, variant="full" if args.full else "compact",
-                                             incremental=args.incremental, persist=False)
+        held.enter_context(ledger.reserve(account, router.capacity(windows), 1,
+                                          2 * args.timeout + witness_seconds + 60, task=task))
+        receipt = workflow.review_change(root, task, data, current, risk, chosen, brief,
+                                         lambda: args.timeout, report=report, variant="full" if args.full else "compact",
+                                         incremental=args.incremental, persist=False)
         publish_receipt = partial(workflow.write_review, root, receipt, args.output, args.incremental)
         if receipt["blocking"]:
             publish_receipt()
@@ -284,6 +301,11 @@ def review_command(args, root, repo, base, data, attached):
 
 
 def run_command(args, root, repo, base, data, attached):
+    with operation(args.task, data) as held:
+        return run_held(args, root, repo, base, data, attached, held)
+
+
+def run_held(args, root, repo, base, data, attached, held):
     if args.fast_feedback and (args.baseline or args.kind == "query"):
         raise policy.WorkflowError("--fast-feedback requires a managed code change")
     if args.incremental_review and (args.baseline or args.kind == "query"):
@@ -314,7 +336,7 @@ def run_command(args, root, repo, base, data, attached):
             root, data, base, kind, decision, task, brief, args.explore, args.timeout, args.retries,
             baseline=args.baseline, budget=args.budget, variant=variant, cache=checks_cache_enabled(args),
             review_variant="full" if requested == "full" else "compact",
-            fast_feedback=args.fast_feedback, incremental_review=args.incremental_review,
+            fast_feedback=args.fast_feedback, incremental_review=args.incremental_review, held=held,
         )
         if status == "accepted":
             status = "unverified"
@@ -438,26 +460,34 @@ def changed_since(root, started):
         return False
 
 
+def close_state(row, event):
+    if event != "stop":
+        return "abandoned"
+    if row["kind"] == "query":
+        return "answered"
+    if row["kind"] == "unclassified":
+        return "unverified" if changed_since(row["root"], row["started"]) else "answered"
+    if row["fingerprint"] and row["route"] and row.get("checked_head"):
+        # The ledger confirms this proof against Git after acquiring its writer lock.
+        return "accepted"
+    return "unverified"
+
+
 def close_native(row, event, transcript):
     result = provider.session_usage(transcript or row["transcript"], row["cursor"], row["started"])
-    state = "abandoned"
-    if event == "stop":
-        if row["kind"] == "query":
-            state = "answered"
-        elif row["kind"] == "unclassified":
-            state = "unverified" if changed_since(row["root"], row["started"]) else "answered"
-        else:
-            state = "unverified"
-            if row["fingerprint"] and row["route"] and row.get("checked_head"):
-                # finish_session confirms this proof against Git after acquiring its writer lock.
-                state = "accepted"
-    ledger.finish_session(row, state, event, result)
+    ledger.finish_session(row, close_state(row, event), event, result)
+
+
+def settle(task=None):
+    for row in ledger.stopped_tasks(provider.NAME, task):
+        ledger.finish_stopped(row, close_state(row, row["event"]))
 
 
 def track(event):
     if os.environ.get("ORQUESTA_MANAGED") == "1":
         return 0
     payload = json_object(sys.stdin.read())
+    settle()
     if event == "start":
         bin_dir = Path(__file__).resolve().parents[1] / "bin"
         launcher = bin_dir / ("orquesta.cmd" if os.name == "nt" else "orquesta")

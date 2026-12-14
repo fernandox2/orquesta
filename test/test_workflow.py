@@ -49,6 +49,20 @@ if os.environ.get("ORQUESTA_TEST_LEASE") and "Independently review" in role:
     with sqlite3.connect(Path(os.environ["ORQUESTA_DATA"]) / "workflows.sqlite3") as db:
         remaining = max(row[0] for row in db.execute("SELECT expires FROM leases")) - time.time()
     Path(os.environ["ORQUESTA_TEST_LEASE"]).write_text(str(remaining), encoding="utf-8")
+if os.environ.get("ORQUESTA_TEST_HOOKS") and "Implement" in role:
+    import sqlite3
+    import subprocess
+    spec = json.loads(os.environ["ORQUESTA_TEST_HOOKS"])
+    env = {key: value for key, value in os.environ.items() if key != "ORQUESTA_MANAGED"}
+    for event in spec["events"]:
+        subprocess.run(spec["command"] + [event], input=spec["payload"], env=env, check=True,
+                       capture_output=True, text=True)
+    with sqlite3.connect(Path(os.environ["ORQUESTA_DATA"]) / "workflows.sqlite3") as db:
+        rows = db.execute("SELECT id, status, ended, session FROM tasks").fetchall()
+    Path(spec["snapshot"]).write_text(json.dumps(rows), encoding="utf-8")
+    if spec["later"]:
+        with open(spec["transcript"], "a", encoding="utf-8") as stream:
+            stream.write(spec["later"] + "\n")
 if "Independently review" in role:
     if os.environ.get("ORQUESTA_TEST_REVIEW_BLOCK"):
         result = json.dumps({"blocking": [{"path": "code.py", "line": 1, "message": "Confirmed issue"}]})
@@ -1439,6 +1453,165 @@ class WorkflowTests(OrquestaTestCase):
         write_file(self.root / "code.py", "ANSWER = 43\n")
         report = self.payload("verify", "--json", status=1)
         self.assertEqual(next(item for item in report["checks"] if item["id"] == "cpu")["status"], "fail")
+
+    def prompt_task(self, session, **extra):
+        hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})
+        context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
+        return context.split()[6].strip("."), hook
+
+    def report_task(self, task):
+        return next(row for row in self.payload("metrics", "report", "--json")["tasks"] if row["id"] == task)
+
+    def usage_line(self, request, input_tokens):
+        return json.dumps({"type": "assistant", "requestId": request, "message": {
+            "model": "opus", "usage": {"input_tokens": input_tokens, "output_tokens": 1,
+                                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        }})
+
+    def run_with_hooks(self, task, hook, *events, transcript=None, later=None):
+        snapshot = Path(self.tmp) / "during-run.json"
+        spec = {"events": events, "payload": hook, "snapshot": str(snapshot), "later": later,
+                "transcript": str(transcript),
+                "command": [sys.executable, str(Path(self.plugin_root) / "lib" / "orquesta_main.py"), "track"]}
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        result = self.payload("run", "--task", task, "--json", "--brief", "-", input="Set the answer to 42",
+                              env_extra={"ORQUESTA_TEST_HOOKS": json.dumps(spec)})
+        during = {row[0]: tuple(row[1:]) for row in json.loads(snapshot.read_text(encoding="utf-8"))}
+        return result, during
+
+    def test_stop_during_a_background_run_closes_the_task_after_its_verification(self):
+        transcript = Path(self.tmp) / "background.jsonl"
+        write_file(transcript, "")
+        task, hook = self.prompt_task("background", transcript_path=str(transcript))
+        write_file(transcript, self.usage_line("before-stop", 10) + "\n")
+        result, during = self.run_with_hooks(task, hook, "stop", transcript=transcript,
+                                             later=self.usage_line("after-stop", 500))
+        self.assertEqual(during[task], ("stopping", None, "background"))
+        self.assertEqual(result["status"], "accepted")
+        row = self.report_task(task)
+        self.assertEqual((row["status"], row["checks"]), ("accepted", 1))
+        self.assertIsNotNone(row["ended"])
+        session, = (item for item in row["attempts"] if item["role"] == "session")
+        self.assertEqual((session["status"], session["usage"]["input"]), ("stop", 10))
+
+    def test_later_prompt_or_session_end_closes_a_busy_task_when_its_run_ends(self):
+        for events, expected in ((("stop", "prompt"), "accepted"), (("prompt",), "abandoned"),
+                                 (("interrupt",), "abandoned")):
+            with self.subTest(events=events):
+                session = "-".join(events)
+                task, hook = self.prompt_task(session)
+                result, during = self.run_with_hooks(task, hook, *events)
+                self.assertEqual(during.pop(task), ("stopping", None, session))
+                new_turns = [state for state in during.values() if state == ("open", None, session)]
+                self.assertEqual(len(new_turns), int("prompt" in events))
+                self.assertEqual(result["status"], "accepted")
+                row = self.report_task(task)
+                self.assertEqual((row["status"], row["checks"]), (expected, 1))
+                self.assertEqual(sum(item["role"] == "session" for item in row["attempts"]), 1)
+
+    def test_stop_outside_the_capacity_lease_keeps_a_managed_task(self):
+        import cmd_workflow as cli
+        import orquesta_policy as policy
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer to 42.")
+        cases = (
+            ("run", ledger, "record_check", 0, "accepted"),
+            ("review", policy, "check_change", 42, "unverified"),
+            ("review", ledger, "publish_verification", 42, "unverified"),
+            ("review", policy, "check_change", 41, "unverified"),
+        )
+        for index, (command, module, name, answer, expected) in enumerate(cases):
+            with self.subTest(command=command, boundary=name, answer=answer), self.patched_environ():
+                write_file(self.root / "code.py", f"ANSWER = {answer}\n")
+                task, hook = self.prompt_task(f"boundary-{index}")
+                self.payload("route", "--task", task, "--json")
+                original = getattr(module, name)
+                during = []
+
+                def stop_first(*params, **options):
+                    self.call("track", "stop", input=hook)
+                    during.append(ledger.get_task(task, "claude")["status"])
+                    return original(*params, **options)
+
+                args = cli.parser_for(command).parse_args(["--task", task, "--brief", str(brief), "--json"])
+                handler = cli.run_command if command == "run" else cli.review_command
+                params = (args, self.root, cli.workflow.identity(self.root), self.start, self.policy,
+                          ledger.get_task(task, "claude"))
+                with patch.object(module, name, stop_first), patch.object(cli, "print_json"):
+                    if answer == 41:
+                        with self.assertRaisesRegex(WorkflowError, "Checks failed"):
+                            handler(*params)
+                    else:
+                        self.assertEqual(handler(*params), 0)
+                self.assertEqual(during[0], "stopping")
+                self.assertEqual(ledger.get_task(task, "claude")["status"], expected)
+
+    def test_any_later_hook_closes_a_task_whose_run_was_killed(self):
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        for event in ("start", "prompt", "stop", "interrupt"):
+            with self.subTest(event=event), self.patched_environ():
+                task, hook = self.prompt_task(f"killed-{event}")
+                self.payload("route", "--task", task, "--json")
+                with ledger.reserve(event, 1, 1, 60, task=task):
+                    self.call("track", "stop", input=hook)
+                    self.call("track", event, input=hook)
+                    self.assertEqual(ledger.get_task(task, "claude")["status"], "stopping")
+                    with closing(sqlite3.connect(str(dbfile))) as db, db:
+                        db.execute("UPDATE leases SET expires=0")
+                    self.call("track", event, input=hook)
+                    row = ledger.get_task(task, "claude")
+                    self.assertEqual(row["status"], "unverified")
+                    self.assertIsNotNone(row["ended"])
+
+    def test_a_hook_from_another_session_closes_a_task_whose_run_was_killed(self):
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        with self.patched_environ():
+            task, hook = self.prompt_task("ended-session")
+            self.payload("route", "--task", task, "--json")
+            with ledger.reserve("killed", 1, 1, 60, task=task):
+                self.call("track", "interrupt", input=hook)
+                self.assertEqual(ledger.get_task(task, "claude")["status"], "stopping")
+                with closing(sqlite3.connect(str(dbfile))) as db, db:
+                    db.execute("UPDATE leases SET expires=0")
+                self.prompt_task("other-session")
+            row = ledger.get_task(task, "claude")
+            self.assertEqual(row["status"], "abandoned")
+            self.assertIsNotNone(row["ended"])
+
+    def test_stopping_task_is_unfinished_and_takes_no_new_work(self):
+        import cmd_workflow as cli
+        with self.patched_environ():
+            routed, routed_hook = self.prompt_task("routed")
+            self.payload("route", "--task", routed, "--json")
+            prompted, prompted_hook = self.prompt_task("prompted")
+            idle, idle_hook = self.prompt_task("idle")
+            with ledger.reserve("first", 1, 1, 60, task=routed), ledger.reserve("second", 1, 1, 60, task=prompted):
+                for hook in (routed_hook, prompted_hook, idle_hook):
+                    self.call("track", "stop", input=hook)
+                report = self.payload("metrics", "report", "--json")
+                self.assertEqual((report["workflow"]["open"], report["workflow"]["completed"]), (1, 0))
+                self.assertEqual((report["prompts"]["open"], report["prompts"]["answered"]), (1, 1))
+                self.assertEqual(router.history(cli.workflow.identity(self.root), "logic"), {})
+                self.assertIsNone(ledger.active_task("claude", "routed"))
+                self.assertIn("The task has ended", self.call("route", "--task", routed, status=1).stderr)
+                cli.settle(task=routed)
+                self.assertEqual(ledger.get_task(routed, "claude")["status"], "stopping")
+            cli.settle(task=routed)
+            self.assertEqual(ledger.get_task(routed, "claude")["status"], "unverified")
+
+    def test_older_builds_can_still_write_leases_next_to_task_links(self):
+        dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
+        dbfile.parent.mkdir()
+        with closing(sqlite3.connect(str(dbfile))) as db, db:
+            db.execute("""CREATE TABLE leases (id TEXT PRIMARY KEY, account TEXT NOT NULL, slots INTEGER NOT NULL,
+                          expires REAL NOT NULL, worktree TEXT)""")
+        with self.patched_environ(), ledger.reserve("newer", 1, 1, 60, task="task"):
+            with closing(sqlite3.connect(str(dbfile))) as db, db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?)", ("older", "older", 1, 0, None))
+                self.assertEqual(db.execute("SELECT task FROM lease_tasks").fetchall(), [("task",)])
+                db.execute("DELETE FROM leases")
+                self.assertEqual(db.execute("SELECT task FROM lease_tasks").fetchall(), [])
 
     def test_benchmark_requires_held_out_cases_and_measured_savings(self):
         pairs = [{
