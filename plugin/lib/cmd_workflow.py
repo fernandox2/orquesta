@@ -184,13 +184,19 @@ def route_command(args, root, repo, base, data, attached, source):
     decision = decision_for(args, root, repo, base, data, attached)
     if attached:
         ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
+    session = attached["session"] if attached else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    isolation = workflow.route_isolation(root, session)
     if args.json:
-        print_json({**decision, "policy_source": source})
-    elif args.explain:
+        print_json({**decision, "policy_source": source, **({"isolation": isolation} if isolation else {})})
+        return 0
+    if args.explain:
         print_plan(decision, source)
     else:
         selected = decision["selected"]
         print(f"{selected['strategy']} {selected['implement']['model'] or 'current/default'}")
+    if isolation:
+        reason = f" ({isolation['reason']})" if isolation["reason"] else ""
+        print(f"Isolation: {isolation['decision'].replace('-', ' ')}{reason}")
     return 0
 
 

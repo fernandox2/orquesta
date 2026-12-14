@@ -5,6 +5,7 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 ## 3.1.0-rc.6 · 2026-12-14
 
 - **Fewer director turns.** `orquesta run` started for a change from a guarded main checkout creates the task worktree and runs there, and reports its path. It still refuses when tracked files have uncommitted changes.
+- **`auto` isolation.** `git config orquesta.isolate auto` allows direct edits in the main checkout unless the task is critical or an older session is active there. `orquesta run` still uses a task worktree, and `orquesta route` reports the decision. It is the recommended level and `block` the strict one. Accounts and policies that resolve to `block` keep it.
 - **No repeated verification.** The managed implementer is told that Orquesta runs the checks and review, and the task skills tell the director not to repeat them after `Verification pass`.
 
 ## 3.1.0-rc.5 · 2026-12-14

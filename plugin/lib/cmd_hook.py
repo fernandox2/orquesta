@@ -16,13 +16,13 @@ LEVEL_NOTICES = {
     "legacy": (
         "Orquesta 3.1 makes routing and the worktree guard optional. This account was set up earlier, "
         "so it keeps both. To change that, run git config --global orquesta.route false, or "
-        "git config --global orquesta.isolate ask (or off)."
+        "git config --global orquesta.isolate auto (recommended), ask or off."
     ),
     "default": (
         "Orquesta is measuring usage only. To route work between models, run "
-        "git config --global orquesta.route true. To require a worktree before edits, run "
-        "git config --global orquesta.isolate block (or ask). /orquesta:configure sets up the status line "
-        "and terminal commands."
+        "git config --global orquesta.route true. To use a worktree only when a task needs one, run "
+        "git config --global orquesta.isolate auto (or block to always require one, or ask). "
+        "/orquesta:configure sets up the status line and terminal commands."
     ),
 }
 USO = "usage: orquesta hook {session-start,guard}"
@@ -153,7 +153,7 @@ def session_start():
 
 MENSAJE = (
     "orquesta hook: {ruta} is in the main checkout of {principal}, which other "
-    "sessions share. Create or enter the task worktree (EnterWorktree) and retry "
+    "sessions share.{motivo} Create or enter the task worktree (EnterWorktree) and retry "
     "the edit there. To work directly in this repo, run git config orquesta.direct true"
 )
 
@@ -229,7 +229,12 @@ def debe_bloquear(entrada):
     level = cuenta_lib.isolation_level(raiz, cuenta_lib.cuenta_actual())
     if level == "off":
         return None
-    return level, MENSAJE.format(ruta=ruta, principal=raiz)
+    session = entrada.get("session_id")
+    decision = cuenta_lib.isolation_decision(level, raiz, session if isinstance(session, str) else None)
+    if decision["decision"] == "in-place":
+        return None
+    motivo = f" Reason: {decision['reason']}." if decision["reason"] else ""
+    return level, MENSAJE.format(ruta=ruta, principal=raiz, motivo=motivo)
 
 
 def guard():

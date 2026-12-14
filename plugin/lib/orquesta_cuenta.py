@@ -11,7 +11,7 @@ import orquesta_registro as registro
 
 LEVELS_MARKER = "orquesta-levels"
 ACCOUNT_LEVELS = ("default", "legacy")
-ISOLATION_LEVELS = ("block", "ask", "off")
+ISOLATION_LEVELS = ("auto", "block", "ask", "off")
 STABLE_LAUNCHERS = ("orquesta", "orquesta.cmd", "orquesta-barra")
 EXPLORE_RELATIVO = "extras/Explore.md"
 CLAVE_SHA_EXPLORE = "explore_sha256"
@@ -245,6 +245,18 @@ def isolation_level(root, cuenta):
     if repository_isolation(root) == "worktree" or account_level(cuenta) == "legacy":
         return "block"
     return "off"
+
+
+def isolation_decision(level, root, session):
+    reason = None
+    if level == "auto":
+        import orquesta_ledger as ledger
+        root = policy.repo_root(root)
+        repo = ledger.repository_key(root, policy.git_path(root, "--git-common-dir"))
+        reason = ledger.isolation_reason("claude", session, repo, root)
+        if reason is None:
+            return {"decision": "in-place", "reason": None}
+    return {"decision": "worktree", "reason": reason}
 
 
 def leer_estado(cuenta):

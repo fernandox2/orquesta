@@ -132,6 +132,27 @@ def active_task(provider, session):
     return dict(row) if row else None
 
 
+def isolation_reason(provider, session, repo, root):
+    current = active_task(provider, session) if session else None
+    if current and "critical" in (current["kind"], json.loads(current["route"] or "{}").get("kind")):
+        return "the current task is critical"
+    now = time.time()
+    with connect() as db:
+        older = db.execute(
+            """SELECT 1 FROM tasks AS other
+               WHERE other.repo=:repo AND other.root=:root AND other.session IS NOT NULL
+                 AND NOT (other.provider=:provider AND other.session IS :session)
+                 AND ((other.status IN ('open', 'stopping') AND other.started>=:recent) OR other.ended>=:ended)
+                 AND (SELECT min(started) FROM tasks
+                      WHERE provider=other.provider AND session=other.session AND repo=:repo)
+                     < coalesce((SELECT min(started) FROM tasks
+                                 WHERE provider=:provider AND session=:session AND repo=:repo), :never)""",
+            {"repo": repo, "root": str(root), "provider": provider, "session": session,
+             "recent": now - 12 * 3600, "ended": now - 30 * 60, "never": float("inf")},
+        ).fetchone()
+    return "an older session is active in this main checkout" if older else None
+
+
 def get_task(task, provider, repo=None):
     with connect() as db:
         row = db.execute("SELECT * FROM tasks WHERE id=? AND provider=?", (task, provider)).fetchone()

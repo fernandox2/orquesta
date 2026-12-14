@@ -4,11 +4,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import skipUnless
 
 from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, find_shell, wait_until, write_file
 
+import orquesta_ledger as ledger
+import orquesta_policy as policy
 from orquesta_cuenta import instalar_explore, sincronizar_copia_estable
 
 
@@ -343,6 +346,75 @@ class GuardTests(OrquestaTestCase):
                         if value:
                             self.git("config", "--unset", key, cwd=self.repo)
         self.assertEqual(self.marker.read_text(encoding="utf-8"), "default\n")
+
+    def record(self, session, minutes_ago, ended_minutes_ago=None, root=None, provider="claude",
+               kind="unclassified", status=None):
+        now = time.time()
+        with self.patched_environ():
+            repo = ledger.repository_key(self.repo, policy.git_path(self.repo, "--git-common-dir"))
+            task = ledger.start_task(provider, repo, root or self.repo, kind, session=session)
+            ended = None if ended_minutes_ago is None else now - ended_minutes_ago * 60
+            with ledger.connect() as db, db:
+                db.execute("UPDATE tasks SET started=?, ended=?, status=? WHERE id=?",
+                           (now - minutes_ago * 60, ended,
+                            status or ("open" if ended is None else "accepted"), task))
+        return repo, task
+
+    def auto_guard(self, session="me"):
+        return self.run_orquesta("hook", "guard", input=json.dumps({
+            "tool_name": "Edit", "tool_input": {"file_path": str(self.repo / "tracked.txt")},
+            "session_id": session,
+        }))
+
+    def clear_tasks(self):
+        with self.patched_environ(), ledger.connect() as db, db:
+            db.execute("DELETE FROM tasks")
+
+    def test_auto_allows_a_session_that_is_alone(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for session in ("me", None):
+            with self.subTest(session=session):
+                result = self.auto_guard(session)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.record("me", 5)
+        self.assertEqual(self.auto_guard().returncode, 0)
+
+    def test_auto_blocks_a_critical_task(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for kind, route_kind in (("critical", None), ("logic", "critical")):
+            with self.subTest(kind=kind, route_kind=route_kind):
+                self.clear_tasks()
+                repo, task = self.record("me", 5, kind=kind)
+                if route_kind:
+                    with self.patched_environ():
+                        ledger.decide_task(task, "claude", repo, self.repo, kind, {"kind": route_kind})
+                result = self.auto_guard()
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("the current task is critical", result.stderr)
+                self.assertIn("EnterWorktree", result.stderr)
+
+    def test_auto_blocks_only_for_an_older_active_session_in_the_main_checkout(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for label, others, expected in (
+            ("open", [dict(minutes_ago=60)], 2),
+            ("stopping", [dict(minutes_ago=60, status="stopping")], 2),
+            ("ended recently", [dict(minutes_ago=60, ended_minutes_ago=10)], 2),
+            ("other provider", [dict(minutes_ago=60, provider="codex")], 2),
+            ("first task decides age", [dict(minutes_ago=2000, ended_minutes_ago=1999), dict(minutes_ago=1)], 2),
+            ("newer", [dict(minutes_ago=1)], 0),
+            ("linked worktree", [dict(minutes_ago=60, root=self.worktree)], 0),
+            ("ended long ago", [dict(minutes_ago=60, ended_minutes_ago=31)], 0),
+            ("abandoned open task", [dict(minutes_ago=13 * 60)], 0),
+        ):
+            with self.subTest(label):
+                self.clear_tasks()
+                self.record("me", 5)
+                for other in others:
+                    self.record("other", **other)
+                result = self.auto_guard()
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("an older session is active", result.stderr)
 
     def test_unmarked_account_is_legacy_only_with_an_installed_launcher(self):
         self.marker.unlink()

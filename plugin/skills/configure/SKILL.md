@@ -9,7 +9,7 @@ With `--remove` in `$ARGUMENTS`, run `orquesta configure --dry-run $ARGUMENTS`, 
 
 Otherwise:
 
-1. Explain: "Orquesta measures by default. Turn on routing with `git config --global orquesta.route true`, and the worktree guard with `git config --global orquesta.isolate block` (or `ask`)."
+1. Explain: "Orquesta measures by default. Turn on routing with `git config --global orquesta.route true`, and the worktree guard with `git config --global orquesta.isolate auto` (recommended), `block` (strict) or `ask`."
 2. List each change with its effect, ask which to apply (preselect any in `$ARGUMENTS`), and wait for the answer:
    - Status line (`--statusline`): shows the account and quota; replaces a custom status line.
    - Explore agent (`--explore`): installs Orquesta's read-only `Explore`; keeps a custom one.
@@ -17,7 +17,7 @@ Otherwise:
    - Terminal commands (`--terminal`): adds `orquesta` to the shell startup file (the user PATH on Windows).
    - Automatic cleanup (`--auto-cleanup`): removes merged branches and worktrees when a session starts.
    - Routing: routes work between models.
-   - Worktree guard: requires a worktree before edits (`block`) or asks first (`ask`).
+   - Worktree guard: `auto` (recommended) requires a worktree only for critical tasks or when an older session is active in the main checkout, `block` (strict) always requires one, and `ask` asks first. Keep a level already in effect unless the user chooses another.
 3. If any option with a flag was chosen, run `orquesta configure --dry-run` with those flags and show the output verbatim. Show the git config commands for the chosen levels too. Ask for confirmation.
 4. If confirmed, run the same `orquesta configure` command without `--dry-run`, plus the git config commands for the chosen levels. Show the result. After `--terminal`, tell the user to open a new terminal.
 

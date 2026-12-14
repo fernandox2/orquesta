@@ -244,7 +244,7 @@ class WorkflowTests(OrquestaTestCase):
 
     def test_run_creates_a_worktree_unless_isolation_is_off(self):
         self.guard_checkout()
-        for level in ("block", "ask", "off"):
+        for level in ("block", "ask", "auto", "off"):
             with self.subTest(level=level):
                 self.git("config", "orquesta.isolate", level, cwd=self.root)
                 result = self.payload("run", "--brief", "-", "--json", input="Fix it")
@@ -263,6 +263,46 @@ class WorkflowTests(OrquestaTestCase):
                 self.assertEqual(self.git("status", "--porcelain", cwd=self.root), "")
         exclude = (self.root / ".git" / "info" / "exclude").read_text()
         self.assertEqual(exclude.splitlines().count("/.claude/worktrees/"), 1)
+
+    def test_route_reports_the_isolation_decision(self):
+        self.assertNotIn("isolation", self.payload("route", "--json"))
+        self.guard_checkout()
+        for level in ("block", "ask"):
+            with self.subTest(level=level):
+                self.git("config", "orquesta.isolate", level, cwd=self.root)
+                self.assertEqual(self.payload("route", "--json")["isolation"],
+                                 {"decision": "worktree", "reason": None})
+                self.assertIn("Isolation: worktree", self.call("route").stdout.splitlines())
+        self.git("config", "orquesta.isolate", "off", cwd=self.root)
+        self.assertNotIn("isolation", self.payload("route", "--json"))
+        self.assertNotIn("Isolation", self.call("route", "--explain").stdout)
+        self.git("config", "orquesta.isolate", "auto", cwd=self.root)
+        with self.patched_environ():
+            import orquesta_workflow
+            root = self.root.resolve()
+            repo = orquesta_workflow.identity(root)
+            older = ledger.start_task("claude", repo, root, "unclassified", session="older")
+            mine = ledger.start_task("claude", repo, root, "unclassified", session="mine")
+            with ledger.connect() as db, db:
+                db.execute("UPDATE tasks SET started=started-60 WHERE id=?", (older,))
+        reason = "an older session is active in this main checkout"
+        for args, env in ((("--task", mine), {}), ((), {"CLAUDE_CODE_SESSION_ID": "mine"})):
+            with self.subTest(args=args):
+                decision = self.payload("route", "--json", *args, env_extra=env)
+                self.assertEqual(decision["isolation"], {"decision": "worktree", "reason": reason})
+                for flags in ((), ("--explain",)):
+                    lines = self.call("route", *flags, *args, env_extra=env).stdout.splitlines()
+                    self.assertIn(f"Isolation: worktree ({reason})", lines)
+        with self.patched_environ():
+            ledger.finish_task(older, "claude", "abandoned")
+            with ledger.connect() as db, db:
+                db.execute("UPDATE tasks SET ended=ended-3600 WHERE id=?", (older,))
+        self.assertEqual(self.payload("route", "--json", "--task", mine)["isolation"],
+                         {"decision": "in-place", "reason": None})
+        for flags in ((), ("--explain",)):
+            self.assertIn("Isolation: in place", self.call("route", *flags, "--task", mine).stdout.splitlines())
+        critical = self.payload("route", "--json", "--kind", "critical", "--task", mine)
+        self.assertEqual(critical["isolation"], {"decision": "worktree", "reason": "the current task is critical"})
 
     def test_run_reuses_the_worktree_of_its_task(self):
         self.guard_checkout()

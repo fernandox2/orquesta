@@ -92,6 +92,13 @@ def needs_worktree(root):
     )
 
 
+def route_isolation(root, session):
+    if provider.NAME != "claude" or not needs_worktree(root):
+        return None
+    from orquesta_cuenta import cuenta_actual, isolation_decision, isolation_level
+    return isolation_decision(isolation_level(str(root), cuenta_actual()), str(root), session)
+
+
 def refuse_checkout():
     raise policy.WorkflowError("Run changes in a linked Git worktree")
 

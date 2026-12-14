@@ -110,7 +110,8 @@ director starts, the runner
 runs the plugin copy's `orquesta configure --subagent-model --explore` in that
 arm, so subagents without a model use Sonnet and the Orquesta `Explore` agent is
 installed. Its repository also gets `orquesta.route true` and
-`orquesta.isolate block`, so the arm measures routing with the worktree guard.
+`orquesta.isolate auto`, so the arm measures routing with the recommended
+isolation level from 3.1.0-rc.6. The published pilot at 81638e3 used `block`.
 The `baseline` arm gets neither. Live `--e2e` runs are not
 supported on Windows, where `configure` would change your user `PATH`;
 `--offline` works everywhere.
