@@ -11,6 +11,7 @@ from orquesta_registro import config_value
 PROFILES = ("balanced", "tokens", "time")
 KINDS = ("query", "mechanical", "logic", "critical")
 MIN_SAMPLE = 5
+SESSION_VARIANT = "session"
 
 
 def assignment(model, kind, role):
@@ -43,6 +44,15 @@ def pinned_model(root, override=None):
 def signature(candidate):
     fields = ("strategy", "implement", "review", "explore", "parallel", "variant")
     return hashlib.sha256(json.dumps([candidate.get(key) for key in fields], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def session_route(decision):
+    selected = {**decision["selected"], "strategy": "direct", "implement": {"model": None, "effort": None},
+                "explore": None, "explorations": 0, "parallel": False, "variant": SESSION_VARIANT}
+    selected.pop("estimate", None)
+    selected["signature"] = signature(selected)
+    return {**decision, "selected": selected, "candidates": [], "director": None,
+            "reason": "The current session made the change."}
 
 
 def summarize(candidate, previous):

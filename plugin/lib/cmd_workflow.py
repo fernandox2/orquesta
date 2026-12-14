@@ -227,7 +227,7 @@ def verify_command(args, root, base, data, attached, source):
         if attached and not attached["route"]:
             repo = workflow.identity(root)
             chosen = parser_for("route").parse_args(["--kind", risk])
-            decision = decision_for(chosen, root, repo, base, data, attached)
+            decision = router.session_route(decision_for(chosen, root, repo, base, data, attached))
             ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
         report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args),
                                  task=args.task)
@@ -339,7 +339,8 @@ def run_held(args, root, repo, base, data, attached, held):
         raise policy.WorkflowError("A direct baseline uses a standalone implementation")
     brief = workflow.brief_from(args.brief)
     stored = attached["route"] if attached else None
-    if stored and not args.model and not args.current_model and not args.base and not getattr(args, "visual", False):
+    if (stored and stored["selected"].get("variant") != router.SESSION_VARIANT and not args.model
+            and not args.current_model and not args.base and not getattr(args, "visual", False)):
         if requested_kind(args) != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
             raise policy.WorkflowError("Run must match the recorded kind and exploration count")
         decision = stored
@@ -528,10 +529,12 @@ def track(event):
         print_json({"hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": (
-                "Make a small repository change (up to 2 files and 30 changed lines, not critical) directly, in a "
-                "linked worktree if the repository has a remote, then run "
-                "`orquesta verify --task <id> --risk <mechanical|logic>`. Use the Orquesta task skill before "
-                f"editing larger or critical changes. The Orquesta launcher is {launcher}."
+                "Make a small repository change within the repository's review threshold (2 files and 30 changed "
+                "lines by default), not critical, directly, in a linked worktree if the repository has a remote, "
+                "then run `orquesta verify --task <id> --risk <mechanical|logic>`. If it reports the independent "
+                "review pending, run `orquesta review --task <id> --brief -` with the request, then verify again. "
+                "Use the Orquesta task skill before editing larger or critical changes. "
+                f"The Orquesta launcher is {launcher}."
             ),
         }})
         return 0

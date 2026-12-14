@@ -182,7 +182,9 @@ mechanical ones never do. A logic change requires it when, against the base, it
 touches more than 2 files or more than 30 added plus removed lines, new files
 included; a binary file or a submodule always counts as over the limit. Change
 the limit with `"review_threshold": {"files": 2, "lines": 30}`; 0 and 0 reviews
-every logic change. A review that exists is still recorded and can block.
+every logic change. A review that exists is still recorded and can block, and
+after a review of a task has had blocking findings, that task needs a passing
+independent review whatever its size.
 Use `performance_paths` and `benchmarks` to measure performance-sensitive
 changes with the same command on the base and the proposed tree.
 

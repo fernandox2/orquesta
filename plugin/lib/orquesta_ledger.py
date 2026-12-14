@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS blocked_reviews (
     languages TEXT NOT NULL, causes TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS blocked_reviews_time ON blocked_reviews (observed);
+CREATE TABLE IF NOT EXISTS review_findings (task TEXT PRIMARY KEY REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS checkout_claims (
     repo TEXT NOT NULL, root TEXT NOT NULL, provider TEXT NOT NULL, session TEXT NOT NULL,
     claimed REAL NOT NULL, PRIMARY KEY (repo, root)
@@ -246,6 +247,16 @@ def record_blocked_review(task, report):
     with connect() as db, db:
         db.execute("INSERT INTO blocked_reviews (task,observed,state,languages,causes) VALUES(?,?,?,?,?)",
                    (task, time.time(), report["status"], ",".join(languages) or "other", ",".join(sorted(causes))))
+
+
+def record_findings(task):
+    with connect() as db, db:
+        db.execute("INSERT OR IGNORE INTO review_findings (task) VALUES (?)", (task,))
+
+
+def has_findings(task):
+    with connect() as db:
+        return db.execute("SELECT 1 FROM review_findings WHERE task=?", (task,)).fetchone() is not None
 
 
 def blocked_review_totals(provider, since):

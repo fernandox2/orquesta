@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from support import OrquestaTestCase, ROOT, write_file
+from support import OrquestaTestCase, ROOT, remove_tree, write_file
 
 import orquesta_ledger as ledger
 import orquesta_route as router
@@ -1640,6 +1640,73 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn(" code.py | 2 +-\n extra.py | 40 " + "+" * 20 + "\n"
                       " 2 files changed, 41 insertions(+), 1 deletion(-)\n", output)
 
+    def test_findings_require_a_review_of_the_task_whatever_its_size(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("findings")
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        report = self.payload("verify", "--task", task, "--risk", "logic", "--json", status=1)
+        self.assertEqual(self.review_row(report), ["pending"])
+        self.assertNotIn("review", report)
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer")
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json")), ["pass"])
+        write_file(self.root / "code.py", "ANSWER = 42\nOTHER = 1\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json", status=1)), ["pending"])
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+
+    def test_run_reviews_a_small_retry_of_a_blocked_change(self):
+        self.default_threshold()
+        large = write_file(Path(self.tmp) / "large.py", "ANSWER = 42\n" + "A = 1\n" * 40)
+        small = write_file(Path(self.tmp) / "small.py", "ANSWER = 42\n")
+        result = self.payload("run", "--retries", "1", "--json", input="Fix it", status=1, env_extra={
+            "ORQUESTA_TEST_REVIEW_BLOCK": "1", "ORQUESTA_TEST_FAIL_FIRST": "1",
+            "ORQUESTA_TEST_EDIT": str(self.root / "code.py"),
+            "ORQUESTA_TEST_BROKEN": str(large), "ORQUESTA_TEST_FIXED": str(small),
+        })
+        self.assertEqual(self.review_row(result["verification"]), ["fail"])
+        self.assertEqual(result["changes"]["insertions"], 1)
+        self.assertEqual(len(self.fake_calls("claude")), 4)
+
+    def test_submodules_and_binary_files_are_over_the_threshold(self):
+        import orquesta_policy as policy
+        root = self.root.resolve()
+        module = root / "sub"
+        module.mkdir()
+        self.git("init", "-q", cwd=module)
+
+        def advance(message):
+            self.git("commit", "-q", "--allow-empty", "-m", message, cwd=module)
+
+        def assert_over(path):
+            with self.patched_environ():
+                base = policy.base_commit(root, None)
+                changes = policy.change_summary(root, policy.snapshot(root, base, self.policy))
+                self.assertEqual([(row["path"], row["insertions"]) for row in changes["files"]], [(path, None)])
+                self.assertIsNone(policy.small_change(changes, {}))
+
+        def commit(message):
+            self.git("commit", "-qm", message, cwd=self.root)
+
+        advance("first")
+        self.git("add", "sub", cwd=self.root)
+        assert_over("sub")
+        commit("add submodule")
+        advance("second")
+        assert_over("sub")
+        self.git("add", "sub", cwd=self.root)
+        commit("change submodule")
+        self.git("rm", "-qf", "--cached", "sub", cwd=self.root)
+        remove_tree(module)
+        assert_over("sub")
+        commit("delete submodule")
+        (root / "data.bin").write_bytes(b"\0one")
+        self.git("add", "data.bin", cwd=self.root)
+        commit("add binary")
+        (root / "data.bin").write_bytes(b"\0two")
+        assert_over("data.bin")
+
     def test_verify_records_the_route_of_an_unrouted_task_and_it_ends_accepted(self):
         self.default_threshold()
         task, hook = self.prompt_task("fast-path")
@@ -1648,9 +1715,21 @@ class WorkflowTests(OrquestaTestCase):
         self.call("track", "stop", input=hook)
         row = self.report_task(task)
         self.assertEqual((row["status"], row["kind"], row["route"]["kind"]), ("accepted", "logic", "logic"))
+        selected = row["route"]["selected"]
+        self.assertEqual((selected["strategy"], selected["implement"]["model"]), ("direct", None))
         other, _ = self.prompt_task("routed-by-command")
         routed = self.payload("route", "--task", other, "--kind", "logic", "--json")
-        self.assertEqual(row["route"]["selected"]["signature"], routed["selected"]["signature"])
+        self.assertEqual(routed["selected"]["strategy"], "delegate")
+        self.assertNotEqual(selected["signature"], routed["selected"]["signature"])
+
+    def test_run_after_a_session_route_plans_a_managed_implementer(self):
+        self.default_threshold()
+        task, _ = self.prompt_task("session-then-run")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.payload("verify", "--task", task, "--risk", "logic", "--json")
+        result = self.payload("run", "--task", task, "--json", input="Fix it")
+        self.assertEqual(result["route"]["selected"]["strategy"], "delegate")
+        self.assertIsNotNone(result["route"]["selected"]["implement"]["model"])
 
     def prompt_task(self, session, **extra):
         hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})

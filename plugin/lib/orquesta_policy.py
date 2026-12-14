@@ -379,12 +379,14 @@ def new_file_lines(file):
 
 def change_summary(root, current):
     rows = {}
-    stats = git(root, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
-                "--ignore-submodules=none", current["base"], "--")
-    for entry in split_paths(stats):
+    options = ("-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+               current["base"], "--")
+    raw = split_paths(git(root, "diff", "--raw", *options))
+    submodules = {path for header, path in zip(raw[::2], raw[1::2]) if "160000" in header[1:].split()[:2]}
+    for entry in split_paths(git(root, "diff", "--numstat", *options)):
         added, removed, path = entry.split("\t", 2)
         # A submodule shows as one changed line whatever it brings in, so it counts like a binary file.
-        opaque = added == "-" or ((root / path).is_dir() and not (root / path).is_symlink())
+        opaque = added == "-" or path in submodules
         rows[path] = (None, None) if opaque else (int(added), int(removed))
     for path in current["untracked"]:
         added, removed = rows.get(path, (0, 0))
@@ -920,7 +922,8 @@ def invalidate_cached_check(root, name, fingerprint, cache=True):
 
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
-                 cache=False, failures=None, force_checks=False, review_task=None, observe_tests=False):
+                 cache=False, failures=None, force_checks=False, review_task=None, observe_tests=False,
+                 had_findings=False):
     verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
@@ -930,7 +933,7 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         raise WorkflowError("Cannot identify the verification state in this worktree")
     extra = extra_gate_keys(benchmarks, review_task if risk != "mechanical" else None, current["fingerprint"])
     generations = {key: check_generation(cache_file, key) for key in extra.values()}
-    small = small_change(change_summary(root, current), policy) if risk == "logic" else None
+    small = small_change(change_summary(root, current), policy) if risk == "logic" and not had_findings else None
     git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
     if not git_check:
         invalidate_generation(cache_file, extra["git-diff"])

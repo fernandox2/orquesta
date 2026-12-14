@@ -5,7 +5,7 @@ description: Route a repository change across available Codex models and verify 
 
 Use the bundled launcher from the session context or the package's `bin/orquesta` (`bin/orquesta.cmd` on Windows). Keep work in the task's linked Git worktree and follow project guidance.
 
-A small change (up to 2 files and 30 changed lines, not critical) skips this procedure: edit directly, then run `orquesta verify --task <id> --risk <mechanical|logic>`.
+A small change within the repository's review threshold (2 files and 30 changed lines by default), not critical, skips this procedure: edit directly, then run `orquesta verify --task <id> --risk <mechanical|logic>`. If it reports the independent review pending, run `orquesta review --task <id> --brief -` with the request, then verify again.
 
 1. Astra directs the task. Use `orquesta run --kind query --brief -` for repository investigations routed to Luna. Add `--visual` for Terra when the work involves interpreting images or screenshots. For changes in a repo with a remote, use a linked worktree. Called from the main checkout, `orquesta run` creates the task worktree itself. Before direct edits, create one if needed with the host's worktree feature or `git worktree add`, and run subsequent commands there. Identify risk as mechanical, logic or critical based on impact. Plan critical changes before editing.
 2. Read the repository's .orquesta.json. If it is absent, use `orquesta prepare`, or `orquesta prepare --local` to keep the policy out of the repository, and check the generated commands against existing CI.
