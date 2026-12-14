@@ -103,7 +103,10 @@ run with `DISABLE_AUTOUPDATER=1`. Tools that find themselves through `HOME`, suc
 as pyenv or asdf shims, need their real directories on `PATH`.
 
 Each arm starts with its own empty `CLAUDE_CONFIG_DIR` and authenticates with
-`CLAUDE_CODE_OAUTH_TOKEN`. Before the `workflow` director starts, the runner
+`CLAUDE_CODE_OAUTH_TOKEN`. Claude Code removes that variable from the commands it
+runs, so the runner also writes the token to the `env` of the arm's temporary
+`settings.json`, where the plugin's managed runs read it. Before the `workflow`
+director starts, the runner
 runs the plugin copy's `orquesta configure --subagent-model --explore` in that
 arm, so subagents without a model use Sonnet and the Orquesta `Explore` agent is
 installed. Its repository also gets `orquesta.route true` and
@@ -120,8 +123,11 @@ budget and counted once the arm ends. Before each pair the runner reserves twice
 the campaign (0 at the start), and it stops when the spent total plus that
 reserve would pass `--max-cost-usd`. The cap is an estimate: a director that
 finishes above its limit, or managed runs costlier than any earlier pair's, can
-take the total past it. The campaign also stops when a cost is unknown. Its
-final line reports the total spent, even after an error or an interruption, and
+take the total past it. The campaign also stops when a cost is unknown. It stops
+without recording the pair when the provider ends a director session with an
+error, or a managed run fails before using any tokens, as happens without a login
+or once the quota runs out. A later run repeats that pair. Its final line
+reports the total spent, even after an error or an interruption, and
 says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
@@ -129,6 +135,34 @@ fixtures before a live campaign.
 The arms run with `bypassPermissions` and are not sandboxed: separate directories,
 the plugin copy and the cleared `PWD` keep the answers out of their way, but an
 agent that searched the whole disk could still find this repository.
+
+### Pilot on calibration cases
+
+On 2026-12-14 a pilot ran the four public calibration cases once each at
+`81638e3`, with Claude Code 2.1.346 and Opus 5.5 directing both arms. It tested
+the runner with real models and measured the cost of a pair. It was not
+pre-registered, its cases are small, and it supports no release claim.
+
+| Case | Claude Code alone | With Orquesta | Ratio | Time, alone → with Orquesta |
+|---|---|---|---|---|
+| `python-page` | US$0.116 | US$0.249 | 2.1× | 22 s → 51 s |
+| `go-unique` | US$0.101 | US$0.280 | 2.8× | 18 s → 50 s |
+| `typescript-group` | US$0.120 | US$0.275 | 2.3× | 20 s → 47 s |
+| `docs-retry` | US$0.069 | US$0.178 | 2.6× | 5 s → 26 s |
+| **Total** | **US$0.41** | **US$0.98** | **2.4×** | |
+
+Every change passed its grader in both arms. With the plugin, the director
+session alone cost more than Claude Code alone in every case: US$0.16 to
+US$0.21 over 9 or 10 turns, against 3 or 4 turns without it. The managed Sonnet
+implementations, with a compact Opus review of the three logic changes, added
+US$0.02 to US$0.08. The route delegated all four changes, the documentation fix
+included. On small changes the plugin's fixed cost exceeds what routing saves,
+so lowering that cost comes before the held-out campaign.
+
+Three pairs ran with Claude Code alone first and one with the plugin first. A
+first pair at `2a01de6` is excluded: Claude Code had removed the token from its
+commands, so the managed runs could not log in and the director made the change
+itself. [Results](results/claude-e2e-pilot.json)
 
 ## Claude Python experiment
 

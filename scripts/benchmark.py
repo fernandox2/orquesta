@@ -201,6 +201,26 @@ def e2e_env(env, config_dir, data_dir, home, tmp, plugin=None):
             "CLAUDE_CONFIG_DIR": str(config_dir), "ORQUESTA_DATA": str(data_dir), "DISABLE_AUTOUPDATER": "1"}
 
 
+def share_login(env):
+    # Claude Code removes CLAUDE_CODE_OAUTH_TOKEN from the commands it runs, so managed runs read it from settings.
+    token = env.get("CLAUDE_CODE_OAUTH_TOKEN")
+    if token:
+        path = Path(env["CLAUDE_CONFIG_DIR"]) / "settings.json"
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        settings.setdefault("env", {})["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        write_json(path, settings)
+
+
+def provider_error(result, attempts):
+    # Claude Code reports a refused request (no login, exhausted quota, overload) as a success marked is_error.
+    if result.get("is_error") and result.get("subtype") == "success":
+        return f"the provider ended the director session: {str(result.get('result') or '')[:200]}"
+    if any(attempt["status"] == "failed" and all(value == 0 for value in attempt["usage"].values())
+           for attempt in attempts or ()):
+        return "a managed run failed before using any tokens"
+    return None
+
+
 def configure_arm(launcher, project, env):
     configured = subprocess.run([launcher, "configure", "--subagent-model", "--explore"], cwd=project, env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
@@ -273,6 +293,7 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
         raise RuntimeError(f"{case.name} {name}: expected orquesta to resolve to {expected}, got {resolved}")
     if plugin:
         configure_arm(resolved, project, env)
+    share_login(env)
     start = time.monotonic()
     exit_code, stdout, stderr = process_output(
         e2e_argv(args, budget_usd, plugin), project, prompt, args.budget + 15, env,
@@ -304,12 +325,12 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
         "tokens": None if tokens is None or managed["tokens"] is None else tokens + managed["tokens"],
         "seconds": seconds, "attempts": attempts or [], "retries": managed["retries"] or 0,
         "status": status, "exit_code": exit_code, "within_budget": seconds <= args.budget,
-        "grader": grade, "change": evidence, "tree": label, "orquesta_launcher": resolved,
+        "grader": grade, "change": evidence, "tree": label, "orquesta_launcher": resolved and Path(resolved).relative_to(plugin.parent).as_posix(),
         "director": {
             "cost_usd": cost, "turns": result.get("num_turns"), "duration_ms": result.get("duration_ms"),
             "is_error": result.get("is_error"), "subtype": result.get("subtype"), "models": result.get("modelUsage"),
         },
-        "managed": managed,
+        "managed": managed, "provider_error": provider_error(result, attempts),
     }
 
 
@@ -385,6 +406,9 @@ def run_case(args, case, iteration, collection, campaign=None):
                     results[name] = measurement
                 print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
                       f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
+                if e2e and measurement.get("provider_error"):
+                    campaign["stop"] = f"{case.name} {name}: {measurement['provider_error']}; the pair was not recorded"
+                    return None
                 if e2e and campaign["stop"] and len(results) < len(arms):
                     return None
         if args.offline:

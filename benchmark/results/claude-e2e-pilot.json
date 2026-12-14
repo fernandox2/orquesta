@@ -1,0 +1,671 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "trial": "73e5b40c-eb23-4de7-8d5b-1151baa5c343",
+      "provider": "claude",
+      "case": "python-page",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 900,
+      "base": "c7181fea25d73059380932b7379244e39f25d8f7",
+      "brief_hash": "69b314fe207e032aa895b8515d25f54491b4c2256e54779d4c336ce69b76dddc",
+      "order": [
+        "baseline",
+        "workflow"
+      ],
+      "max_retries": 0,
+      "revision": "81638e32831505bccc131f1828f88309dddd09de",
+      "cli_version": "2.1.346 (Claude Code)",
+      "mode": "e2e",
+      "director_model": "opus",
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.116242,
+        "tokens": 79868,
+        "seconds": 22.335,
+        "attempts": [],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.039
+        },
+        "change": {
+          "tree": "6781fb7fbac1207e8873eb128c68904cf466c62b",
+          "patch_sha256": "9085049ede7873cc1af65749fefc611b77805b7173e30be2404aa16bf9885582"
+        },
+        "tree": "main",
+        "orquesta_launcher": null,
+        "director": {
+          "cost_usd": 0.1162424,
+          "turns": 4,
+          "duration_ms": 21182,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 8,
+              "outputTokens": 1822,
+              "cacheReadInputTokens": 69812,
+              "cacheCreationInputTokens": 8226,
+              "webSearchRequests": 0,
+              "costUSD": 0.1162424,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 146,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 8226,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 0,
+          "usd": 0,
+          "tokens": 0,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.249499,
+        "tokens": 208493,
+        "seconds": 51.454,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 12.677,
+            "session": "e9188351-de06-4ae5-8639-30b1f644f4ae",
+            "requested_model": "sonnet",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 3,
+            "native_turns": 6,
+            "usage": {
+              "input": 6,
+              "cached": 18231,
+              "output": 1608,
+              "cache_write": 4852
+            }
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 4.971,
+            "session": "4947a44d-4637-4868-9e95-0dea10192460",
+            "requested_model": "opus",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "native_turns": 1,
+            "usage": {
+              "input": 2,
+              "cached": 0,
+              "output": 293,
+              "cache_write": 3250
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.032
+        },
+        "change": {
+          "tree": "45d382ef948d9930991c9689d362e77cd031af86",
+          "patch_sha256": "f7fe28c0396ab44235dc17b50d05ef51140a1ee6c615123ffb487b00f132ed2d"
+        },
+        "tree": "worktree:fix-paginate",
+        "orquesta_launcher": "plugin/bin/orquesta",
+        "director": {
+          "cost_usd": 0.1803078,
+          "turns": 9,
+          "duration_ms": 50015,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 16,
+              "outputTokens": 2087,
+              "cacheReadInputTokens": 164959,
+              "cacheCreationInputTokens": 13189,
+              "webSearchRequests": 0,
+              "costUSD": 0.1803078,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 247,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 13189,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 2,
+          "usd": 0.069191,
+          "tokens": 28242,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "stratum": null,
+      "language": null,
+      "prompt_hash": "69b314fe207e032aa895b8515d25f54491b4c2256e54779d4c336ce69b76dddc"
+    },
+    {
+      "trial": "871e0d98-c552-42bb-94e5-935c75701173",
+      "provider": "claude",
+      "case": "go-unique",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 900,
+      "base": "d6ec8316d7c8e95e0efd80e9d2b45532f5ef0ed0",
+      "brief_hash": "809b4de38b4436e0c1c10913c5f36dcea4baf0e05b73e56bb38347846a725741",
+      "order": [
+        "baseline",
+        "workflow"
+      ],
+      "max_retries": 0,
+      "revision": "81638e32831505bccc131f1828f88309dddd09de",
+      "cli_version": "2.1.346 (Claude Code)",
+      "mode": "e2e",
+      "director_model": "opus",
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.100523,
+        "tokens": 59630,
+        "seconds": 17.965,
+        "attempts": [],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.412
+        },
+        "change": {
+          "tree": "f4448433fc278ddfddaff985f7b8bbd8fbd822d1",
+          "patch_sha256": "f3d0528d8c992a139fa2897c2a75ab3b0795651a1a77958f637bd5572e17208f"
+        },
+        "tree": "main",
+        "orquesta_launcher": null,
+        "director": {
+          "cost_usd": 0.1005232,
+          "turns": 3,
+          "duration_ms": 16748,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 6,
+              "outputTokens": 1422,
+              "cacheReadInputTokens": 50456,
+              "cacheCreationInputTokens": 7746,
+              "webSearchRequests": 0,
+              "costUSD": 0.1005232,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 69,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 7746,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 0,
+          "usd": 0,
+          "tokens": 0,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.280237,
+        "tokens": 237109,
+        "seconds": 49.611,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 11.429,
+            "session": "7a58a0f9-0426-4578-9b4d-7adbf58808b5",
+            "requested_model": "sonnet",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 3,
+            "native_turns": 6,
+            "usage": {
+              "input": 6,
+              "cached": 18461,
+              "output": 1631,
+              "cache_write": 4998
+            }
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 4.382,
+            "session": "8aa3a516-14a8-45a2-8850-899c91ea5a6f",
+            "requested_model": "opus",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "native_turns": 1,
+            "usage": {
+              "input": 2,
+              "cached": 0,
+              "output": 298,
+              "cache_write": 3336
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.39
+        },
+        "change": {
+          "tree": "17ab345650935b67e97031020f4ef7aa9ca54965",
+          "patch_sha256": "e7e09b82d0b3b1d163e36e2cce0041dd271415f4ca02dae23013c2e859b13e5e"
+        },
+        "tree": "worktree:fix-unique",
+        "orquesta_launcher": "plugin/bin/orquesta",
+        "director": {
+          "cost_usd": 0.20942100000000002,
+          "turns": 10,
+          "duration_ms": 48269,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 18,
+              "outputTokens": 2784,
+              "cacheReadInputTokens": 191145,
+              "cacheCreationInputTokens": 14430,
+              "webSearchRequests": 0,
+              "costUSD": 0.20942100000000002,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 179,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 14430,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 2,
+          "usd": 0.070816,
+          "tokens": 28732,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "stratum": null,
+      "language": null,
+      "prompt_hash": "809b4de38b4436e0c1c10913c5f36dcea4baf0e05b73e56bb38347846a725741"
+    },
+    {
+      "trial": "e13b7efa-de4f-4323-bfb9-51b1103bb895",
+      "provider": "claude",
+      "case": "typescript-group",
+      "split": "calibration",
+      "kind": "logic",
+      "budget_seconds": 900,
+      "base": "a064535874ae04239de7c1e7173c05a8b58811c4",
+      "brief_hash": "c01ae3dcb641148b1980f3fbfeb3294b8634881bca45607cfb86d66f594cd87c",
+      "order": [
+        "workflow",
+        "baseline"
+      ],
+      "max_retries": 0,
+      "revision": "81638e32831505bccc131f1828f88309dddd09de",
+      "cli_version": "2.1.346 (Claude Code)",
+      "mode": "e2e",
+      "director_model": "opus",
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.275406,
+        "tokens": 250005,
+        "seconds": 47.21,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 13.363,
+            "session": "63f9ad1f-e444-4941-8a7f-8d4eb07a25fb",
+            "requested_model": "sonnet",
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "observed_effort": "medium",
+            "rounds": 5,
+            "native_turns": 7,
+            "usage": {
+              "input": 10,
+              "cached": 35119,
+              "output": 1805,
+              "cache_write": 5248
+            }
+          },
+          {
+            "stage": "review-compact",
+            "status": "passed",
+            "seconds": 5.857,
+            "session": "48816bc3-7c1e-4b82-8c78-9c5919f487b1",
+            "requested_model": "opus",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "observed_effort": "high",
+            "rounds": 1,
+            "native_turns": 1,
+            "usage": {
+              "input": 2,
+              "cached": 0,
+              "output": 478,
+              "cache_write": 3342
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.114
+        },
+        "change": {
+          "tree": "041db3c0889762f23f8f5a8e805913b4a7ff867d",
+          "patch_sha256": "2b83bbcf9cb127110fc6b28945738a977751d8631b98bf04c9afa762d23e3929"
+        },
+        "tree": "worktree:fix-groupcounts",
+        "orquesta_launcher": "plugin/bin/orquesta",
+        "director": {
+          "cost_usd": 0.1965284,
+          "turns": 10,
+          "duration_ms": 45891,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 18,
+              "outputTokens": 2441,
+              "cacheReadInputTokens": 187782,
+              "cacheCreationInputTokens": 13760,
+              "webSearchRequests": 0,
+              "costUSD": 0.1965284,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 280,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 13760,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 2,
+          "usd": 0.078878,
+          "tokens": 46004,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.119747,
+        "tokens": 81360,
+        "seconds": 19.66,
+        "attempts": [],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.116
+        },
+        "change": {
+          "tree": "536d0ace21c9ba9f0e1d8a2d42168aad387d7b79",
+          "patch_sha256": "fa7b65621066e280295b2e86651d175cb216a69391f154440e1fe72e0b8ca1ee"
+        },
+        "tree": "main",
+        "orquesta_launcher": null,
+        "director": {
+          "cost_usd": 0.1197472,
+          "turns": 4,
+          "duration_ms": 18515,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 8,
+              "outputTokens": 1902,
+              "cacheReadInputTokens": 71016,
+              "cacheCreationInputTokens": 8434,
+              "webSearchRequests": 0,
+              "costUSD": 0.1197472,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 254,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 8434,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 0,
+          "usd": 0,
+          "tokens": 0,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "stratum": null,
+      "language": null,
+      "prompt_hash": "c01ae3dcb641148b1980f3fbfeb3294b8634881bca45607cfb86d66f594cd87c"
+    },
+    {
+      "trial": "2d26f716-a001-4834-acfd-5dfde5573c34",
+      "provider": "claude",
+      "case": "docs-retry",
+      "split": "calibration",
+      "kind": "mechanical",
+      "budget_seconds": 900,
+      "base": "7c2111f1dd259d357d7c9790eae185e2c884f5a5",
+      "brief_hash": "281c3a663e5459e8ac4d19340b50be6e5b31aa2b4e3f8104fcb289d8dc5253b8",
+      "order": [
+        "baseline",
+        "workflow"
+      ],
+      "max_retries": 0,
+      "revision": "81638e32831505bccc131f1828f88309dddd09de",
+      "cli_version": "2.1.346 (Claude Code)",
+      "mode": "e2e",
+      "director_model": "opus",
+      "baseline": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.069366,
+        "tokens": 57215,
+        "seconds": 5.031,
+        "attempts": [],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.02
+        },
+        "change": {
+          "tree": "a9c5bf24c164adb26bc6c71376a239f891dc81bc",
+          "patch_sha256": "bfa6fd34f803975626719b0207b47928ae5015ca4073da5cc6f3de29f666cd20"
+        },
+        "tree": "main",
+        "orquesta_launcher": null,
+        "director": {
+          "cost_usd": 0.0693664,
+          "turns": 3,
+          "duration_ms": 3584,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 6,
+              "outputTokens": 212,
+              "cacheReadInputTokens": 50112,
+              "cacheCreationInputTokens": 6885,
+              "webSearchRequests": 0,
+              "costUSD": 0.0693664,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 0,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 6885,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 0,
+          "usd": 0,
+          "tokens": 0,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "workflow": {
+        "accepted": true,
+        "first_pass": true,
+        "escaped_defects": 0,
+        "usd": 0.178198,
+        "tokens": 191135,
+        "seconds": 26.384,
+        "attempts": [
+          {
+            "stage": "implement",
+            "status": "passed",
+            "seconds": 5.813,
+            "session": "e5a8db0d-1581-441d-b7f3-162a5008bbf1",
+            "requested_model": "sonnet",
+            "model": "claude-sonnet-5-5",
+            "effort": "low",
+            "observed_effort": "low",
+            "rounds": 2,
+            "native_turns": 2,
+            "usage": {
+              "input": 4,
+              "cached": 10643,
+              "output": 408,
+              "cache_write": 3170
+            }
+          }
+        ],
+        "retries": 0,
+        "status": "completed",
+        "exit_code": 0,
+        "within_budget": true,
+        "grader": {
+          "status": "pass",
+          "exit_code": 0,
+          "seconds": 0.02
+        },
+        "change": {
+          "tree": "a9c5bf24c164adb26bc6c71376a239f891dc81bc",
+          "patch_sha256": "bfa6fd34f803975626719b0207b47928ae5015ca4073da5cc6f3de29f666cd20"
+        },
+        "tree": "worktree:readme-retries-2",
+        "orquesta_launcher": "plugin/bin/orquesta",
+        "director": {
+          "cost_usd": 0.16036640000000002,
+          "turns": 9,
+          "duration_ms": 24997,
+          "is_error": false,
+          "subtype": "success",
+          "models": {
+            "claude-opus-5-5": {
+              "inputTokens": 16,
+              "outputTokens": 1595,
+              "cacheReadInputTokens": 163332,
+              "cacheCreationInputTokens": 11967,
+              "webSearchRequests": 0,
+              "costUSD": 0.16036640000000002,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 99,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 11967,
+              "canonicalModel": "claude-opus-5-5",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          }
+        },
+        "managed": {
+          "attempts": 1,
+          "usd": 0.017832,
+          "tokens": 14225,
+          "retries": 0
+        },
+        "provider_error": null
+      },
+      "stratum": null,
+      "language": null,
+      "prompt_hash": "281c3a663e5459e8ac4d19340b50be6e5b31aa2b4e3f8104fcb289d8dc5253b8"
+    }
+  ]
+}

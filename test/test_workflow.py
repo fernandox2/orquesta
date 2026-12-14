@@ -1494,6 +1494,24 @@ class WorkflowTests(OrquestaTestCase):
         session, = (item for item in row["attempts"] if item["role"] == "session")
         self.assertEqual((session["status"], session["usage"]["input"]), ("stop", 10))
 
+    def test_stop_during_verify_closes_the_task_after_its_check(self):
+        hooks = Path(self.tmp) / "stop-hook.json"
+        task, hook = self.prompt_task("verifying")
+        write_file(hooks, json.dumps({"payload": hook, "command": [
+            sys.executable, str(Path(self.plugin_root) / "lib" / "orquesta_main.py"), "track", "stop"]}))
+        stop = ("import json, subprocess, sys; spec = json.load(open(sys.argv[1])); "
+                "subprocess.run(spec['command'], input=spec['payload'], check=True, capture_output=True, text=True)")
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.policy["checks"][0]["command"] = ["python", "-c", stop + "; import code; assert code.ANSWER == 42",
+                                               str(hooks)]
+        self.commit_policy()
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        row = self.report_task(task)
+        self.assertEqual((row["status"], row["checks"]), ("accepted", 1))
+        self.assertIsNotNone(row["ended"])
+
     def test_later_prompt_or_session_end_closes_a_busy_task_when_its_run_ends(self):
         for events, expected in ((("stop", "prompt"), "accepted"), (("prompt",), "abandoned"),
                                  (("interrupt",), "abandoned")):
