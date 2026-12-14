@@ -203,11 +203,13 @@ def verify_command(args, root, base, data, attached, source):
         raise policy.WorkflowError("--ci requires the base revision supplied by CI")
     if args.ci and policy.git(root, "status", "--porcelain", "-z", "--untracked-files=normal"):
         raise policy.WorkflowError("CI verification requires a clean committed checkout")
-    current = policy.snapshot(root, base, data)
-    risk = risk_for(args, attached, current, data)
-    report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args), task=args.task)
-    if attached:
-        report = ledger.record_check(args.task, provider.NAME, report)
+    with operation(args.task, data):
+        current = policy.snapshot(root, base, data)
+        risk = risk_for(args, attached, current, data)
+        report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args),
+                                 task=args.task)
+        if attached:
+            report = ledger.record_check(args.task, provider.NAME, report)
     report = {**report, "policy_source": source}
     if args.output:
         policy.write_json(args.output, report)

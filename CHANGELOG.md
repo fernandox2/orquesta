@@ -2,6 +2,11 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.5 · 2026-12-14
+
+- **Fixes.** `orquesta verify --task` also keeps its task when the turn ends while its checks run, and records the result. A verify for a task that has already ended stops before running any check.
+- **End-to-end pilot.** On the four public calibration cases, the plugin cost 2.4 times as much as Claude Code alone, with every change accepted in both arms. The runner now lets managed runs log in, and stops without recording a pair that the provider refused. [Pilot](benchmark/README.md#pilot-on-calibration-cases)
+
 ## 3.1.0-rc.4 · 2026-12-14
 
 - **Fixes.** A background `orquesta run --task` or `review --task` keeps its task when the turn ends and records its checks and review.
