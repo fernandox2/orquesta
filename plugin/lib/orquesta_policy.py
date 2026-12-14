@@ -923,7 +923,7 @@ def invalidate_cached_check(root, name, fingerprint, cache=True):
 
 def check_change(root, current, policy, risk, review=None, deadline=None, require_review=True,
                  cache=False, failures=None, force_checks=False, review_task=None, observe_tests=False,
-                 had_findings=False):
+                 had_findings=False, open_findings=False):
     verified_head = git_text(root, "rev-parse", "HEAD")
     paths = current["paths"]
     planned = selected(policy.get("checks", []), paths, risk)
@@ -933,7 +933,8 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         raise WorkflowError("Cannot identify the verification state in this worktree")
     extra = extra_gate_keys(benchmarks, review_task if risk != "mechanical" else None, current["fingerprint"])
     generations = {key: check_generation(cache_file, key) for key in extra.values()}
-    small = small_change(change_summary(root, current), policy) if risk == "logic" and not had_findings else None
+    small = (small_change(change_summary(root, current), policy)
+             if risk == "logic" and not (had_findings or open_findings) else None)
     git_check = git(root, "diff", "--check", current["base"], "--", required=False) is not None
     if not git_check:
         invalidate_generation(cache_file, extra["git-diff"])
@@ -995,7 +996,13 @@ def check_change(root, current, policy, risk, review=None, deadline=None, requir
         report["review_task"] = review_task
         if check_generation(cache_file, extra["independent-review"]) != generations[extra["independent-review"]]:
             report["checks"].append({"id": "snapshot", "status": "pending", "detail": "a newer review invalidated verification"})
-    return apply_review(report, review, require_review, small)
+    report = apply_review(report, review, require_review, small)
+    if open_findings:
+        for item in report["checks"]:
+            if item["id"] == "independent-review" and item["status"] == "pending":
+                item["detail"] = ("Independent review required: an earlier review in this worktree "
+                                  "found blocking issues")
+    return report
 
 
 def apply_review(report, review, require_review=True, small=None):

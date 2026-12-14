@@ -184,7 +184,9 @@ included; a binary file or a submodule always counts as over the limit. Change
 the limit with `"review_threshold": {"files": 2, "lines": 30}`; 0 and 0 reviews
 every logic change. A review that exists is still recorded and can block, and
 after a review of a task has had blocking findings, that task needs a passing
-independent review whatever its size.
+independent review whatever its size. So does any later logic or critical
+verification in the same worktree or checkout, from any task, until a review
+passes there.
 Use `performance_paths` and `benchmarks` to measure performance-sensitive
 changes with the same command on the base and the proposed tree.
 

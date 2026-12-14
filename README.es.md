@@ -185,7 +185,10 @@ siempre cuentan como por encima del límite. El límite se cambia con
 `"review_threshold": {"files": 2, "lines": 30}`; con 0 y 0 se revisa todo cambio
 de lógica. Una revisión que ya existe se registra igual y puede bloquear, y
 después de que una revisión de una tarea tenga hallazgos bloqueantes, esa tarea
-necesita una revisión independiente aprobada sea cual sea su tamaño. En las
+necesita una revisión independiente aprobada sea cual sea su tamaño. Lo mismo
+vale para cualquier verificación posterior de lógica o crítica en el mismo
+worktree o checkout, de cualquier tarea, hasta que ahí se apruebe una revisión.
+En las
 rutas sensibles a rendimiento, mide la misma operación antes y después con el
 umbral de la política.
 

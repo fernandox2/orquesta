@@ -308,6 +308,7 @@ def review_held(args, root, repo, base, data, attached, held):
             finished = not args.task
             if proof["status"] != "pass":
                 raise policy.WorkflowError(proof["checks"][-1]["detail"])
+            ledger.clear_findings(workflow.identity(root), root)
         status = "answered"
         if args.json:
             print_json(receipt)
@@ -377,6 +378,8 @@ def run_held(args, root, repo, base, data, attached, held):
                 finished = True
             if report["status"] == "pass":
                 status = "accepted"
+                if publish_receipt:
+                    ledger.clear_findings(workflow.identity(root), root)
         changes = policy.change_summary(root, report) if report is not None else None
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report,

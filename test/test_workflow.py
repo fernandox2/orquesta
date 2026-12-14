@@ -1656,6 +1656,63 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json", status=1)), ["pending"])
         self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
 
+    def blocked_review(self, task):
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+
+    def test_findings_require_a_review_of_later_tasks_in_the_same_worktree(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        first, _ = self.prompt_task("blocked")
+        self.blocked_review(first)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        second, _ = self.prompt_task("fix")
+        for args in (("--task", second), ()):
+            with self.subTest(args=args):
+                report = self.payload("verify", *args, "--risk", "logic", "--json", status=1)
+                self.assertEqual(self.review_row(report), ["pending"])
+        self.assertIn("Independent review required: an earlier review in this worktree found blocking issues",
+                      self.call("verify", "--task", second, "--risk", "logic", status=1).stdout)
+
+        self.call("review", "--task", second, "--brief", "-", input="Set the answer")
+        write_file(self.root / "code.py", "ANSWER = 42\nOTHER = 1\n")
+        third, _ = self.prompt_task("after-pass")
+        self.assertEqual(self.payload("verify", "--task", third, "--risk", "logic", "--json")["status"], "pass")
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+
+        self.blocked_review(first)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "logic", "--json", status=1)), ["pending"])
+
+    def test_findings_stay_with_the_tree_where_the_review_blocked(self):
+        self.default_threshold()
+        other = Path(self.tmp) / "moved"
+        self.git("worktree", "add", "-q", str(other), cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("blocked")
+        self.blocked_review(task)
+        moved = self.run_orquesta("route", "--task", task, "--kind", "logic", cwd=other)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "logic", "--json", status=1)), ["pending"])
+
+    def test_findings_in_another_worktree_do_not_require_a_review(self):
+        self.default_threshold()
+        other = Path(self.tmp) / "other"
+        self.git("worktree", "add", "-q", str(other), cwd=self.root)
+        write_file(other / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("main")
+        result = self.run_orquesta("review", "--task", task, "--brief", "-", cwd=other, input="Set the answer",
+                                   env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+        result = self.run_orquesta("verify", "--risk", "logic", "--json", cwd=other)
+        self.assertEqual(self.review_row(json.loads(result.stdout)), ["fail"])
+        write_file(other / "code.py", "\nANSWER = 42\n")
+        result = self.run_orquesta("verify", "--risk", "logic", "--json", cwd=other)
+        self.assertEqual(self.review_row(json.loads(result.stdout)), ["pending"])
+
     def test_run_reviews_a_small_retry_of_a_blocked_change(self):
         self.default_threshold()
         large = write_file(Path(self.tmp) / "large.py", "ANSWER = 42\n" + "A = 1\n" * 40)
