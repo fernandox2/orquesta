@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS blocked_reviews (
     languages TEXT NOT NULL, causes TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS blocked_reviews_time ON blocked_reviews (observed);
+CREATE TABLE IF NOT EXISTS checkout_claims (
+    repo TEXT NOT NULL, root TEXT NOT NULL, provider TEXT NOT NULL, session TEXT NOT NULL,
+    claimed REAL NOT NULL, PRIMARY KEY (repo, root)
+);
 CREATE TABLE IF NOT EXISTS qualifications (
     provider TEXT NOT NULL, kind TEXT NOT NULL, policy_version INTEGER NOT NULL,
     measured REAL NOT NULL, pairs INTEGER NOT NULL, PRIMARY KEY (provider, kind, policy_version)
@@ -132,25 +136,27 @@ def active_task(provider, session):
     return dict(row) if row else None
 
 
-def isolation_reason(provider, session, repo, root):
+def isolation_reason(provider, session, repo, root, claim=False):
     current = active_task(provider, session) if session else None
     if current and "critical" in (current["kind"], json.loads(current["route"] or "{}").get("kind")):
         return "the current task is critical"
-    now = time.time()
-    with connect() as db:
-        older = db.execute(
-            """SELECT 1 FROM tasks AS other
-               WHERE other.repo=:repo AND other.root=:root AND other.session IS NOT NULL
-                 AND NOT (other.provider=:provider AND other.session IS :session)
-                 AND ((other.status IN ('open', 'stopping') AND other.started>=:recent) OR other.ended>=:ended)
-                 AND (SELECT min(started) FROM tasks
-                      WHERE provider=other.provider AND session=other.session AND repo=:repo)
-                     < coalesce((SELECT min(started) FROM tasks
-                                 WHERE provider=:provider AND session=:session AND repo=:repo), :never)""",
-            {"repo": repo, "root": str(root), "provider": provider, "session": session,
-             "recent": now - 12 * 3600, "ended": now - 30 * 60, "never": float("inf")},
-        ).fetchone()
-    return "an older session is active in this main checkout" if older else None
+    with connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        holder = db.execute("SELECT provider, session FROM checkout_claims WHERE repo=? AND root=?",
+                            (repo, str(root))).fetchone()
+        if holder and tuple(holder) != (provider, session):
+            now = time.time()
+            active = db.execute(
+                """SELECT 1 FROM tasks WHERE repo=? AND provider=? AND session=?
+                   AND ((status IN ('open', 'stopping') AND started>=?) OR ended>=?)""",
+                (repo, *holder, now - 12 * 3600, now - 30 * 60),
+            ).fetchone()
+            if active or policy.git(root, "status", "--porcelain", "--untracked-files=no"):
+                return "another session is editing this main checkout"
+        if claim and session:
+            db.execute("INSERT OR REPLACE INTO checkout_claims VALUES (?, ?, ?, ?, ?)",
+                       (repo, str(root), provider, session, time.time()))
+    return None
 
 
 def get_task(task, provider, repo=None):

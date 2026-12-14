@@ -144,15 +144,21 @@ def action_context(command, args):
     attached = ledger.get_task(args.task, provider.NAME, repo) if args.task else None
     if attached and attached["status"] != "open":
         raise policy.WorkflowError("The task has ended")
+    worktree = None
     if command == "run" and args.kind != "query":
-        args.worktree = workflow.task_worktree(root, args.task)
-        root = args.worktree or root
+        worktree = args.worktree = workflow.task_worktree(root, args.task)
+        root = worktree or root
     previous = attached["route"] if attached else None
-    base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
     kind = getattr(args, "kind", None)
     # Use the base policy for every existing repository, including checks in CI.
     required = command not in ("route",) and not (command == "run" and kind == "query")
-    data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
+    try:
+        base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
+        data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
+    except (policy.WorkflowError, OSError) as error:
+        if not worktree:
+            raise
+        raise policy.WorkflowError(f"{error} (worktree: {worktree})") from error
     return root, repo, base, data, attached, source
 
 

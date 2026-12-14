@@ -17,7 +17,7 @@ Otherwise:
    - Terminal commands (`--terminal`): adds `orquesta` to the shell startup file (the user PATH on Windows).
    - Automatic cleanup (`--auto-cleanup`): removes merged branches and worktrees when a session starts.
    - Routing: routes work between models.
-   - Worktree guard: `auto` (recommended) requires a worktree only for critical tasks or when an older session is active in the main checkout, `block` (strict) always requires one, and `ask` asks first. Keep a level already in effect unless the user chooses another.
+   - Worktree guard: `auto` (recommended) requires a worktree for critical tasks and lets one session at a time edit the main checkout (under auto, the first session that edits the main checkout keeps it while it is active or has uncommitted changes there; other sessions use a task worktree), `block` (strict) always requires one, and `ask` asks first. Keep a level already in effect unless the user chooses another.
 3. If any option with a flag was chosen, run `orquesta configure --dry-run` with those flags and show the output verbatim. Show the git config commands for the chosen levels too. Ask for confirmation.
 4. If confirmed, run the same `orquesta configure` command without `--dry-run`, plus the git config commands for the chosen levels. Show the result. After `--terminal`, tell the user to open a new terminal.
 

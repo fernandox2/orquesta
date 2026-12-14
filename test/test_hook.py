@@ -370,14 +370,75 @@ class GuardTests(OrquestaTestCase):
         with self.patched_environ(), ledger.connect() as db, db:
             db.execute("DELETE FROM tasks")
 
-    def test_auto_allows_a_session_that_is_alone(self):
+    def claimant(self):
+        with self.patched_environ(), ledger.connect() as db:
+            rows = db.execute("SELECT session FROM checkout_claims").fetchall()
+        return [row["session"] for row in rows]
+
+    def assert_allowed(self, session="me"):
+        result = self.auto_guard(session)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def assert_claimed_by_another(self, session="me"):
+        result = self.auto_guard(session)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("another session is editing this main checkout", result.stderr)
+
+    def test_auto_lets_a_lone_session_claim_the_checkout(self):
         self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
-        for session in ("me", None):
-            with self.subTest(session=session):
-                result = self.auto_guard(session)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_allowed(None)
+        self.assertEqual(self.claimant(), [])
+        self.assert_allowed()
+        self.assertEqual(self.claimant(), ["me"])
+        self.assert_allowed()
         self.record("me", 5)
-        self.assertEqual(self.auto_guard().returncode, 0)
+        self.assert_claimed_by_another(None)
+        self.assertEqual(self.claimant(), ["me"])
+
+    def test_auto_keeps_the_claim_of_an_active_session(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for label, task in (
+            ("open", dict(minutes_ago=60)),
+            ("stopping", dict(minutes_ago=60, status="stopping")),
+            ("ended recently", dict(minutes_ago=60, ended_minutes_ago=10)),
+        ):
+            with self.subTest(label):
+                self.clear_tasks()
+                self.record("other", **task)
+                self.assert_allowed("other")
+                self.assert_claimed_by_another()
+                self.assertEqual(self.claimant(), ["other"])
+
+    def test_auto_passes_the_claim_of_an_inactive_session_only_from_a_clean_checkout(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        for label, task in (
+            ("ended long ago", dict(minutes_ago=60, ended_minutes_ago=31)),
+            ("abandoned open task", dict(minutes_ago=13 * 60)),
+        ):
+            with self.subTest(label):
+                self.clear_tasks()
+                with self.patched_environ(), ledger.connect() as db, db:
+                    db.execute("DELETE FROM checkout_claims")
+                self.assert_allowed("other")
+                self.record("other", **task)
+                write_file(self.repo / "tracked.txt", "uncommitted\n")
+                self.assert_claimed_by_another()
+                self.assertEqual(self.claimant(), ["other"])
+                write_file(self.repo / "tracked.txt", "tracked\n")
+                write_file(self.repo / "untracked.txt", "untracked\n")
+                self.assert_allowed()
+                self.assertEqual(self.claimant(), ["me"])
+
+    def test_auto_blocks_a_resumed_older_session_and_keeps_the_one_editing(self):
+        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
+        self.record("older", 2000, ended_minutes_ago=1999)
+        self.record("me", 60)
+        self.assert_allowed()
+        write_file(self.repo / "tracked.txt", "edited\n")
+        self.record("older", 1)
+        self.assert_claimed_by_another("older")
+        self.assert_allowed()
+        self.assertEqual(self.claimant(), ["me"])
 
     def test_auto_blocks_a_critical_task(self):
         self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
@@ -392,29 +453,7 @@ class GuardTests(OrquestaTestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("the current task is critical", result.stderr)
                 self.assertIn("EnterWorktree", result.stderr)
-
-    def test_auto_blocks_only_for_an_older_active_session_in_the_main_checkout(self):
-        self.git("config", "orquesta.isolate", "auto", cwd=self.repo)
-        for label, others, expected in (
-            ("open", [dict(minutes_ago=60)], 2),
-            ("stopping", [dict(minutes_ago=60, status="stopping")], 2),
-            ("ended recently", [dict(minutes_ago=60, ended_minutes_ago=10)], 2),
-            ("other provider", [dict(minutes_ago=60, provider="codex")], 2),
-            ("first task decides age", [dict(minutes_ago=2000, ended_minutes_ago=1999), dict(minutes_ago=1)], 2),
-            ("newer", [dict(minutes_ago=1)], 0),
-            ("linked worktree", [dict(minutes_ago=60, root=self.worktree)], 0),
-            ("ended long ago", [dict(minutes_ago=60, ended_minutes_ago=31)], 0),
-            ("abandoned open task", [dict(minutes_ago=13 * 60)], 0),
-        ):
-            with self.subTest(label):
-                self.clear_tasks()
-                self.record("me", 5)
-                for other in others:
-                    self.record("other", **other)
-                result = self.auto_guard()
-                self.assertEqual(result.returncode, expected, result.stderr)
-                if expected:
-                    self.assertIn("an older session is active", result.stderr)
+                self.assertEqual(self.claimant(), [])
 
     def test_unmarked_account_is_legacy_only_with_an_installed_launcher(self):
         self.marker.unlink()

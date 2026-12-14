@@ -113,6 +113,11 @@ def task_worktree(root, task):
         return None
     if policy.git(root, "status", "--porcelain", "-z", "--untracked-files=no"):
         refuse_checkout()
+    if (root / policy.POLICY_FILE).exists() and not policy.git(root, "ls-files", "--", policy.POLICY_FILE):
+        raise policy.WorkflowError(
+            f"Commit {policy.POLICY_FILE} before orquesta run creates the task worktree, "
+            "or keep it out of the repository with orquesta prepare --local"
+        )
     common = policy.git_path(root, "--git-common-dir")
     exclude = common / "info" / "exclude"
     pattern = b"/.claude/worktrees/"

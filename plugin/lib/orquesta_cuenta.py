@@ -247,13 +247,13 @@ def isolation_level(root, cuenta):
     return "off"
 
 
-def isolation_decision(level, root, session):
+def isolation_decision(level, root, session, claim=False):
     reason = None
     if level == "auto":
         import orquesta_ledger as ledger
         root = policy.repo_root(root)
         repo = ledger.repository_key(root, policy.git_path(root, "--git-common-dir"))
-        reason = ledger.isolation_reason("claude", session, repo, root)
+        reason = ledger.isolation_reason("claude", session, repo, root, claim)
         if reason is None:
             return {"decision": "in-place", "reason": None}
     return {"decision": "worktree", "reason": reason}

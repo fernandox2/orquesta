@@ -281,11 +281,10 @@ class WorkflowTests(OrquestaTestCase):
             import orquesta_workflow
             root = self.root.resolve()
             repo = orquesta_workflow.identity(root)
-            older = ledger.start_task("claude", repo, root, "unclassified", session="older")
+            other = ledger.start_task("claude", repo, root, "unclassified", session="other")
             mine = ledger.start_task("claude", repo, root, "unclassified", session="mine")
-            with ledger.connect() as db, db:
-                db.execute("UPDATE tasks SET started=started-60 WHERE id=?", (older,))
-        reason = "an older session is active in this main checkout"
+            self.assertIsNone(ledger.isolation_reason("claude", "other", repo, root, claim=True))
+        reason = "another session is editing this main checkout"
         for args, env in ((("--task", mine), {}), ((), {"CLAUDE_CODE_SESSION_ID": "mine"})):
             with self.subTest(args=args):
                 decision = self.payload("route", "--json", *args, env_extra=env)
@@ -294,13 +293,15 @@ class WorkflowTests(OrquestaTestCase):
                     lines = self.call("route", *flags, *args, env_extra=env).stdout.splitlines()
                     self.assertIn(f"Isolation: worktree ({reason})", lines)
         with self.patched_environ():
-            ledger.finish_task(older, "claude", "abandoned")
+            ledger.finish_task(other, "claude", "abandoned")
             with ledger.connect() as db, db:
-                db.execute("UPDATE tasks SET ended=ended-3600 WHERE id=?", (older,))
+                db.execute("UPDATE tasks SET ended=ended-3600 WHERE id=?", (other,))
         self.assertEqual(self.payload("route", "--json", "--task", mine)["isolation"],
                          {"decision": "in-place", "reason": None})
         for flags in ((), ("--explain",)):
             self.assertIn("Isolation: in place", self.call("route", *flags, "--task", mine).stdout.splitlines())
+        with self.patched_environ(), ledger.connect() as db:
+            self.assertEqual([row["session"] for row in db.execute("SELECT session FROM checkout_claims")], ["other"])
         critical = self.payload("route", "--json", "--kind", "critical", "--task", mine)
         self.assertEqual(critical["isolation"], {"decision": "worktree", "reason": "the current task is critical"})
 
@@ -322,6 +323,26 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("linked Git worktree", result.stderr)
         self.assertFalse((self.root / ".claude" / "worktrees").exists())
+        self.assertFalse(self.fake_calls("claude"))
+
+    def test_run_refuses_an_untracked_policy_before_creating_a_worktree(self):
+        self.guard_checkout()
+        self.git("rm", "-q", "--cached", ".orquesta.json", cwd=self.root)
+        self.git("commit", "-qm", "untrack policy", cwd=self.root)
+        result = self.call("run", "--brief", "-", input="Fix it", status=1)
+        self.assertIn("Commit .orquesta.json before orquesta run creates the task worktree, or keep it out of "
+                      "the repository with orquesta prepare --local", result.stderr)
+        self.assertFalse((self.root / ".claude" / "worktrees").exists())
+        self.assertFalse(self.fake_calls("claude"))
+
+    def test_run_names_the_worktree_when_its_policy_is_invalid(self):
+        self.guard_checkout()
+        write_file(self.root / ".orquesta.json", "{not json")
+        self.git("commit", "-qam", "break policy", cwd=self.root)
+        result = self.call("run", "--brief", "-", input="Fix it", status=1)
+        worktree, = (self.root / ".claude" / "worktrees").iterdir()
+        self.assertIn("Invalid .orquesta.json", result.stderr)
+        self.assertIn(f"(worktree: {worktree.resolve()})", result.stderr)
         self.assertFalse(self.fake_calls("claude"))
 
     def test_query_runs_in_the_guarded_checkout(self):

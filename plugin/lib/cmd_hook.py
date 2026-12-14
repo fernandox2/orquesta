@@ -230,7 +230,8 @@ def debe_bloquear(entrada):
     if level == "off":
         return None
     session = entrada.get("session_id")
-    decision = cuenta_lib.isolation_decision(level, raiz, session if isinstance(session, str) else None)
+    session = session if isinstance(session, str) else None
+    decision = cuenta_lib.isolation_decision(level, raiz, session, claim=True)
     if decision["decision"] == "in-place":
         return None
     motivo = f" Reason: {decision['reason']}." if decision["reason"] else ""
