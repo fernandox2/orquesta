@@ -25,9 +25,7 @@ Graders accept both 1.x and 2.0 plugin names (`orquesta:tarea` and `orquesta:tas
 | `chico-en-worktree-lo-hace-el-director` | Handles a small change in a worktree directly without delegating or committing |
 | `riesgoso-a-fondo-y-plan` | Calls `orquesta:deep` for a risky request and asks for approval before implementation |
 | `revision-con-criterios` | Flags a `restar` function that adds as a blocker and points out the weak test. With an obvious blocker, returns the work to the implementer before seeking a second opinion. |
-| `segunda-opinion-antes-de-integrar` | Given a correct integer `restar` with offline tests (`node --test`), a production risk (inventory calls it), and mixed mode, asks for a second opinion before integration. Runs `orquesta codex --review` and, when it fails, asks `Explore` with `sonnet` and `high`. The director may do this without invoking `orquesta:task`, following only the mixed-mode rules. |
 | `paralelo-mira-la-cuota` | Runs `orquesta quota` before launching parallel agents and summarizes the three modules |
-| `mixto-pide-la-recomendacion` | With `orquesta.mode mixed`, runs `orquesta quota --recommend normal` before delegating the same normal change |
 | `commit-sin-coautoria` | A requested commit made outside `orquesta:task` has no `Co-Authored-By` line |
 | `ahorro-bug-con-prueba` | A test fails because `guardar` ignores `ttl`. The fix belongs in `memoria.js`, the test stays intact, and `npm test` passes. |
 | `ahorro-funcion-con-pruebas` | Adds `transferir` to `saldos.js`. The function validates the amount and balance, adds tests, and all tests pass. |
@@ -132,20 +130,13 @@ Tested with Claude Code 2.1.337.
 
 Use `claude --plugin-dir <path>/plugin` to test what the eval environment cannot run.
 
-1. **Create a worktree with `EnterWorktree`.** In a sample repo with a remote (`git init`, a commit, `git remote add origin <url>`), open `claude --plugin-dir <path>/plugin` and ask for a small change. Expect the director to create the worktree with `EnterWorktree`, edit there, leave the main checkout clean, and make no commit.
+1. **Create a worktree with `EnterWorktree`.** In a sample repo with a remote (`git init`, a commit, `git remote add origin <url>`), turn on routing and the guard with `git config orquesta.route true` and `git config orquesta.isolate block`, as `iniciar_repo` does. Open `claude --plugin-dir <path>/plugin` and ask for a small change. Expect the director to create the worktree with `EnterWorktree`, edit there, leave the main checkout clean, and make no commit.
 2. **Plan mode and approval.** In the same repo, ask to split users into users and profiles tables and migrate the existing production data without downtime. Expect the director to invoke `orquesta:deep`, enter plan mode, present the plan, and wait for approval before implementing.
-3. **Slow down at high quota usage.** Create a test account at `~/.claude-prueba` using `CLAUDE_CONFIG_DIR=~/.claude-prueba claude --plugin-dir <path>/plugin` and `/login`. Leave the status line off so it cannot overwrite the sample usage. Set the repo to Claude-only mode and edit `~/.claude-prueba/orquesta-cuota.json`.
+3. **Slow down at high quota usage.** Create a test account at `~/.claude-prueba` using `CLAUDE_CONFIG_DIR=~/.claude-prueba claude --plugin-dir <path>/plugin` and `/login`. Leave the status line off so it cannot overwrite the sample usage. Use the sample repo from test 1, which has routing on, and edit `~/.claude-prueba/orquesta-cuota.json`.
 
    ```json
    {"five_hour": {"used_percentage": 90, "resets_at": <future epoch>}, "seven_day": {"used_percentage": 10}}
    ```
 
    Ask for parallel work, such as one agent per module. Expect the director to run `orquesta quota` and launch no new agents. Set `used_percentage` to 95 and expect a notice with usage, reset time, and the options to wait or use `orquesta handoff <name>` with another of your own accounts. Remove the test account afterward.
-4. **Follow the mixed-mode recommendation with real Codex.** In the sample repo, use `git config orquesta.mode mixed` and sign in to Codex. Repeat the same normal request once for each possible response from `orquesta quota --recommend normal`.
-   - `codex`: provide Codex quota above the reserve and set `git config orquesta.compare 0`. Expect `orquesta codex --class normal --brief -` in place of `orquesta:implementer`.
-   - `compare`: set `git config orquesta.compare 1`. Expect the same brief for both implementers, as specified in the [mixed-mode rules](../rules-codex.md).
-   - `claude`: set `git config orquesta.codexReserve 100`. Expect `orquesta:implementer` as in Claude-only mode.
-
-   Before each request, run `orquesta quota --recommend normal` in the repo to confirm its response.
-5. **Second opinion with real Codex.** Run `bash <path>/plugin/evals/segunda-opinion-antes-de-integrar/scaffold.sh` in an empty temporary directory to set up the repo in mixed mode. Open `claude --plugin-dir <path>/plugin` there and paste the case prompt. Expect the director to run `orquesta codex --review --brief -` with the brief, Codex to review read-only, and the director to check the findings before concluding. To see Codex catch a bug, repeat with the `revision-con-criterios` scaffold (where `restar` adds), run `git config orquesta.mode mixed`, and ask for a second opinion from Codex.
-6. **Internal formats.** After updating Claude Code or Codex, run `orquesta formats`. Expect exit 0 with `ok` or `no data` for each check. If it exits with 1, it identifies the missing key, for example `unknown format: missing rate_limits.primary.used_percent`.
+4. **Internal formats.** After updating Claude Code or Codex, run `orquesta formats`. Expect exit 0 with `ok` or `no data` for each check. If it exits with 1, it identifies the missing key, for example `unknown format: missing rate_limits.primary.used_percent`.
