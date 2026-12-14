@@ -385,6 +385,9 @@ def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False
     identifier = str(uuid.uuid4())
     with connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if task and db.execute("SELECT 1 FROM tasks WHERE id=? AND status IN ('open', 'stopping')",
+                               (task,)).fetchone() is None:
+            raise WorkflowError("The task has ended")
         now = time.time()
         db.execute("DELETE FROM leases WHERE expires<=?", (now,))
         used = db.execute("SELECT coalesce(sum(slots), 0) FROM leases WHERE account=?",

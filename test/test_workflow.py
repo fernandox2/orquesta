@@ -1563,6 +1563,23 @@ class WorkflowTests(OrquestaTestCase):
                     self.assertEqual(row["status"], "unverified")
                     self.assertIsNotNone(row["ended"])
 
+    def test_a_task_closed_before_the_operation_takes_its_lease_stops_before_any_work(self):
+        import cmd_workflow as cli
+        brief = Path(self.tmp) / "brief"
+        write_file(brief, "Set the answer to 42.")
+        for command in ("run", "review"):
+            with self.subTest(command=command), self.patched_environ():
+                write_file(self.root / "code.py", "ANSWER = 42\n")
+                task, hook = self.prompt_task(f"closed-{command}")
+                self.payload("route", "--task", task, "--json")
+                attached = ledger.get_task(task, "claude")
+                self.call("track", "stop", input=hook)
+                args = cli.parser_for(command).parse_args(["--task", task, "--brief", str(brief), "--json"])
+                handler = cli.run_command if command == "run" else cli.review_command
+                with self.assertRaisesRegex(WorkflowError, "The task has ended"):
+                    handler(args, self.root, cli.workflow.identity(self.root), self.start, self.policy, attached)
+        self.assertFalse(self.fake_calls("claude"))
+
     def test_a_hook_from_another_session_closes_a_task_whose_run_was_killed(self):
         dbfile = Path(self.env["ORQUESTA_DATA"]) / "workflows.sqlite3"
         with self.patched_environ():
@@ -1605,11 +1622,12 @@ class WorkflowTests(OrquestaTestCase):
         with closing(sqlite3.connect(str(dbfile))) as db, db:
             db.execute("""CREATE TABLE leases (id TEXT PRIMARY KEY, account TEXT NOT NULL, slots INTEGER NOT NULL,
                           expires REAL NOT NULL, worktree TEXT)""")
-        with self.patched_environ(), ledger.reserve("newer", 1, 1, 60, task="task"):
-            with closing(sqlite3.connect(str(dbfile))) as db, db:
+        with self.patched_environ():
+            task = ledger.start_task("claude", "repo", self.root, "logic")
+            with ledger.reserve("newer", 1, 1, 60, task=task), closing(sqlite3.connect(str(dbfile))) as db, db:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?)", ("older", "older", 1, 0, None))
-                self.assertEqual(db.execute("SELECT task FROM lease_tasks").fetchall(), [("task",)])
+                self.assertEqual(db.execute("SELECT task FROM lease_tasks").fetchall(), [(task,)])
                 db.execute("DELETE FROM leases")
                 self.assertEqual(db.execute("SELECT task FROM lease_tasks").fetchall(), [])
 
