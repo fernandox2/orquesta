@@ -220,7 +220,7 @@ override the managed models for a task, use `--model` or the corresponding
 Use `--profile time` or `--profile tokens` to change the priority. In balanced
 routing, the default time margin is 10%. Available capacity comes from recent
 native measurements. A fresh observation leaves up to two slots per configured
-account profile. Unknown quota limits it to one. At 95% the plugin pauses worker launches.
+account profile. Unknown quota limits it to one. At 95% the plugin pauses worker launches. When no slot is free, the error names the task and worktree holding each slot and the latest time its lease ends.
 
 Claude reviews a logic change in compact mode when its checks pass: one
 request without tools carries the requirements, the check results, the patch

@@ -222,7 +222,7 @@ en una tarea gestionada usa `--model` o la clave Git correspondiente
 `--profile time` o `--profile tokens` para priorizar tiempo o tokens.
 El perfil equilibrado usa un margen de tiempo inicial del 10 %. Con cuota
 reciente y suficiente se pueden reservar hasta dos plazas por perfil de cuenta.
-Con cuota desconocida se reserva una. Desde el 95 % se pausan los lanzamientos.
+Con cuota desconocida se reserva una. Desde el 95 % se pausan los lanzamientos. Si no queda ninguna libre, el error nombra la tarea y el worktree que ocupan cada plaza y la hora límite de su reserva.
 
 Claude revisa un cambio de lógica en modo compacto cuando sus controles
 pasan: una sola petición sin herramientas lleva el encargo, los controles, el

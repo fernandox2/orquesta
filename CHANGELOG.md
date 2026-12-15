@@ -2,6 +2,11 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.11 · 2026-12-15
+
+- **Capacity errors.** When no agent slot is free, `run` and `review` name the task and worktree holding each slot and the latest time its lease ends. With a quota window at 95% or more, the error says that launches are paused until a quota reset.
+- **Fixture check.** The repository policy validates the long benchmark fixtures offline when `benchmark/` or `scripts/benchmark.py` change.
+
 ## 3.1.0-rc.10 · 2026-12-15
 
 - **Review check.** `scripts/benchmark.py --review-check` runs `orquesta review` on each case's reference solution and on its seeded defects, and reports false alarms, recall and cost per review. [Review check](benchmark/README.md#review-check)
