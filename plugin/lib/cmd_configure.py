@@ -480,7 +480,8 @@ def print_language(cuenta):
         ajustes = {}
     language = ajustes.get("language") if isinstance(ajustes, dict) else None
     print(f"Claude Code language: {language or 'not set'}")
-    print('Set it with /config or add "language": "spanish" to settings.json')
+    if not language:
+        print('Set it with /config or add "language": "spanish" to settings.json')
 
 
 def main(argumentos):

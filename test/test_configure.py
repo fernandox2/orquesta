@@ -203,6 +203,16 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.config()["language"], "spanish")
         self.assertEqual(self.backup.read_bytes(), original)
 
+    def test_language_hint_is_printed_only_when_no_language_is_set(self):
+        self.settings.write_text(json.dumps({"language": "Español"}), encoding="utf-8")
+        output = self.configure("--dry-run")
+        self.assertIn("Claude Code language: Español", output)
+        self.assertNotIn("Set it with /config", output)
+        self.settings.write_text(json.dumps({}), encoding="utf-8")
+        output = self.configure("--dry-run")
+        self.assertIn("Claude Code language: not set", output)
+        self.assertIn("Set it with /config", output)
+
     def test_removing_warns_about_custom_statusline_wrappers(self):
         self.configure("--all")
         for command in (

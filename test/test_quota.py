@@ -353,4 +353,4 @@ class QuotaTests(OrquestaTestCase):
         result = json.loads(self.command("--json", env={"CLAUDE_CONFIG_DIR": str(account)}))
         self.assertEqual(result["provider"], "claude")
         self.assertEqual(result["state"], "partial")
-        self.assertEqual(result["capacity"], 1)
+        self.assertEqual(result["capacity"], 2)

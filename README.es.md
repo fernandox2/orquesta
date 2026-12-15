@@ -221,7 +221,7 @@ en una tarea gestionada usa `--model` o la clave Git correspondiente
 `orquesta.claudeModel` u `orquesta.codexModel`. Selecciona
 `--profile time` o `--profile tokens` para priorizar tiempo o tokens.
 El perfil equilibrado usa un margen de tiempo inicial del 10 %. Con cuota
-reciente y suficiente se pueden reservar hasta dos plazas por perfil de cuenta.
+reciente y suficiente se pueden reservar hasta dos plazas por perfil de cuenta. Las ventanas de una muestra reciente son los límites vigentes de la cuenta, así que una cuenta que solo informa la de 7 días también recibe dos plazas.
 Con cuota desconocida se reserva una. Desde el 95 % se pausan los lanzamientos. Si no queda ninguna libre, el error nombra la tarea y el worktree que ocupan cada plaza y la hora límite de su reserva.
 
 Claude revisa un cambio de lógica en modo compacto cuando sus controles

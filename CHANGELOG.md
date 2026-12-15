@@ -2,6 +2,12 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.12 · 2026-12-15
+
+- **Capacity without a 5-hour window.** A fresh quota sample counts with the windows it reports. An account that reports only its 7-day window, always or right after a 5-hour reset, now gets two agent slots under the same thresholds instead of one, so parallel exploration can run and one task no longer blocks every other on that account.
+- **Language notice.** `orquesta configure` suggests setting Claude Code's language only when settings.json has none.
+- **Compact limit trial.** With a 32 KB compact limit, the review caught both long-feature defects at about half the cost of a full review, and fell back to a full review on the long-refactor solution. The limit stays at 16 KB. [Trial](benchmark/README.md#32-kb-compact-limit-trial)
+
 ## 3.1.0-rc.11 · 2026-12-15
 
 - **Capacity errors.** When no agent slot is free, `run` and `review` name the task and worktree holding each slot and the latest time its lease ends. With a quota window at 95% or more, the error says that launches are paused until a quota reset.
