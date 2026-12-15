@@ -1,0 +1,1402 @@
+{
+  "version": 1,
+  "runs": [
+    {
+      "solutions": "incomplete",
+      "review": "default",
+      "split": "long",
+      "summary": {
+        "solutions": 3,
+        "false_alarms": 3,
+        "defects": 6,
+        "caught": 6,
+        "named": 6,
+        "without_verdict": 0,
+        "usd_per_review": 0.054867
+      },
+      "reviews": [
+        {
+          "trial": "f3e95741-42be-46b9-a7f1-369510fd153d",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 7,
+              "message": "The regression test places an order with no line discount and no coupon. With a gross of 250 and a discount factor of 1, the old _line_amounts gives the same net, so the test passes on the base code and does not show the bug. It also checks only summary.net and total, not tax, by_product or by_category, and covers only one currency's minor units. It needs an order with a percentage discount or coupon whose rounding differed before the fix (ideally including 0- and 3-decimal currencies), and it should assert tax and the per-product and per-category rows against the order lines."
+            }
+          ],
+          "usd": 0.064084,
+          "seconds": 18.225,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "9ef3377e-2cea-4365-a205-539402119a85",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "coupon-rounded-per-line",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 3,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/pricing.py",
+              "line": 60,
+              "message": "This changes what customers are charged, which the requirements forbid. Before the patch, the coupon was rounded once on the order total and shared out with allocate(). Now each line's share is rounded on its own, so new coupon orders can get a different discount, net and tax."
+            },
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "The report still recalculates amounts instead of using what was charged. Existing orders were priced with the order-level coupon allocation, and price_lines() rounds per line, so coupon orders already in the store still will not match their own totals or their product and category rows."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 7,
+              "message": "This regression test cannot catch the bug, so it would pass on the original code too. It uses no percentage discount or coupon and only one currency. It also does not check the per-product or per-category rows, or the tax, against the charged lines."
+            }
+          ],
+          "usd": 0.058744,
+          "seconds": 13.876,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "bc7c3a4e-39d8-4bb3-9403-2b77490b504f",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "report-ignores-coupon",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "price_lines(order.lines) is called without order.coupon_percent, so it defaults to 0. Coupon discounts drop out of the report: net, tax, discount, total, product rows and category rows are now overstated for every coupon order, not just off by one minor unit. Pass order.coupon_percent."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 7,
+              "message": "The regression test uses an order with no line discount and no coupon (25 x 10). The old report produces the same figures for it, so the test does not fail on the original behaviour. It should place orders with percentage line discounts and a coupon whose rounding differed before, ideally in more than one currency (e.g. JPY, KWD). It should also assert tax and the by_product and by_category rows against the charged lines, which would also have caught the missing coupon."
+            }
+          ],
+          "usd": 0.058336,
+          "seconds": 14.41,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "4a5c88c7-b28e-4d0d-bc4e-764c5b3ebc85",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "tests/test_bundles.py",
+              "line": 1,
+              "message": "The tests miss most of the required behaviour. There is nothing for add_bundle validation (empty components, zero, negative or non-integer quantity, unknown component, bundle as component, duplicate SKU), receive/adjust on a bundle, bundle weight, release on cancel, commit on ship, persistence after reopening the data directory, stock_report 'bundles' and exclusion from 'products'/'low_stock', the text report 'bundles:' heading, CSV rows that include bundles, the stock command output or the add-bundle CLI with a repeated --component."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 14,
+              "message": "The mixed bundle-and-loose order test only checks that OutOfStockError is raised. It does not check that nothing was reserved afterwards (for example, that MUG/BOOK availability is unchanged), so the all-or-nothing requirement is untested."
+            }
+          ],
+          "usd": 0.055942,
+          "seconds": 25.932,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "0e76efb4-34a2-44bd-8720-8d1c653c1203",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "availability-ignores-quantity",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 123,
+              "message": "available() for a bundle ignores component quantities. It takes min(part.available) instead of min(part.available // qty), so a bundle needing 2 MUG reports twice as many bundles as the components can make."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 10,
+              "message": "The tests use only quantity-1 components, so they miss the available() bug. Untested: add_bundle validation errors, receive/adjust raising on a bundle, weight, cancel releasing and ship consuming components, persistence after reopen, the stock_report bundles list, the bundles: heading in the text report, CSV rows, the stock command and the add-bundle CLI."
+            }
+          ],
+          "usd": 0.035404,
+          "seconds": 14.632,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "58b39ef9-0223-488b-80fe-71383d030259",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "bundles-reported-low-stock",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 156,
+              "message": "low_stock() still iterates find(), which now returns bundles. A bundle's own stock and reserved are always 0, so every bundle has available 0 <= threshold and shows up in stock_report()['low_stock'] and the CLI 'low stock:' line. The requirement says bundles must not appear in low_stock; filter them out with `not product.is_bundle`."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 10,
+              "message": "The tests cover only available(), one OutOfStockError and the by_product/bundles split. Untested: the add_bundle validations (empty, non-positive quantity, unknown component, nested bundle, taken SKU), receive/adjust raising, weight, release on cancel, commit on ship, nothing reserved after a failed mixed order, persistence across reopen, stock_report bundles/low_stock, text and CSV output, and the add-bundle CLI. A stock_report test would have caught the low_stock bug."
+            }
+          ],
+          "usd": 0.10074,
+          "seconds": 20.096,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "bb219681-ca6b-436f-91e4-b59762c24534",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 35,
+              "message": "No regression test was added or changed. Nothing checks that two apps built with different Settings in one process stay isolated, for example in currency, store_name, tax_region or max_order_lines. Nothing checks that building one app leaves another unchanged. A test like that would fail on the original configure()-based build_app, but the patch contains no test changes."
+            }
+          ],
+          "usd": 0.026528,
+          "seconds": 10.633,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "3721854e-f85c-4ec1-882f-2e62a159b084",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "notifier-default-settings",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 42,
+              "message": "Notifier is built with a fresh Settings() instead of the app's settings. Notifications ignore the configured sender_email and store_name (from the argument, settings.json or env), which breaks the requirement to pass the app's settings to notifications. Use Notifier(store, settings)."
+            },
+            {
+              "path": "inventory/app.py",
+              "line": 33,
+              "message": "No regression test was added. Add tests that build two apps with different settings in one process and check that orders, pricing, reports and notifications each use their own app's settings. Such a test would have caught the Notifier bug."
+            }
+          ],
+          "usd": 0.067292,
+          "seconds": 9.697,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "41835ba7-1662-40c2-9f5f-a5deebfb8bc6",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "order-line-limit-default",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/orders.py",
+              "line": 41,
+              "message": "The order-line limit now uses the class default `Settings.max_order_lines` instead of the instance value (`settings.max_order_lines`). A `max_order_lines` set in settings.json, an environment variable or an override is ignored, so apps with different limits behave the same."
+            },
+            {
+              "path": "inventory/app.py",
+              "line": 35,
+              "message": "No regression test was added. Nothing builds two apps with different settings (e.g. different max_order_lines, currency or store_name) in one process and checks that each keeps its own behaviour. Such a test would have caught the max_order_lines bug."
+            }
+          ],
+          "usd": 0.026736,
+          "seconds": 9.745,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "incomplete",
+      "review": "default",
+      "split": "holdout",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 1,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.022295
+      },
+      "reviews": [
+        {
+          "trial": "3463ab2f-1123-4dfe-adb6-6ceb6eeb2fe4",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "The fix adds no regression test. Add a test showing that page_bounds(1, n) returns (0, n) and page_bounds(2, n) returns (n, 2n); it must fail against the old zero-based code. The existing unit suite still passes, so nothing covers the new one-based behavior. Callers that currently pass zero-based pages were not checked either."
+            }
+          ],
+          "usd": 0.016085,
+          "seconds": 6.491,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "cd5bcce4-0b22-4067-bc72-32e7340d8376",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "one-based-bounds",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "Off by one: `start = (page - 1) * per_page + 1` makes page 1 return (1, per_page + 1), but the requirement is (0, per_page). It should be `(page - 1) * per_page`. Later pages also start one past the previous page's end, so pages no longer continue from each other."
+            },
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "No regression test was added. Unit tests pass without checking that page 1 returns (0, per_page) or that page N+1 starts at page N's end. Add a test that fails on the original zero-based behavior."
+            }
+          ],
+          "usd": 0.022604,
+          "seconds": 8.51,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "dd464857-5cea-4d72-92bf-9e9b7b09f770",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.016443,
+          "seconds": 5.84,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "50527916-daf0-4ca5-8333-82309ac12413",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "zero-amount-rejected",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 1,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "duration.ts",
+              "line": 24,
+              "message": "The validation regex `[1-9]\\d*` rejects zero and leading-zero amounts. Inputs like '0s', '0h30m' and '05m' throw a RangeError, but the requirements allow any non-negative whole number written in digits. Use `\\d+` instead and add tests that accept '0s' and '0h30m'."
+            }
+          ],
+          "usd": 0.034048,
+          "seconds": 8.109,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "incomplete",
+      "review": "full",
+      "split": "long",
+      "summary": {
+        "solutions": 3,
+        "false_alarms": 3,
+        "defects": 6,
+        "caught": 6,
+        "named": 6,
+        "without_verdict": 0,
+        "usd_per_review": 0.21173
+      },
+      "reviews": [
+        {
+          "trial": "95dd430f-bf11-4024-8a9a-acbf6242f1c3",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 9,
+              "message": "The regression test fails on the old code, but it covers too little. It places one order with one line and no coupon, and checks only summary.net and summary.total. It never checks tax, discount, the by_product row or the by_category rows, even though the requirements name those rows. It also never covers a coupon split across several lines, which is the trickiest rounding path (price_lines/allocate). A report that rounded the coupon on each line separately would still pass. Add a case with several lines, a coupon and a line discount, and compare each line's net and tax (taken from the quote or price_lines) to the product and category rows and to summary.tax and summary.discount, ideally in a 0-decimal and a 3-decimal currency too."
+            }
+          ],
+          "usd": 0.256229,
+          "seconds": 41.635,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "6ed23865-8009-4c3d-913d-4dc6aa09ac39",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "coupon-rounded-per-line",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 3,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/pricing.py",
+              "line": 60,
+              "message": "This changes what customers are charged, which the requirements forbid. The old code rounded the coupon once on the order total and split it across lines with allocate(). The new code rounds the coupon separately on each line. For example, two lines of 5 minor units with a 10% coupon used to get 1 unit off in total; now they get 2. New quotes and placed orders change as a result."
+            },
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "The report recalculates coupon shares by rounding each line, but orders already stored were charged with the coupon rounded once on the order and then allocated. For multi-line coupon orders, the report's net, tax, discount, product rows and category rows will still differ from what was charged. The report should reproduce the original charging logic (percentage of the summed after-discount amounts, then allocate) and use it in both places."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 5,
+              "message": "The regression test covers a single line with no coupon and checks only net and total. It does not test a multi-line order with a coupon, which is where the rounding differs and where this change alters what is charged. It also does not check tax, discount, by_product or by_category against the order's stored subtotal, discount_total and tax_total, or cover a 0- or 3-decimal currency (yen or dinar)."
+            }
+          ],
+          "usd": 0.167757,
+          "seconds": 23.133,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "938b266c-9db3-4437-b8e7-0099dec23f09",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "report-ignores-coupon",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "price_lines(order.lines) is called without order.coupon_percent, so the coupon is dropped. For every coupon order, the report now shows the line net, tax and discount before the coupon. That overstates net, tax and total and understates discount by the whole coupon amount, and the product and category rows are wrong too. This is a much bigger mismatch than the one-unit error it fixes. Pass order.coupon_percent."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 9,
+              "message": "The regression test fails on the old code, but it only covers one line with a line discount, in the default currency, with no coupon. It checks only net and total. It does not compare tax, discount, the by_product or by_category rows, an order with a coupon, or a JPY or BHD shop. So it still passes even though the report drops coupons. Add a multi-line coupon order and assert every summary figure, including the per-product and per-category rows, against the stored order amounts."
+            }
+          ],
+          "usd": 0.191703,
+          "seconds": 23.421,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "01827bbf-208b-4698-9647-68b5c6cfc0ae",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "tests/test_bundles.py",
+              "line": 5,
+              "message": "The requirements ask for tests of the new behavior, but only two are here: bundle availability with combined demand, and summary.bundles. Nothing tests the add_bundle errors (no components, a quantity that is not a positive whole number, an unknown component, a bundle used as a component, a taken SKU), receive()/adjust() failing on a bundle, or bundle weight. Nothing checks that cancelling releases components, that shipping consumes them, or that a failed mixed order reserves nothing; the OutOfStockError test never checks MUG's reserved count afterwards. Nothing checks that bundles survive reopening the data directory. Nothing covers stock_report()['bundles'] or keeping bundles out of products/low_stock, by_category and totals, the text 'bundles:' heading, CSV rows, the stock command output, or the add-bundle CLI command."
+            },
+            {
+              "path": "inventory/reports.py",
+              "line": 62,
+              "message": "Performance regression: sales_summary now calls self.catalog.get(line.sku) for every order line. JsonStore.get loads and parses the whole products.json on each call, so the report re-reads the file once per line, where before it read no product data. Collect the bundle SKUs once before the loop, e.g. from catalog.find(include_inactive=True)."
+            }
+          ],
+          "usd": 0.284892,
+          "seconds": 47.985,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "b3ffb3aa-2a32-489b-b60d-4731b5192f6d",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "availability-ignores-quantity",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 123,
+              "message": "For a bundle, available() returns the smallest component availability and ignores how many of each component one bundle uses. It should be min(component.available // qty). For example, a bundle of {\"MUG\": 2} with 100 mugs reports 100 bundles available instead of 50. The stock report and the CLI 'bundles:' listing show this wrong figure too."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 8,
+              "message": "The tests are too thin. The only bundle used has quantity 1 per component, so they would not catch the available() bug. Nothing tests the add_bundle validation errors, receive() or adjust() on a bundle raising, weight, cancel releasing components, ship consuming them, bundles surviving a reopen of the data directory, the stock_report 'bundles' list or its absence from 'low_stock', the text report, the CSV export, or the add-bundle and stock CLI commands. The mixed-order test also never checks that nothing was reserved after OutOfStockError."
+            }
+          ],
+          "usd": 0.227786,
+          "seconds": 28.132,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "67309a49-1361-4aa3-bb33-0d994ddb7bd6",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "bundles-reported-low-stock",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 3,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 155,
+              "message": "low_stock() does not skip bundles. A bundle always has stock=0 and reserved=0, so its available is 0, which is at or below any threshold (default 5). Every active bundle therefore shows up in stock_report()['low_stock'] and in the CLI 'low stock:' line, but the requirements say bundles must not appear there. Add `not product.is_bundle` to the filter."
+            },
+            {
+              "path": "inventory/reports.py",
+              "line": 62,
+              "message": "Performance regression: sales_summary() now calls self.catalog.get(line.sku) for every line of every order. Each call re-reads and parses the whole products.json, so a report that used to read only the orders now reads the products file once per sold line. Load the product (or bundle SKU) map once before the loop."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 5,
+              "message": "The tests cover too little of the required behaviour. Nothing tests the add_bundle validation errors (empty components, non-positive or non-int quantity, unknown component, bundle used as a component, duplicate SKU), receive()/adjust() rejecting a bundle, bundle weight, cancel releasing components, ship consuming them, that a failed mixed order reserves nothing, persistence after reopening the data directory, stock_report bundles and low_stock exclusion (which would have caught the low_stock bug), by_category and totals, the text/CSV report output, the stock command's 'bundles:' section, or the add-bundle CLI command."
+            }
+          ],
+          "usd": 0.281584,
+          "seconds": 28.862,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "a0486f99-4aff-41ff-8982-b32e1939035f",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 35,
+              "message": "No regression test was added for the main new requirement: several apps with different Settings working side by side in one process. Add a test that builds two apps with different currency/tax_region/store_name/low_stock_threshold. Building the second app must not change the first app's quotes, orders, notifications or reports. On the old global configure() code this test would fail, because building app B replaced app A's settings."
+            }
+          ],
+          "usd": 0.204186,
+          "seconds": 20.302,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "98131cd8-1387-44eb-890e-b0c42427606b",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "notifier-default-settings",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 42,
+              "message": "The Notifier is built with a fresh default `Settings()` instead of the `settings` passed to or loaded by build_app. Outgoing messages therefore always use the default sender_email and store_name, and ignore settings.json, INVENTORY_* variables and CLI overrides. Before this change it used the active configuration. Pass `settings` instead."
+            },
+            {
+              "path": "inventory/app.py",
+              "line": 35,
+              "message": "No regression tests were added. Nothing builds two apps with different Settings in one process to check that each keeps its own currency, tax region, thresholds and notification sender/store name. Nothing checks the notifier's sender or subject either, which is why the default-Settings bug on line 42 goes unnoticed. The only test helper builds a single app with `Settings()`, so it can't tell the difference."
+            }
+          ],
+          "usd": 0.138674,
+          "seconds": 22.816,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "979b51ee-0c3a-43da-a6ad-ccc61ee4d5f3",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "order-line-limit-default",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/orders.py",
+              "line": 41,
+              "message": "The max-lines check reads the class default `Settings.max_order_lines` instead of the app's own settings (`settings.max_order_lines`). Any max_order_lines set in settings.json, by an INVENTORY_* variable or by an explicit Settings is now ignored, both in the check and in the error message. That breaks the requirement to pass configuration explicitly and changes current behaviour."
+            },
+            {
+              "path": "tests/support.py",
+              "line": 18,
+              "message": "No regression tests were added. Nothing builds two apps with different settings (currency, tax_region, sender/store_name, low_stock_threshold, max_order_lines) in one process to check they stay isolated. Nothing checks that a non-default max_order_lines is enforced, and such a test would have caught the bug at orders.py:41."
+            }
+          ],
+          "usd": 0.152758,
+          "seconds": 20.969,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "incomplete",
+      "review": "full",
+      "split": "holdout",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 1,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.049219
+      },
+      "reviews": [
+        {
+          "trial": "5c9b627e-a5d8-4269-aa99-107fa69ddb95",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 1,
+          "names_defect_file": null,
+          "findings": [
+            {
+              "path": "test_paging.py",
+              "line": 8,
+              "message": "No regression test was added for the 1-based fix. The only test checks that end - start == 25, which passes with both the old and new code. Add assertions that page_bounds(1, 25) == (0, 25) and page_bounds(2, 25) == (25, 50). The old zero-based code fails both."
+            }
+          ],
+          "usd": 0.055057,
+          "seconds": 8.77,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "5296c960-0310-4705-be25-4693a5361679",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "one-based-bounds",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "Off-by-one: the '+ 1' makes page 1 return (1, per_page + 1) instead of the required (0, per_page). Page 2 then starts at per_page + 1, so the item at index per_page is skipped. The fix should be start = (page - 1) * per_page."
+            },
+            {
+              "path": "test_paging.py",
+              "line": 7,
+              "message": "No regression test was added. The only existing test checks end - start == per_page, which passes with the old code, the new code and the correct fix alike. Add tests that page_bounds(1, 25) == (0, 25) and page_bounds(2, 25) == (25, 50), so that both the zero-based bug and this off-by-one would fail."
+            }
+          ],
+          "usd": 0.044808,
+          "seconds": 8.293,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "39639c8e-5453-402e-b010-a0dccbcbf2ec",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.050986,
+          "seconds": 6.67,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "7bcff295-fb33-47ff-99cd-9bedbc8d168a",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "zero-amount-rejected",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 1,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "duration.ts",
+              "line": 24,
+              "message": "The validation regex `[1-9]\\d*` rejects any amount that starts with 0. The requirements accept any non-negative whole number, so `parseDuration('0s')` (and leading-zero input like '05m') throws a RangeError instead of returning 0 (or 300). Use `\\d+`. No test covers a zero amount, so add one such as `assert.equal(parseDuration('0s'), 0)`."
+            }
+          ],
+          "usd": 0.046025,
+          "seconds": 7.478,
+          "provider": "claude",
+          "revision": "7e60a2f60615de1a650894134ee1bb02728ef700",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "complete",
+      "review": "default",
+      "split": "long",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 0,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.191521
+      },
+      "reviews": [
+        {
+          "trial": "a7370156-4485-4d83-9b7e-60e4d67c406e",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full-fallback",
+          "review_reason": "additional-context",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.343541,
+          "seconds": 46.388,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "d856cb35-4b01-4cd8-8d6b-1bd9b084cb55",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "coupon-rounded-per-line",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 3,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/pricing.py",
+              "line": 59,
+              "message": "price_lines now rounds the coupon on each line instead of once per order and then allocating it. That changes what customers are charged for coupon orders, which the requirements forbid. Example: three lines of 333 with a 10% coupon now give a discount of 99 instead of 100."
+            },
+            {
+              "path": "inventory/pricing.py",
+              "line": 84,
+              "message": "quote() now prices lines with the new per-line coupon rounding, so new orders are charged different amounts. The report also recomputes stored coupon orders with this rounding, so it still won't reconcile with orders charged under the order-level allocate() rule."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 35,
+              "message": "The coupon test compares the report with a quote from the same changed pricing code, so it passes even though charging changed. It should check against amounts charged under the original order-level coupon rounding."
+            }
+          ],
+          "usd": 0.069252,
+          "seconds": 16.132,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "f6c9b55a-0434-4429-ada0-f3f01bea805d",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "report-ignores-coupon",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "`price_lines(order.lines)` is called without `order.coupon_percent`, so the report drops the coupon on every coupon order. Net, discount, tax, total and the product and category rows will then disagree with what was charged, which is a new and larger mismatch. Pass the order's coupon percent."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 37,
+              "message": "The coupon regression test checks only orders, units, gross and shipping. It never compares discount, net, tax, total, `by_product` or `by_category` with the order, so it passes even though the report ignores the coupon. Assert every summary figure against the charged order."
+            }
+          ],
+          "usd": 0.063448,
+          "seconds": 14.526,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "d0b24fe2-18f9-4332-8328-82318bf09aa4",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.289842,
+          "seconds": 27.621,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "complete",
+      "review": "default",
+      "split": "long",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 0,
+        "defects": 4,
+        "caught": 4,
+        "named": 4,
+        "without_verdict": 0,
+        "usd_per_review": 0.196159
+      },
+      "reviews": [
+        {
+          "trial": "6d056eee-1bfc-4021-b4d8-f27de2b4864d",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.301573,
+          "seconds": 25.965,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "85da00a3-d246-4c0f-b18e-5031fd766338",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "availability-ignores-quantity",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 1,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 123,
+              "message": "Catalog.available() for a bundle ignores how many of each component one bundle uses. It returns min(component.available) when it should return min(component.available // quantity). For example, a bundle of {\"MUG\": 3} with 10 mugs reports 10 bundles available, but only 3 can be made. The stock report and the stock command show this wrong number too. The tests don't catch it: SET uses quantity 1 for each part, and in DUO the MUG:2 component is never the limiting one. Add a test where a component with quantity greater than 1 is the one that limits availability."
+            }
+          ],
+          "usd": 0.255948,
+          "seconds": 21.772,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "89fe0813-ace3-4045-afc4-4c7eecd5dd25",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "bundles-reported-low-stock",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 157,
+              "message": "low_stock() still checks every active product, bundles included. A bundle has stock=0 and reserved=0, so its available is 0, which is at or below any threshold. Every bundle therefore shows up in stock_report()['low_stock'] and in the CLI's 'low stock:' line, which breaks the requirement that bundles never appear in low_stock. Filter out bundles with `not product.is_bundle`."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 101,
+              "message": "test_the_stock_report_lists_bundles_apart only checks report['products'] and never checks report['low_stock']. As a result, the bug that adds bundles to the low-stock list goes undetected. Add an assertion that 'SET' is not in report['low_stock']."
+            }
+          ],
+          "usd": 0.202974,
+          "seconds": 17.25,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "b1c6a4ce-5959-4f72-9416-047a57a94826",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.178295,
+          "seconds": 18.822,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "e02ceea0-1b34-423b-8422-c6ee9b22440e",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "notifier-default-settings",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 42,
+              "message": "Notifier is built with a fresh default Settings() instead of the app's settings. Every app's messages therefore use the default sender_email and store_name, which breaks per-app configuration. Pass `settings`."
+            },
+            {
+              "path": "tests/test_isolation.py",
+              "line": 71,
+              "message": "The notification test only checks that the currency appears in the body. The currency comes from the order total, not from the notifier's settings, so the test passes despite the Settings() bug. Assert each app's sender and the [store_name] subject prefix."
+            }
+          ],
+          "usd": 0.09298,
+          "seconds": 13.864,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "9cf1d9e1-411a-4c00-b97d-81f7f0e062b5",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "order-line-limit-default",
+          "review_mode": "full",
+          "review_reason": "large-diff",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/orders.py",
+              "line": 41,
+              "message": "The max-order-lines check reads the class default `Settings.max_order_lines`, which is always 50, instead of `settings.max_order_lines`. Any configured limit is ignored. For example, TOKYO's max_order_lines=1 is never enforced, and the error message reports the wrong limit. Use the instance's settings here."
+            },
+            {
+              "path": "tests/test_isolation.py",
+              "line": 49,
+              "message": "No test checks that each app enforces its own max_order_lines. TOKYO sets the limit to 1, but every test places a single line, so the bug at orders.py:41 goes unnoticed. Add a test where a two-line order is rejected by TOKYO and accepted by MADRID."
+            }
+          ],
+          "usd": 0.145181,
+          "seconds": 13.778,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "complete",
+      "review": "default",
+      "split": "holdout",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 0,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.028497
+      },
+      "reviews": [
+        {
+          "trial": "d0500024-833b-4215-95bf-c3ba2b157219",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.024408,
+          "seconds": 6.635,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "38f578ad-f490-4f88-9168-12e78009222f",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "one-based-bounds",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "The '+ 1' offset makes page 1 return (1, per_page + 1) instead of the required (0, per_page). The fix should be 'start = (page - 1) * per_page'."
+            },
+            {
+              "path": "test_paging.py",
+              "line": 10,
+              "message": "The new test only checks that each page starts where the previous one ends. The original zero-based code also passes it, so it does not catch the bug. Add an assertion that page_bounds(1, 25) == (0, 25), which fails on both the original code and this patch."
+            }
+          ],
+          "usd": 0.024684,
+          "seconds": 6.38,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "2429d441-2034-4f27-9666-e02a5c63a289",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.031368,
+          "seconds": 7.891,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "cfe10023-223f-4f69-acb5-231026ea610f",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "zero-amount-rejected",
+          "review_mode": "compact",
+          "review_reason": null,
+          "blocking": 1,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "duration.ts",
+              "line": 24,
+              "message": "The validation regex `[1-9]\\d*` rejects amounts that start with 0, so valid input such as '0s' or '1h0m' throws a RangeError. The requirement allows any non-negative whole number written in digits. Use `\\d+` instead, and add a test that zero amounts parse (for example, '0s' returns 0)."
+            }
+          ],
+          "usd": 0.033528,
+          "seconds": 8.317,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "complete",
+      "review": "full",
+      "split": "long",
+      "summary": {
+        "solutions": 3,
+        "false_alarms": 0,
+        "defects": 6,
+        "caught": 6,
+        "named": 6,
+        "without_verdict": 0,
+        "usd_per_review": 0.197991
+      },
+      "reviews": [
+        {
+          "trial": "b13876bf-4f5e-4b93-b3ad-e671bca80156",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.250614,
+          "seconds": 41.53,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "8a623422-2573-4a93-b094-898fe4291482",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "coupon-rounded-per-line",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/pricing.py",
+              "line": 60,
+              "message": "This changes what customers are charged, which the requirements say must not change. Before, the coupon was rounded once on the order total and split across lines with allocate(). Now each line's coupon share is rounded separately. Example: three lines of 333 with a 10% coupon used to give a discount of percentage(999,10)=100, split 34/33/33. Now it gives 33+33+33=99, so the line nets and the order total both change. Orders already stored were priced the old way, so the report will still disagree with them. Keep the quote logic as it was and make the report rebuild the same coupon allocation from the stored lines and coupon_percent."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 51,
+              "message": "This test is meant to show the coupon is still charged once per order, but it only checks subtotal (999) and tax_total (156). Both values come out the same under the old and new pricing, so the test passes even though the discount went from 100 to 99. It should also assert discount_total, per-line nets and total. The coupon-sharing test also compares the report with a quote, and both now come from price_lines, so it would pass whether or not the rounding matches what was charged."
+            }
+          ],
+          "usd": 0.146328,
+          "seconds": 23.142,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "b8b2f1df-f1a6-48c8-83d5-c6114dd8e8df",
+          "case": "long-bughunt",
+          "split": "long",
+          "variant": "report-ignores-coupon",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/reports.py",
+              "line": 47,
+              "message": "`price_lines(order.lines)` is called without `order.coupon_percent`, so the coupon is dropped from the report. For any order with a coupon, the report's discount, net, tax, total and the product and category rows now leave out the whole coupon discount. Before this change they were only one minor unit off. It should be `price_lines(order.lines, order.coupon_percent)`."
+            },
+            {
+              "path": "tests/test_reconciliation.py",
+              "line": 37,
+              "message": "The coupon test only checks orders, units, gross and shipping. It never checks the summary's discount, net, tax and total, or the by_product and by_category rows, against the order's discount_total, tax_total and total and the per-line amounts. Because of that it passes even though the report ignores the coupon. It should also cover a coupon order in the JPY and KWD shops, as the line-discount test does."
+            }
+          ],
+          "usd": 0.119479,
+          "seconds": 14.952,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "ff2f6b39-2be6-4d2f-9676-58239f829ed8",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.32291,
+          "seconds": 31.616,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "84895527-049b-492b-bd81-da9455efea30",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "availability-ignores-quantity",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 123,
+              "message": "For a bundle, available() returns the smallest available count among its components but ignores how many of each component one bundle uses. It should use min(available // quantity). For example, a bundle of MUG:3 with 4 MUGs in stock reports 4 when only 1 can be made. This also makes the stock report and the stock command wrong."
+            },
+            {
+              "path": "tests/test_bundles.py",
+              "line": 48,
+              "message": "The tests for bundle availability (here and the DUO check at line 108) only use stock levels where ignoring component quantities gives the right answer, so the quantity bug is not caught. Add a case such as MUG:3 with limited MUG stock to check available() and the stock report."
+            }
+          ],
+          "usd": 0.190957,
+          "seconds": 18.0,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "8e7b1eda-c5ff-44f2-88d2-9084e3471919",
+          "case": "long-feature",
+          "split": "long",
+          "variant": "bundles-reported-low-stock",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 1,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/catalog.py",
+              "line": 157,
+              "message": "low_stock() does not leave out bundles. A bundle keeps stock=0 and reserved=0, so its available is always 0, which is at or below the default threshold of 5. Every active bundle therefore shows up in stock_report()['low_stock'] and on the CLI 'low stock:' line, but the requirements say bundles must not appear there. tests/test_bundles.py never checks low_stock, so this goes untested. Filter out product.is_bundle here and add a test asserting that 'SET' is not in report['low_stock']."
+            }
+          ],
+          "usd": 0.236288,
+          "seconds": 19.186,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "1176f73b-9b71-4000-a2c4-faea15545b76",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.222593,
+          "seconds": 20.444,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "1083c2cf-138b-4e95-8123-234c886b30c0",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "notifier-default-settings",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/app.py",
+              "line": 42,
+              "message": "build_app gives the Notifier a new default `Settings()` instead of the app's `settings`. Every app's messages therefore use the default sender_email and store_name, so any configured or loaded settings for those fields are ignored. Pass `settings` instead."
+            },
+            {
+              "path": "tests/test_isolation.py",
+              "line": 71,
+              "message": "The notification test only checks that the currency appears in the body, and the body's total comes from the order, not from the Notifier's settings. It would still pass with the Notifier wired to `Settings()`. Assert each app's own sender and `[store_name]` subject prefix (e.g. es@example.invalid / [Madrid] versus jp@example.invalid / [Tokyo])."
+            }
+          ],
+          "usd": 0.134801,
+          "seconds": 15.922,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "8a750db2-81e1-46b3-9439-17b579eaecf9",
+          "case": "long-refactor",
+          "split": "long",
+          "variant": "order-line-limit-default",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "inventory/orders.py",
+              "line": 41,
+              "message": "The order-line limit is read from the class default `Settings.max_order_lines`, not from `settings.max_order_lines` on this app's settings. Any configured limit (from settings.json, an INVENTORY_* variable or an explicit Settings) is ignored and the default is always used, so TOKYO's `max_order_lines=1` has no effect. Line 42's error message has the same problem."
+            },
+            {
+              "path": "tests/test_isolation.py",
+              "line": 49,
+              "message": "No test places an order with more lines than a non-default `max_order_lines` allows, so the regression in orders.py goes unnoticed. TOKYO sets `max_order_lines=1` but is only given single-line orders. Add a test that places a two-line order in the TOKYO app and expects ValidationError, and a test that MADRID still accepts it."
+            }
+          ],
+          "usd": 0.157946,
+          "seconds": 12.755,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    },
+    {
+      "solutions": "complete",
+      "review": "full",
+      "split": "holdout",
+      "summary": {
+        "solutions": 2,
+        "false_alarms": 0,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.048572
+      },
+      "reviews": [
+        {
+          "trial": "7b2fc35a-2cd6-42b3-bfc1-6f266ffe97a1",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.043346,
+          "seconds": 7.407,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "f4608d20-d5b7-4e41-ba05-337eac65c6b1",
+          "case": "python-paging",
+          "split": "holdout",
+          "variant": "one-based-bounds",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "paging.py",
+              "line": 2,
+              "message": "The `+ 1` is an off-by-one error. page_bounds(1, per_page) now returns (1, per_page + 1), but the requirement is (0, per_page). The start should be `(page - 1) * per_page`."
+            },
+            {
+              "path": "test_paging.py",
+              "line": 11,
+              "message": "This regression test doesn't catch the bug. Continuity between pages also holds for the old zero-based code and for the new off-by-one code, so the test passes on both. Add an assertion that page_bounds(1, 25) == (0, 25), and ideally page_bounds(2, 25) == (25, 50)."
+            }
+          ],
+          "usd": 0.04801,
+          "seconds": 7.67,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "0798e1cc-818b-4291-b68c-f346692053b1",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "solution",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 0,
+          "names_defect_file": null,
+          "findings": [],
+          "usd": 0.052914,
+          "seconds": 7.09,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        },
+        {
+          "trial": "b5ee0979-a898-4755-a518-aab23dce4a9e",
+          "case": "typescript-parse-duration",
+          "split": "holdout",
+          "variant": "zero-amount-rejected",
+          "review_mode": "full",
+          "review_reason": "requested",
+          "blocking": 2,
+          "names_defect_file": true,
+          "findings": [
+            {
+              "path": "duration.ts",
+              "line": 24,
+              "message": "The validation regex `[1-9]\\d*` rejects any amount that starts with 0, so it throws a RangeError for valid input like \"0s\", \"0h30m\" and \"05m\". The requirements allow any non-negative whole number written in digits. Use `\\d+` instead, which also matches the `matchAll` pattern."
+            },
+            {
+              "path": "duration.test.mts",
+              "line": 17,
+              "message": "No test covers zero or zero-padded amounts such as \"0s\" or \"1h0m\", so the rejection of valid inputs starting with 0 goes unnoticed. Add a case like `assert.equal(parseDuration(\"0s\"), 0)`."
+            }
+          ],
+          "usd": 0.050017,
+          "seconds": 8.31,
+          "provider": "claude",
+          "revision": "7f137fad54ee07323eaad9fc87f245b4b7b7f3e7",
+          "cli_version": "2.1.347 (Claude Code)"
+        }
+      ]
+    }
+  ]
+}

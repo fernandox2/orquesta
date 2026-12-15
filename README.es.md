@@ -286,7 +286,7 @@ La sección `reviews` agrupa los intentos de revisión por modo (compacta,
 completa y completa tras una compacta insuficiente) con sus tokens y motivos.
 Cada intento de revisión en `tasks` incluye `blocking`, su cantidad de hallazgos
 bloqueantes. Es null si no hubo un veredicto interpretable.
-La [medición de la revisión](benchmark/README.md#review-check) comprueba si esos hallazgos aciertan en cambios cuya corrección se conoce.
+La [medición de la revisión](benchmark/README.md#review-check) comprueba si esos hallazgos aciertan en cambios cuya corrección se conoce. En la [medición de la rc.10](benchmark/README.md#claude-310-rc10-measurement), la revisión por defecto y la completa bloquearon cada una los 8 defectos sembrados que los tests dejaban pasar, con un hallazgo en el archivo del bug. Las dos aprobaron las 5 soluciones correctas una vez que estas tuvieron sus tests de regresión.
 
 El hook abre una tarea por cada prompt. Los totales de `workflow` cuentan solo
 las tareas con ruta; las demás van a la sección `prompts` como respuestas,

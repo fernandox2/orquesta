@@ -288,7 +288,7 @@ The `reviews` section groups review attempts by mode (compact, full, and full
 after a compact fallback) with their tokens and reasons.
 Each review attempt in `tasks` carries `blocking`, its count of blocking
 findings. It is null without a parsed verdict.
-The [review check](benchmark/README.md#review-check) measures whether those findings are right on changes with known correctness.
+The [review check](benchmark/README.md#review-check) measures whether those findings are right on changes with known correctness. In the [rc.10 measurement](benchmark/README.md#claude-310-rc10-measurement), the default and the full review each blocked all 8 seeded defects that the tests missed, with a finding on the file with the bug. Both passed the 5 correct solutions once those carried their regression tests.
 
 The prompt hook opens a task for every prompt. The `workflow` totals count
 only tasks with a route; the others go to the `prompts` section as answers,

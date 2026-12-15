@@ -315,16 +315,17 @@ measures false alarms only. Each review gets a temporary HOME,
 `CLAUDE_CONFIG_DIR` and `ORQUESTA_DATA`. The campaign reserves `--max-run-usd`
 plus the largest review cost so far before each review, and stops when that
 would pass `--max-cost-usd`. `--max-run-usd` does not interrupt a review that
-costs more. Live runs are not supported on Windows.
+costs more. `--review-full` passes `--full` to every review, to compare the
+default review with a full one. Live runs are not supported on Windows.
 
 The results file lists each review with its case, variant (`solution` or the
-defect's name), review mode and reason, number of blocking findings, whether one
-of them names a file that contains the bug, `api_usd` and duration. Its `summary`
-reports, by split and overall:
+defect's name), review mode and reason, its blocking findings with their path,
+line and message, whether one of them names a file that contains the bug, `usd`
+and duration. Its `summary` reports, by split and overall:
 
 - false alarms: solutions with at least one blocking finding;
 - recall: defects with at least one blocking finding, and defects with one that
-  names a defect file;
+  names a file with the bug;
 - cost per review.
 
 Reviews without a verdict are counted apart and left out of those figures. A
@@ -332,6 +333,46 @@ finding on a defect counts even if it describes another problem, and a finding
 on a reference solution counts as a false alarm even if it is arguably right, so
 read the findings before drawing conclusions. These are small samples: they show
 a direction, not a rate. They never count toward the release check.
+
+### Claude 3.1.0-rc.10 measurement
+
+On December 15, 2026, the check reviewed the 5 reference solutions and 8 seeded
+defects of the three long cases and two holdout cases, `python-paging` and
+`typescript-parse-duration`. The Go case was left out because the machine had no
+Go toolchain. Each variant was reviewed with the default review and with
+`--full`, from commit `7f137fa`.
+[`claude-review-check-rc10.json`](results/claude-review-check-rc10.json) holds
+every review with its findings.
+
+| Review | Correct solutions blocked | Defects blocked | With a finding on the file with the bug | USD per review, long · holdout |
+|---|---:|---:|---:|---:|
+| Default | 0/5 | 8/8 | 8/8 | 0.19 · 0.028 |
+| Full (`--full`) | 0/5 | 8/8 | 8/8 | 0.20 · 0.049 |
+
+Every finding on a defect described the seeded bug. Most defects also got a
+second finding on the test that let the bug through.
+
+The default review is compact, and escalates to a full review when the diff is
+large or when the compact reviewer asks for more context. In the long cases it
+escalated for 6 of 9 variants, so it cost about as much as `--full`. The one
+escalation after a compact attempt cost 0.34 USD, against 0.25 USD for the same
+solution reviewed with `--full`. In the holdout cases it stayed compact and cost
+41% less. The default run on the long cases stopped at its cost cap after four
+reviews and was completed with the two remaining cases, so it reviewed the
+long-feature solution twice. Both reviews passed it.
+
+A first run, from commit `7e60a2f`, blocked 4 of 5 solutions in both modes,
+because the reference solutions had no regression tests yet. All but one of
+those findings asked for a missing or weak regression test, which the reviewer
+is told to block. The other, from a full review, found a real performance
+regression: the long-feature report reloaded the catalog once per order line.
+The tests and the fix went into the fixtures, which is why the solutions now
+pass. Because the solutions were completed after seeing what the reviewer asked
+for, 0/5 shows that the reviewer passed them once its requests were met. It is
+not an independent false-alarm rate. The results file keeps the first run.
+
+Each variant was reviewed once per mode, so the figures show a direction, not a
+rate.
 
 ## Field study
 

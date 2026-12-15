@@ -6,6 +6,8 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 
 - **Review check.** `scripts/benchmark.py --review-check` runs `orquesta review` on each case's reference solution and on its seeded defects, and reports false alarms, recall and cost per review. [Review check](benchmark/README.md#review-check)
 - **Seeded defects.** The three long cases have two defects each and three holdout cases have one. `--offline`, which now includes the long cases by default, requires the grader to reject every defect and the project's checks to pass on it. Reference solutions carry regression tests for their briefs.
+- **Review findings.** A `--review-check` results file keeps each review's blocking findings, and `--review-full` passes `--full` to every review.
+- **Review measurement.** On 8 seeded defects that the projects' tests miss, the default and the full review each blocked all 8 with a finding on the file with the bug. Both passed the 5 reference solutions once those carried regression tests. [Measurement](benchmark/README.md#claude-310-rc10-measurement)
 
 ## 3.1.0-rc.9 · 2026-12-14
 
