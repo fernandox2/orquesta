@@ -356,6 +356,38 @@ assumptions, nothing measures whether a director or a compacted session would
 have produced the same result, and skill instructions that Claude Code loads
 outside the tool result are not counted in the overhead.
 
+### Maintainer's account
+
+`scripts/field_study.py` at 3.1.0-rc.9 ran on the maintainer's account. It covered 5.6 days and matched 922 of 995 ledger tasks to their transcripts. That gave 42 director sessions, plus 243 of 244 managed transcripts. Amounts are left out. Each share is of the director's spend in matched tasks unless it says otherwise.
+
+| Measure | Result |
+|---|---|
+| Director's starting context | median 81K tokens (57K to 89K) |
+| Re-reading the starting context | 17% |
+| Each 10K tokens removed from the start | 3.1% |
+| Re-reading accumulated context | 51% |
+| Tasks that started above 200K tokens | 74% of tasks, 67% of director spend |
+| Independent reviews | 18%: 175 reviews in 158 tasks, 13 tasks with more than one |
+| Managed implementer runs | 4.9% |
+
+There were 48 delegated tasks. For each scenario, the table gives the cost of the implementers plus the director's Orquesta overhead. That cost is a share of the estimated cost of doing the same work in the director's session.
+
+| Scenario | Delegation cost | Tasks that saved |
+|---|---|---|
+| `upper` | 30% | 46 of 48 |
+| `central` | 43% | 46 of 48 |
+| `central-no-carry` | 65% | 44 of 48 |
+| `lower` | 78% | 44 of 48 |
+
+The simulation compacted at task boundaries. Net of the compaction's own cost, it saved this share of the director's spend:
+- above 200K tokens, 18%, with about 21 compactions a day;
+- above 150K tokens, 20%;
+- above 100K tokens, 22%.
+
+159 reviews have a recorded mode. Of those, 94 were full because the task was critical, and 45 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
+
+The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, most tasks started above 200K tokens, and there the estimate favors delegation. Together, the two results suggest that delegation pays only when the director's context is large.
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed

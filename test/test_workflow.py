@@ -831,8 +831,7 @@ class WorkflowTests(OrquestaTestCase):
 
     def review_counts(self):
         rows = self.payload("metrics", "report", "--json")["tasks"]
-        return [(attempt["role"], attempt["blocking"], attempt["findings"])
-                for row in rows for attempt in row["attempts"]]
+        return [(attempt["role"], attempt["blocking"]) for row in rows for attempt in row["attempts"]]
 
     def test_review_command_records_the_outcome_only_of_a_parsed_verdict(self):
         write_file(self.root / "code.py", "ANSWER = 42\n")
@@ -842,11 +841,11 @@ class WorkflowTests(OrquestaTestCase):
         self.call("review", "--brief", "-", input="Fix it", env_extra={"ORQUESTA_TEST_RETIRED": "opus"}, status=1)
         counts = self.review_counts()
         self.assertEqual(counts[:4], [
-            ("review-compact", 0, 0), ("review-compact", 1, 0),
-            ("review-compact", None, None), ("review", 0, 0),
+            ("review-compact", 0), ("review-compact", 1),
+            ("review-compact", None), ("review", 0),
         ])
         self.assertTrue(counts[4:])
-        self.assertEqual({item[1:] for item in counts[4:]}, {(None, None)})
+        self.assertEqual({blocking for _, blocking in counts[4:]}, {None})
 
     def test_run_records_review_outcomes_including_after_a_retry(self):
         self.payload("run", "--json", input="Fix it")
@@ -854,9 +853,9 @@ class WorkflowTests(OrquestaTestCase):
         self.payload("run", "--retries", "1", "--json", input="Fix it",
                      env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
         self.assertEqual(self.review_counts(), [
-            ("implement", None, None), ("review-compact", 0, 0),
-            ("implement", None, None), ("review-compact", 1, 0),
-            ("retry", None, None), ("review-compact", 1, 0),
+            ("implement", None), ("review-compact", 0),
+            ("implement", None), ("review-compact", 1),
+            ("retry", None), ("review-compact", 1),
         ])
 
     def native_hook(self, event, session):
@@ -944,7 +943,7 @@ class WorkflowTests(OrquestaTestCase):
         with closing(sqlite3.connect(data / ledger.DB_NAME)) as db, db:
             db.executescript(ledger.SCHEMA.replace(
                 ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,"
-                "\n    review TEXT, blocking INTEGER, findings INTEGER", "",
+                "\n    review TEXT, blocking INTEGER", "",
             ))
             db.execute("INSERT INTO tasks VALUES ('old', 'claude', 'repo', NULL, 'logic', NULL, 'workflow', "
                        "'root', 1, 2, 'accepted', 1, 1, NULL, NULL, 0)")
@@ -956,13 +955,13 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(ledger.total_tokens(row), 11)
         self.assertIsNone(row["attempts"][0]["observed_model"])
         self.assertIsNone(row["attempts"][0]["review"])
-        self.assertEqual((row["attempts"][0]["blocking"], row["attempts"][0]["findings"]), (None, None))
+        self.assertIsNone(row["attempts"][0]["blocking"])
         with self.patched_environ():
             ledger.label_review(["first"], "full:requested")
-            ledger.record_review_outcome("first", 2, 0)
+            ledger.record_review_outcome("first", 2)
             rows = ledger.task_rows("claude")
             reviews = ledger.review_totals(rows)
-        self.assertEqual((rows[0]["attempts"][0]["blocking"], rows[0]["attempts"][0]["findings"]), (2, 0))
+        self.assertEqual(rows[0]["attempts"][0]["blocking"], 2)
         self.assertEqual((reviews["full"]["attempts"], reviews["full"]["tokens"]), (1, 11))
         self.assertEqual(reviews["compact"]["attempts"], 0)
 
@@ -1023,6 +1022,15 @@ class WorkflowTests(OrquestaTestCase):
                 self.git("config", "orquesta.contextBudget", value, cwd=self.root)
                 self.assertEqual("context is 200,000 tokens" in self.prompt_context(self.assistant_line()), notice)
         self.git("config", "--unset", "orquesta.contextBudget", cwd=self.root)
+
+    def test_prompt_hook_suggests_compact_only_above_200k(self):
+        suggestion = "suggest /compact to the user at the end of the turn"
+        above = self.prompt_context(self.assistant_line(2))
+        self.assertIn(suggestion, above)
+        self.assertIn("suggest /clear", above)
+        at_limit = self.prompt_context(self.assistant_line())
+        self.assertIn("context is 200,000 tokens", at_limit)
+        self.assertNotIn(suggestion, at_limit)
 
     def test_prompt_hook_ignores_compacted_stale_and_missing_transcripts(self):
         compact = json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})

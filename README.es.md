@@ -19,7 +19,7 @@ La 3.0 permite probar primero los archivos relacionados durante un reintento y l
 
 ## Mediciones recientes
 
-**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo. Desde que la 3.1.0-rc.6 y la rc.7 recortaron los turnos del director y mandaron los cambios chicos directo a la sesión actual, cuesta 1,14 veces, con todos los cambios aceptados en ambos brazos. En tres tareas más largas, de varios módulos, costó 2,67 veces lo que Claude Code solo, que resolvió cada una en menos de 10 pedidos, y el contexto máximo del director fue apenas entre un 4 y un 11 % menor. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases) · [Tareas largas](benchmark/README.md#pilot-310-rc8)
+**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo. Desde que la 3.1.0-rc.6 y la rc.7 recortaron los turnos del director y mandaron los cambios chicos directo a la sesión actual, cuesta 1,14 veces, con todos los cambios aceptados en ambos brazos. En tres tareas más largas, de varios módulos, costó 2,67 veces lo que Claude Code solo, que resolvió cada una en menos de 10 pedidos, y el contexto máximo del director fue apenas entre un 4 y un 11 % menor. En el uso del mantenedor durante 5,6 días, releer el contexto acumulado fue la mitad del costo del director, y el 74 % de las tareas empezó con más de 200K tokens de contexto. En ese régimen, el [estudio de campo](benchmark/README.md#field-study) estima, con supuestos explícitos, que el trabajo delegado costó entre un 30 y un 78 % de lo que habría costado hacerlo en la sesión del director. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases) · [Tareas largas](benchmark/README.md#pilot-310-rc8)
 
 **Comparación de ejecuciones administradas (3.0.0).** Los dos brazos corrieron dentro del arnés de Orquesta con el tipo de tarea dado, y no se midió la sesión del director. En cinco tareas Python reservadas, Claude Code 2.1.346 ejecutó una vez cada tarea por ruta en el commit `82576c5`. El CLI directo usó Opus 5.5. Orquesta delegó la implementación a Sonnet 5.5 y la revisión independiente a Opus 5.5.
 
@@ -70,7 +70,7 @@ Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesio
 
 Sin `--global`, el nivel vale solo para ese repo. Las cuentas configuradas con `orquesta configure` antes de la 3.1 siguen enrutando y bloqueando, y la primera sesión después de actualizar lo avisa.
 
-`/orquesta:configure` ofrece los cambios de cuenta que un plugin no puede hacer solo: la barra de estado con la cuota, el agente `Explore`, el modelo de los subagentes y los comandos de terminal. Muestra una vista previa y aplica solo los que elijas. Si agregaste los comandos de terminal, abre una terminal nueva.
+`/orquesta:configure` ofrece los cambios de cuenta que un plugin no puede hacer solo: la barra de estado con la cuota, el agente `Explore`, el modelo de los subagentes, los comandos de terminal y la compactación anticipada. Muestra una vista previa y aplica solo los que elijas. Si agregaste los comandos de terminal, abre una terminal nueva.
 
 La rama `estable` avanza cuando se promueve una versión. Para recibir sus actualizaciones, activa la actualización automática de `orquesta` en la pestaña Marketplaces de `/plugin`. [Historial de versiones](CHANGELOG.md)
 
@@ -139,7 +139,8 @@ Con el enrutamiento activo, en cualquier sesión basta con pedir. El director cl
 - **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `auto`, una tarea crítica siempre necesita un worktree. Además, la primera sesión que edita el checkout principal lo conserva mientras esté activa o tenga allí cambios sin commitear; las demás usan un worktree de tarea. Está activa si tiene en el repo una tarea abierta que empezó en las últimas 12 horas, o una que terminó en los últimos 30 minutos, y los cambios sin commitear son los de archivos versionados. `orquesta route` muestra la decisión como `Isolation:` sin reservar el checkout. Con `auto`, `block` y `ask`, un cambio lanzado con `orquesta run` desde el checkout principal se ejecuta en un worktree vinculado que Orquesta crea en `.claude/worktrees/`, porque una ejecución administrada no puede responder esa pregunta. Se niega si allí hay archivos versionados con cambios sin commitear, o si allí está `.orquesta.json` sin que Git lo versione. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
-- **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. La clave se fija con `git config`, global o por repo; con `0` se apaga.
+- **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. Por encima de 200.000 tokens, además se le pide sugerir `/compact` al final del turno cuando el prompt empieza un trabajo nuevo. La clave se fija con `git config`, global o por repo; con `0` se apaga.
+- **Resúmenes de compactación.** Con el enrutamiento activo, un hook `PreCompact` pide que todo resumen, manual o automático, conserve el estado de trabajo: worktree y rama, pull requests, resultados de verificación y revisión, hallazgos bloqueantes sin corregir, comandos en segundo plano y preguntas sin responder. Nunca bloquea ni inicia una compactación.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `orquesta memory merge`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.cleanup true` (o con `/orquesta:configure --auto-cleanup`), y en un repo se apaga con `git config orquesta.cleanup false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`orquesta clean`) corre siempre.
 
@@ -283,10 +284,8 @@ Una ventana de cuota puede incluir uso concurrente. El
 cada herramienta directa y con su plugin.
 La sección `reviews` agrupa los intentos de revisión por modo (compacta,
 completa y completa tras una compacta insuficiente) con sus tokens y motivos.
-Cada intento de revisión en `tasks` incluye `blocking` y `findings`, sus
-cantidades de hallazgos bloqueantes y no bloqueantes. Ambos son null si no hubo
-un veredicto interpretable. El protocolo de revisión actual solo informa
-hallazgos bloqueantes, así que `findings` es 0.
+Cada intento de revisión en `tasks` incluye `blocking`, su cantidad de hallazgos
+bloqueantes. Es null si no hubo un veredicto interpretable.
 
 El hook abre una tarea por cada prompt. Los totales de `workflow` cuentan solo
 las tareas con ruta; las demás van a la sección `prompts` como respuestas,
@@ -321,6 +320,12 @@ Para bajarlo:
   equipos, usan entonces Sonnet en vez del modelo del director. Los agentes y
   las llamadas que eligen modelo, como `Explore`, lo conservan. Con `inherit`
   se mantiene el modelo del director.
+- `orquesta configure --compact-window N` escribe `"autoCompactWindow": N`, de al
+  menos 100000, en el `settings.json` de la cuenta, y la compactación ocurre cerca
+  del 92 % de N. Las compactaciones pasan a ser más frecuentes y pierden detalle.
+  `--compact-window off` quita la clave, y `--remove` la quita solo si la puso
+  configure. `/autocompact` y `CLAUDE_CODE_AUTO_COMPACT_WINDOW` mandan sobre el
+  ajuste.
 
 ## En equipo
 
@@ -351,6 +356,7 @@ Los dos comandos escriben el `.claude/settings.json` del proyecto; se commitea. 
 | Comandos y opciones experimentales | `git config orquesta.experimental true` (global o por repo), o `ORQUESTA_EXPERIMENTAL=1`. Ver [funciones experimentales](docs/experimental.md). |
 | Cuenta de `orquesta task` sin `--account` | La actual. `git config orquesta.accountPick auto` (global o por repo) elige la de más cuota libre. |
 | Umbral del aviso de contexto | `git config orquesta.contextBudget <tokens>` (global o por repo): 150000 por defecto, `0` lo apaga |
+| Ventana de compactación automática | `orquesta configure --compact-window <tokens>` u `off`, por cuenta |
 | Modelo de los subagentes que no eligen uno | `CLAUDE_CODE_SUBAGENT_MODEL` en el `env` del `settings.json` de la cuenta: `sonnet` con `orquesta configure --subagent-model`, `inherit` para el del director |
 | Dónde se guardan las métricas | `ORQUESTA_DATA`, con `~/.local/share/orquesta` o `%LOCALAPPDATA%\orquesta` según el sistema |
 | Archivo de arranque del shell en macOS y Linux | `ORQUESTA_SHELL_RC` |

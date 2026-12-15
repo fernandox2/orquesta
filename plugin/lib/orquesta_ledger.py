@@ -15,7 +15,7 @@ from orquesta_registro import directorio_de_datos, resolve_data_dir
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
 ATTEMPT_COLUMNS = {
     "requested_model": "TEXT", "observed_model": "TEXT", "observed_effort": "TEXT", "rounds": "INTEGER",
-    "native_turns": "INTEGER", "review": "TEXT", "blocking": "INTEGER", "findings": "INTEGER",
+    "native_turns": "INTEGER", "review": "TEXT", "blocking": "INTEGER",
 }
 REVIEW_MODES = ("compact", "full", "full-fallback")
 FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     session TEXT, model TEXT, effort TEXT, usage TEXT,
     api_usd REAL, billed_usd REAL,
     requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,
-    review TEXT, blocking INTEGER, findings INTEGER
+    review TEXT, blocking INTEGER
 );
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
@@ -140,6 +140,16 @@ def active_task(provider, session):
     return dict(row) if row else None
 
 
+def latest_routed_root(provider, session):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return None
+    with connect() as db:
+        row = db.execute("""SELECT root FROM tasks WHERE provider=? AND session=? AND route IS NOT NULL
+                            ORDER BY started DESC, rowid DESC""",
+                         (provider, session)).fetchone()
+    return row["root"] if row else None
+
+
 def isolation_reason(provider, session, repo, root, claim=False):
     current = active_task(provider, session) if session else None
     if current and "critical" in (current["kind"], json.loads(current["route"] or "{}").get("kind")):
@@ -218,9 +228,9 @@ def label_review(attempts, outcome):
         db.executemany("UPDATE attempts SET review=? WHERE id=?", ((outcome, attempt) for attempt in attempts))
 
 
-def record_review_outcome(attempt, blocking, findings):
+def record_review_outcome(attempt, blocking):
     with connect() as db, db:
-        db.execute("UPDATE attempts SET blocking=?, findings=? WHERE id=?", (blocking, findings, attempt))
+        db.execute("UPDATE attempts SET blocking=? WHERE id=?", (blocking, attempt))
 
 
 def editor_sessions(task):
@@ -531,7 +541,7 @@ def task_rows(provider, since=0, repo=None):
         attempts = {}
         for row in db.execute(f"""
             SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd,
-                   requested_model, observed_model, observed_effort, rounds, native_turns, review, blocking, findings
+                   requested_model, observed_model, observed_effort, rounds, native_turns, review, blocking
             FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
         """, args):
             attempt = dict(row)

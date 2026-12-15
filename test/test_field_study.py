@@ -136,8 +136,7 @@ class FieldStudyTests(OrquestaTestCase):
 
     def test_review_outcomes_repeats_and_fix_loops(self):
         def review(label, blocking, api_usd, role="review"):
-            return {**attempt(role, None, api_usd), "review": label, "blocking": blocking,
-                    "findings": None if blocking is None else 0}
+            return {**attempt(role, None, api_usd), "review": label, "blocking": blocking}
 
         self.metrics.write_text(json.dumps({"tasks": [
             {"id": DIRECT, "started": time.time(), "attempts": [

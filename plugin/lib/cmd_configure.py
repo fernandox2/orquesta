@@ -23,8 +23,13 @@ SELECTIONS = tuple(option for option, _ in CHANGES)
 OPCIONES = SELECTIONS + ("--dry-run", "--no-explore", "--remove")
 USO = (
     "usage: orquesta configure [--statusline] [--explore] [--subagent-model] [--terminal] [--all]\n"
-    "                          [--auto-cleanup] [--no-explore] [--dry-run] [--remove]"
+    "                          [--auto-cleanup] [--compact-window N|off] [--no-explore] [--dry-run] [--remove]"
 )
+COMPACT_WINDOW_OPTION = "--compact-window"
+COMPACT_WINDOW_EFFECT = "set autoCompactWindow to N tokens (at least 100000), or remove it with off"
+COMPACT_WINDOW_MINIMUM = 100000
+COMPACT_WINDOW_SETTING = "autoCompactWindow"
+COMPACT_WINDOW_STATE = "compact_window"
 NO_EXPLORE_NOTICE = "--no-explore is deprecated; Explore is only installed with --explore or --all"
 SUBAGENT_MODEL = "CLAUDE_CODE_SUBAGENT_MODEL"
 SUBAGENT_MODEL_VALUE = "sonnet"
@@ -35,7 +40,8 @@ PATRON_CARGA_DEL_SHELL = re.compile(
 
 
 class Contexto:
-    def __init__(self, cuenta, shell_rc, opciones):
+    def __init__(self, cuenta, shell_rc, opciones, compact_window):
+        self.compact_window = compact_window
         self.cuenta = cuenta
         self.shell_rc = shell_rc
         self.aplicar = "--dry-run" not in opciones
@@ -287,6 +293,35 @@ def remove_subagent_model(ajustes, ctx, hechos):
     hechos.append(f"settings.json: {SUBAGENT_MODEL} removed")
 
 
+def apply_compact_window(ajustes, ctx, hechos):
+    window = ctx.compact_window
+    if window == "off":
+        if COMPACT_WINDOW_SETTING not in ajustes:
+            return
+        del ajustes[COMPACT_WINDOW_SETTING]
+        hechos.append(f"settings.json: {COMPACT_WINDOW_SETTING} removed")
+    elif ajustes.get(COMPACT_WINDOW_SETTING) == window:
+        return
+    else:
+        ajustes[COMPACT_WINDOW_SETTING] = window
+        hechos.append(f"settings.json: {COMPACT_WINDOW_SETTING} set to {window}")
+    if ctx.aplicar:
+        estado = cuenta_lib.leer_estado(ctx.cuenta)
+        if window == "off":
+            estado.pop(COMPACT_WINDOW_STATE, None)
+        else:
+            estado[COMPACT_WINDOW_STATE] = window
+        cuenta_lib.guardar_estado(ctx.cuenta, estado)
+
+
+def remove_compact_window(ajustes, ctx, hechos):
+    owned = cuenta_lib.leer_estado(ctx.cuenta).get(COMPACT_WINDOW_STATE)
+    if owned is None or ajustes.get(COMPACT_WINDOW_SETTING) != owned:
+        return
+    del ajustes[COMPACT_WINDOW_SETTING]
+    hechos.append(f"settings.json: {COMPACT_WINDOW_SETTING} removed")
+
+
 def procesar_ajustes(ctx, *transformaciones):
     ruta = os.path.join(ctx.cuenta, "settings.json")
     ajustes = cargar_ajustes(ruta, ctx)
@@ -311,6 +346,8 @@ def procesar_ajustes(ctx, *transformaciones):
 def configurar_ajustes(ctx):
     changes = (("--statusline", mezclar_barra), ("--subagent-model", merge_subagent_model))
     transforms = [transform for option, transform in changes if ctx.selected(option)]
+    if ctx.compact_window is not None:
+        transforms.append(apply_compact_window)
     if transforms:
         procesar_ajustes(ctx, *transforms)
 
@@ -367,7 +404,7 @@ def quitar_copia_estable(ctx):
 
 def quitar_todo(ctx):
     quitar_explore(ctx)
-    procesar_ajustes(ctx, quitar_barra, remove_subagent_model)
+    procesar_ajustes(ctx, quitar_barra, remove_subagent_model, remove_compact_window)
     quitar_linea_de_shell_rc(ctx)
     quitar_copia_estable(ctx)
     cleanup_key = config_key_in_use("orquesta.cleanup", args=("--global",))
@@ -384,7 +421,7 @@ def keep_account_level(ctx):
 def configurar_todo(ctx):
     explore = "--explore" in ctx.opciones or ("--all" in ctx.opciones and "--no-explore" not in ctx.opciones)
     stable = explore or ctx.selected("--statusline") or ctx.selected("--terminal")
-    if stable or ctx.selected("--subagent-model"):
+    if stable or ctx.selected("--subagent-model") or ctx.compact_window is not None:
         keep_account_level(ctx)
     if stable:
         configurar_copia_estable(ctx)
@@ -400,6 +437,20 @@ def print_changes():
     print("No changes selected")
     for option, effect in CHANGES:
         print(f"{option}: {effect}")
+    print(f"{COMPACT_WINDOW_OPTION} N|off: {COMPACT_WINDOW_EFFECT}")
+
+
+def split_compact_window(argumentos):
+    if COMPACT_WINDOW_OPTION not in argumentos:
+        return argumentos, None
+    position = argumentos.index(COMPACT_WINDOW_OPTION)
+    value = "".join(argumentos[position + 1:position + 2])
+    rest = argumentos[:position] + argumentos[position + 2:]
+    if value == "off":
+        return rest, value
+    if re.fullmatch("[0-9]+", value) and int(value) >= COMPACT_WINDOW_MINIMUM:
+        return rest, int(value)
+    raise ValueError(f"{COMPACT_WINDOW_OPTION} needs off or an integer of at least {COMPACT_WINDOW_MINIMUM}")
 
 
 def shell_rc():
@@ -429,18 +480,25 @@ def main(argumentos):
     if argumentos in (["--help"], ["-h"]):
         print(USO)
         return 0
+    try:
+        argumentos, compact_window = split_compact_window(argumentos)
+    except ValueError as error:
+        print(f"orquesta configure: {error}\n{USO}", file=sys.stderr)
+        return 2
     if any(opcion not in OPCIONES for opcion in argumentos):
         print(f"orquesta configure: unknown option\n{USO}", file=sys.stderr)
         return 2
-    if "--remove" in argumentos and set(argumentos) - {"--remove", "--dry-run"}:
+    if "--remove" in argumentos and (compact_window is not None or set(argumentos) - {"--remove", "--dry-run"}):
         print(f"orquesta configure: --remove only accepts --dry-run\n{USO}", file=sys.stderr)
         return 2
-    ctx = Contexto(cuenta_lib.cuenta_actual(), shell_rc(), tuple(argumentos))
+    ctx = Contexto(cuenta_lib.cuenta_actual(), shell_rc(), tuple(argumentos), compact_window)
     if not ctx.aplicar:
         print("Dry run")
     if "--no-explore" in argumentos:
         ctx.avisar(NO_EXPLORE_NOTICE)
     selected = set(argumentos) & set(SELECTIONS + ("--remove",))
+    if compact_window is not None:
+        selected.add(COMPACT_WINDOW_OPTION)
     try:
         if not selected:
             print_changes()

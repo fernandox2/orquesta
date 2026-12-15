@@ -18,7 +18,7 @@ With 3.0 you can run related tests first during a retry and locate the CI job th
 
 ## Recent measurements
 
-**End-to-end comparison: pending.** From 3.1, a savings claim needs the end-to-end benchmark. It gives the same request to Claude Code with and without the plugin, and each arm's cost adds the director session to every managed run. A release qualifies only on 24 held-out cases in four strata, with no more escaped defects than Claude Code alone, acceptance within 5 points, lower USD cost, and no stratum more than 10% costlier. A pilot on four small public cases, one run each, found that the plugin cost 2.4 times as much as Claude Code alone. After 3.1.0-rc.6 and rc.7 cut the director's turns and sent small changes straight to the current session, it cost 1.14 times, with every change accepted in both arms. On three longer tasks across several modules it cost 2.67 times as much as Claude Code alone, which finished each in under 10 requests, while the director's maximum context was only 4 to 11% smaller. [Protocol](benchmark/README.md#end-to-end-trials) · [Pilot](benchmark/README.md#pilot-on-calibration-cases) · [Long tasks](benchmark/README.md#pilot-310-rc8)
+**End-to-end comparison: pending.** From 3.1, a savings claim needs the end-to-end benchmark. It gives the same request to Claude Code with and without the plugin, and each arm's cost adds the director session to every managed run. A release qualifies only on 24 held-out cases in four strata, with no more escaped defects than Claude Code alone, acceptance within 5 points, lower USD cost, and no stratum more than 10% costlier. A pilot on four small public cases, one run each, found that the plugin cost 2.4 times as much as Claude Code alone. After 3.1.0-rc.6 and rc.7 cut the director's turns and sent small changes straight to the current session, it cost 1.14 times, with every change accepted in both arms. On three longer tasks across several modules it cost 2.67 times as much as Claude Code alone, which finished each in under 10 requests, while the director's maximum context was only 4 to 11% smaller. On the maintainer's own usage over 5.6 days, re-reading accumulated context was half of the director's cost, and 74% of tasks started above 200K tokens of context. In that regime the [field study](benchmark/README.md#field-study) estimates, under stated assumptions, that delegated work cost 30 to 78% of doing it in the director's session. [Protocol](benchmark/README.md#end-to-end-trials) · [Pilot](benchmark/README.md#pilot-on-calibration-cases) · [Long tasks](benchmark/README.md#pilot-310-rc8)
 
 **Managed-run comparison (3.0.0).** Both arms ran inside Orquesta's harness with the task kind supplied, and the director session was not measured. On five held-out Python tasks, Claude Code 2.1.346 ran each task once per route at commit `82576c5`. The direct CLI used Opus 5.5. Orquesta used Sonnet 5.5 for implementation and Opus 5.5 for independent review.
 
@@ -69,7 +69,7 @@ From 3.1, Orquesta starts by measuring only. Its hooks record prompts, sessions 
 
 Leave out `--global` to set a level for one repo. Accounts set up with `orquesta configure` before 3.1 keep routing and blocking, and their first session after the update says so.
 
-`/orquesta:configure` offers the account changes a plugin cannot make by itself: the status line with quota, the `Explore` agent, the subagent model and terminal commands. It shows a preview and applies only the changes you choose. Open a new terminal if you added the terminal commands.
+`/orquesta:configure` offers the account changes a plugin cannot make by itself: the status line with quota, the `Explore` agent, the subagent model, terminal commands and earlier compaction. It shows a preview and applies only the changes you choose. Open a new terminal if you added the terminal commands.
 
 The `estable` branch advances when a stable release is promoted. To receive its updates, enable auto-update for `orquesta` in the Marketplaces tab of `/plugin`. [Changelog](CHANGELOG.md)
 
@@ -139,7 +139,8 @@ With routing on, make a request in any session. The director classifies it, choo
 - **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. With `auto`, a critical task always needs a worktree. Under auto, the first session that edits the main checkout keeps it while it is active or has uncommitted changes there; other sessions use a task worktree. Active means it has an open task in the repository started in the last 12 hours, or one that ended in the last 30 minutes, and uncommitted changes means changes to tracked files. `orquesta route` prints the decision as `Isolation:` without claiming the checkout. Under `auto`, `block` and `ask`, a change started with `orquesta run` from the main checkout runs in a linked worktree that Orquesta creates under `.claude/worktrees/`, because a managed run cannot answer that prompt. It refuses when tracked files there have uncommitted changes, or when `.orquesta.json` is there but not tracked by Git. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
 - **Stable copy.** On session start, the hook refreshes the stable copy in `<account>/orquesta/` if installed by `orquesta configure`. It includes the launchers, commands, rules, and implementer. The account's `Explore` also refreshes as long as you have left it unmodified.
 - **Status line.** Shows the model, effort, worktree, branch, context usage, 5-hour and 7-day usage with reset times, and PR. It saves usage to `<account>/orquesta-cuota.json` for `orquesta quota` and `orquesta task`, and appends to the metrics history every 10 minutes if usage changed.
-- **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Set the key with `git config`, globally or per repo. `0` turns the notice off.
+- **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Above 200,000 tokens, it also asks the director to suggest `/compact` at the end of the turn when the prompt starts new work. Set the key with `git config`, globally or per repo. `0` turns the notice off.
+- **Compaction summaries.** With routing on, a `PreCompact` hook asks every summary, manual or automatic, to keep the working state: worktree and branch, pull requests, verification and review results, unfixed blocking findings, background commands and unanswered questions. It never blocks or starts a compaction.
 - **Shared memory.** If the account has `<account>/orquesta/memoria-central` (created by `orquesta memory merge`), new projects are linked to central memory in the background on session start.
 - **Optional cleanup.** Off by default. Enable it with `git config --global orquesta.cleanup true` (or `/orquesta:configure --auto-cleanup`) and disable it for a repo with `git config orquesta.cleanup false`. Repo configuration takes precedence. When enabled, cleanup runs in the background on session start, at most once every 10 minutes per repo. `orquesta clean` runs on demand every time.
 
@@ -285,9 +286,8 @@ concurrent sessions. Validated savings come from paired trials, including
 failed work, review and rework. See the [benchmark protocol](benchmark/README.md).
 The `reviews` section groups review attempts by mode (compact, full, and full
 after a compact fallback) with their tokens and reasons.
-Each review attempt in `tasks` carries `blocking` and `findings`, its counts of
-blocking and non-blocking findings. Both are null without a parsed verdict.
-The current review protocol reports only blocking findings, so `findings` is 0.
+Each review attempt in `tasks` carries `blocking`, its count of blocking
+findings. It is null without a parsed verdict.
 
 The prompt hook opens a task for every prompt. The `workflow` totals count
 only tasks with a route; the others go to the `prompts` section as answers,
@@ -320,6 +320,11 @@ To lower that cost:
   then use Sonnet instead of the director's model. Agents and calls that choose
   a model, such as `Explore`, keep it. Set the variable to `inherit` to keep the
   director's model.
+- `orquesta configure --compact-window N` writes `"autoCompactWindow": N`, at least
+  100000, to the account's `settings.json`, and compaction runs at about 92% of N.
+  Compactions become more frequent and lose detail. `--compact-window off` removes
+  the key, and `--remove` removes it only if configure set it. `/autocompact` and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` override the setting.
 
 ## Team setup
 
@@ -350,6 +355,7 @@ Commit the `.claude/settings.json` written by the two commands. That file does n
 | Experimental commands and options | `git config orquesta.experimental true` (global or per repo), or `ORQUESTA_EXPERIMENTAL=1`. See [Experimental features](docs/experimental.md). |
 | Account for `orquesta task` without `--account` | The current one. `git config orquesta.accountPick auto` (global or per repo) picks the one with the most remaining quota. |
 | Context notice threshold | `git config orquesta.contextBudget <tokens>` (global or per repo), 150000 by default, `0` turns it off |
+| Auto-compaction window | `orquesta configure --compact-window <tokens>` or `off`, per account |
 | Model for subagents without one | `CLAUDE_CODE_SUBAGENT_MODEL` in the `env` of the account's `settings.json`: `sonnet` from `orquesta configure --subagent-model`, `inherit` for the director's model |
 | Metrics storage | `ORQUESTA_DATA`, with `~/.local/share/orquesta` or `%LOCALAPPDATA%\orquesta` depending on the system |
 | Shell startup file on macOS and Linux | `ORQUESTA_SHELL_RC` |

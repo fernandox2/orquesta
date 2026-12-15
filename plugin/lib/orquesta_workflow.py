@@ -424,7 +424,7 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
         if comparison:
             evidence["comparison"] = comparison
     validate_review_session(root, task, data, current, verified_head, result, report)
-    ledger.record_review_outcome(attempts[-1], len(evidence["blocking"]), 0)
+    ledger.record_review_outcome(attempts[-1], len(evidence["blocking"]))
     evidence["review_generation"] = report["check_generations"].get(review_key)
     if evidence["blocking"]:
         policy.invalidate_generation(policy.checks_cache_file(root), review_key)

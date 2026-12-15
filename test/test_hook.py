@@ -284,6 +284,59 @@ class SessionStartTests(OrquestaTestCase):
         self.wait_for_probes(1)
 
 
+class PreCompactTests(OrquestaTestCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = Path(self.git_repo(os.path.join(self.tmp, "main checkout"), remote=False))
+        self.git("config", "--global", "orquesta.route", "true")
+
+    def compact(self, session="compacting", **options):
+        result = self.run_orquesta("hook", "pre-compact", input=json.dumps({
+            "session_id": session, "cwd": str(self.repo), "trigger": "auto", "custom_instructions": "",
+        }), **options)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertLess(len(result.stdout), 2000)
+        return result.stdout
+
+    def start_task(self, root, session="compacting", route=None):
+        with self.patched_environ():
+            task = ledger.start_task("claude", "repo", root, "logic", session=session)
+            if route:
+                ledger.decide_task(task, "claude", "repo", root, "logic", route)
+
+    def test_prints_the_instructions_and_the_last_routed_task_of_the_session(self):
+        instructions = self.compact()
+        self.assertTrue(instructions.startswith("Keep verbatim: the worktree path and branch in use"))
+        self.assertNotIn("Last routed task", instructions)
+        worktree = Path(self.tmp) / "task checkout"
+        self.git("worktree", "add", "-qb", "task-branch", str(worktree), cwd=self.repo)
+        self.start_task(self.repo)
+        self.assertEqual(self.compact(), instructions)
+        self.start_task(worktree, route="delegate")
+        self.start_task(self.repo)
+        self.start_task(self.repo, session="other", route="direct")
+        output = self.compact()
+        self.assertEqual(
+            output,
+            f"{instructions.rstrip()}\nLast routed task worktree: {worktree}\nLast routed task branch: task-branch\n",
+        )
+
+    def test_prints_nothing_with_routing_off(self):
+        self.git("config", "--global", "orquesta.route", "false")
+        self.assertEqual(self.compact(), "")
+
+    def test_broken_ledger_keeps_the_static_instructions(self):
+        instructions = self.compact()
+        write_file(Path(self.env["ORQUESTA_DATA"]) / ledger.DB_NAME, "not a database")
+        self.assertEqual(self.compact(), instructions)
+
+    def test_hooks_register_pre_compact_for_both_triggers(self):
+        hooks = json.loads((Path(PLUGIN) / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        entry, = hooks["hooks"]["PreCompact"]
+        self.assertEqual(entry["matcher"], "manual|auto")
+        self.assertTrue(entry["hooks"][0]["command"].endswith(" hook pre-compact"))
+
+
 class GuardTests(OrquestaTestCase):
     def setUp(self):
         super().setUp()

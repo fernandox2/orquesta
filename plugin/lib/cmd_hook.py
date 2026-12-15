@@ -25,7 +25,14 @@ LEVEL_NOTICES = {
         "/orquesta:configure sets up the status line and terminal commands."
     ),
 }
-USO = "usage: orquesta hook {session-start,guard}"
+USO = "usage: orquesta hook {session-start,guard,pre-compact}"
+COMPACT_INSTRUCTIONS = (
+    "Keep verbatim: the worktree path and branch in use, open pull request numbers and their state, "
+    "the latest verification result and review receipt paths, blocking review findings not yet fixed, "
+    "background commands still running and their output files, and questions the user has not answered. "
+    "Summarize decisions with their reasons. Leave out file contents and command output that can be read again."
+)
+COMPACT_LIMIT = 2000
 
 
 def leer_entrada():
@@ -119,6 +126,12 @@ def intentar(accion, *argumentos):
         return None
 
 
+def directorio_de_entrada(entrada):
+    cwd = entrada.get("cwd")
+    directorio = native_path(cwd) if isinstance(cwd, str) else None
+    return directorio if directorio and os.path.isdir(directorio) else None
+
+
 def session_start():
     if os.environ.get("ORQUESTA_MANAGED") == "1":
         return 0
@@ -126,9 +139,7 @@ def session_start():
     origen = entrada.get("source")
     if origen not in ORIGENES_CON_REGLAS:
         return 0
-    cwd = entrada.get("cwd")
-    directorio = native_path(cwd) if isinstance(cwd, str) else None
-    directorio = directorio if directorio and os.path.isdir(directorio) else None
+    directorio = directorio_de_entrada(entrada)
     migrated = False
     provider_migration = False
     new_level = None
@@ -255,16 +266,47 @@ def guard():
     return 2
 
 
+def task_facts(session):
+    if not isinstance(session, str) or not session:
+        return ""
+    import orquesta_ledger as ledger
+    root = ledger.latest_routed_root("claude", session)
+    if not root or not os.path.isdir(root):
+        return ""
+    branch = git(root, "branch", "--show-current")
+    facts = f"\nLast routed task worktree: {root}"
+    if branch.returncode == 0 and branch.stdout.strip():
+        facts += f"\nLast routed task branch: {branch.stdout.strip()}"
+    return facts
+
+
+def pre_compact():
+    if os.environ.get("ORQUESTA_MANAGED") == "1":
+        return 0
+    facts = ""
+    try:
+        entrada = leer_entrada()
+        if not cuenta_lib.route_enabled(directorio_de_entrada(entrada), cuenta_lib.cuenta_actual()):
+            return 0
+        facts = task_facts(entrada.get("session_id"))
+    except Exception:
+        pass
+    text = COMPACT_INSTRUCTIONS + facts
+    print(text if len(text) < COMPACT_LIMIT else COMPACT_INSTRUCTIONS)
+    return 0
+
+
+HOOKS = {"session-start": session_start, "guard": guard, "pre-compact": pre_compact}
+
+
 def main(argv):
     if argv in (["--help"], ["-h"]):
         print(USO)
         return 0
-    if argv in (["session-start", "--help"], ["session-start", "-h"], ["guard", "--help"], ["guard", "-h"]):
+    if len(argv) == 2 and argv[0] in HOOKS and argv[1] in ("--help", "-h"):
         print(f"usage: orquesta hook {argv[0]}")
         return 0
-    if argv == ["session-start"]:
-        return session_start()
-    if argv == ["guard"]:
-        return guard()
-    print(f"orquesta hook: expected session-start or guard\n{USO}", file=sys.stderr)
+    if len(argv) == 1 and argv[0] in HOOKS:
+        return HOOKS[argv[0]]()
+    print(f"orquesta hook: expected session-start, guard or pre-compact\n{USO}", file=sys.stderr)
     return 64
