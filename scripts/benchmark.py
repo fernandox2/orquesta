@@ -583,7 +583,7 @@ def review_variant(args, case, defect, collection):
         launch(launcher, project, review_env, "route", "--task", task_id, "--kind", "logic")
         start = time.monotonic()
         exit_code, stdout, stderr = process_output(
-            [str(launcher), "review", "--task", task_id, "--brief", "-"], project,
+            [str(launcher), "review", "--task", task_id, "--brief", "-", *(["--full"] if args.review_full else [])], project,
             task.get("prompt", task["brief"]), budget + 15, review_env,
         )
         seconds = round(time.monotonic() - start, 3)
@@ -602,6 +602,9 @@ def review_variant(args, case, defect, collection):
             "trial": str(uuid.uuid4()), "case": case.name, "split": args.split, "variant": variant,
             "review_mode": receipt.get("mode"), "review_reason": receipt.get("reason"),
             "blocking": None if blocking is None else len(blocking), "names_defect_file": names_defect_file,
+            "findings": None if blocking is None else [
+                {key: item.get(key) for key in ("path", "line", "message")} for item in blocking
+            ],
             "usd": managed["usd"], "seconds": seconds, **collection,
         }
         return record, provider_error({}, attempts)
@@ -697,6 +700,7 @@ def main():
     parser.add_argument("--director-model", default="opus")
     parser.add_argument("--review-check", action="store_true",
                         help="review each solution and seeded defect with the bundled orquesta review")
+    parser.add_argument("--review-full", action="store_true", help="with --review-check, pass --full to every review")
     parser.add_argument("--max-cost-usd", type=float,
                         help="campaign cap, required for live --e2e and --review-check runs")
     parser.add_argument("--max-run-usd", type=float, default=5.0,
@@ -708,6 +712,8 @@ def main():
     args = parser.parse_args()
     if args.budget is None:
         args.budget = 900 if args.e2e or args.review_check else 180
+    if args.review_full and not args.review_check:
+        parser.error("--review-full needs --review-check")
     if args.review_check and (args.e2e or args.variant or args.implement_model or args.review_model or args.launcher):
         parser.error("--review-check does not accept --e2e, --launcher, --variant, --implement-model or --review-model")
     live_review = args.review_check and not args.offline

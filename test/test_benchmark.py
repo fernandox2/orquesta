@@ -666,7 +666,7 @@ class ReviewCheckTests(OrquestaTestCase):
         (case / "project" / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
         make_defect(case, "VALUE = 3\n")
         args = Namespace(runs=1, split="holdout", budget=60, max_cost_usd=cap, max_run_usd=1.0,
-                         results=folder / "results.json")
+                         results=folder / "results.json", review_full=False)
         output = io.StringIO()
         with patch.dict(os.environ, {**self.env, "CLAUDE_CODE_OAUTH_TOKEN": "secret-token"}, clear=True), \
                 contextlib.redirect_stdout(output):
@@ -682,6 +682,8 @@ class ReviewCheckTests(OrquestaTestCase):
         self.assertEqual((defect["variant"], defect["blocking"], defect["names_defect_file"]),
                          ("off-by-one", 1, True))
         self.assertEqual((defect["case"], defect["review_mode"], defect["usd"]), ("sample", "compact", 0.005))
+        self.assertEqual((solution["findings"], defect["findings"]),
+                         ([], [{"path": "value.py", "line": 1, "message": "Wrong value"}]))
         counts = {"solutions": 1, "false_alarms": 0, "defects": 1, "caught": 1, "named": 1,
                   "without_verdict": 0, "usd_per_review": 0.005}
         self.assertEqual(data["summary"], {"splits": {"holdout": counts}, "overall": counts})
