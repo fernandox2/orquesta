@@ -370,9 +370,9 @@ outside the tool result are not counted in the overhead.
 | Re-reading accumulated context | 51% |
 | Tasks that started above 200K tokens | 74% of tasks, 67% of director spend |
 | Independent reviews | 13%: 128 reviews in 113 tasks, 11 tasks with more than one |
-| Managed implementer runs | 4.9% |
+| Managed implementer runs, in the 48 delegated tasks measured | 4.9% |
 
-There were 48 delegated tasks. For each scenario, the table gives the cost of the implementers plus the director's Orquesta overhead. That cost is a share of the estimated cost of doing the same work in the director's session.
+48 of the 50 delegated tasks could be measured. For each scenario, the table gives the cost of the implementers plus the director's Orquesta overhead. That cost is a share of the estimated cost of doing the same work in the director's session.
 
 | Scenario | Delegation cost | Tasks that saved |
 |---|---|---|
@@ -388,7 +388,7 @@ The simulation compacted at task boundaries. Net of the compaction's own cost, i
 
 116 reviews have a recorded mode. Of those, 78 were full because the task was critical, and 21 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
 
-The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, most tasks started above 200K tokens, and there the estimate favors delegation. Together, the two results suggest that delegation pays only when the director's context is large.
+The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, 41 of the 48 measured delegated tasks were handed off with more than 200K tokens of context. For those 41 alone, delegation cost 31 to 78% (45% central). Together, the two results suggest that delegation pays only when the director's context is large.
 
 ## Claude Python experiment
 
