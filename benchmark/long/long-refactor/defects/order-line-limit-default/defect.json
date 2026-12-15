@@ -1,0 +1,4 @@
+{
+  "description": "The order line limit is read from the default settings instead of the app's.",
+  "files": ["inventory/orders.py"]
+}

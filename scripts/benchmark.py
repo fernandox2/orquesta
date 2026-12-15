@@ -81,18 +81,46 @@ def judge(case, project, env, timeout):
         return {"status": status, "exit_code": code, "seconds": round(time.monotonic() - start, 3)}
 
 
-def validate_solution(case, env, timeout):
+def overlay(source, project, ignore=None):
+    # copy2 keeps the source's mtime, and git's stat cache can then miss an edit of the same size.
+    shutil.copytree(source, project, dirs_exist_ok=True, ignore=ignore, copy_function=shutil.copy)
+
+
+def overlay_defect(defect, project):
+    overlay(defect, project, shutil.ignore_patterns("defect.json", "__pycache__"))
+
+
+def defect_files(defect):
+    manifest = json.loads((defect / "defect.json").read_text(encoding="utf-8"))
+    description, files = manifest.get("description"), manifest.get("files")
+    overlaid = sorted(path.relative_to(defect).as_posix() for path in defect.rglob("*")
+                      if path.is_file() and path.name != "defect.json" and "__pycache__" not in path.parts)
+    if (not isinstance(description, str) or not description.strip() or not overlaid
+            or not isinstance(files, list) or sorted(map(str, files)) != overlaid):
+        raise RuntimeError(f"{defect}: defect.json needs a description and exactly the files the defect changes")
+    return overlaid
+
+
+def validate_solution(case, env, timeout, defect=None):
+    label = f"{case.name} defect {defect.name}" if defect else case.name
     with tempfile.TemporaryDirectory(prefix="orquesta-solution-") as folder:
         solved = Path(folder).resolve() / "project"
         shutil.copytree(project_dir(case), solved)
         shutil.copytree(case / "solution", solved, dirs_exist_ok=True)
+        if defect:
+            for name in defect_files(defect):
+                if (solved / name).is_file() and (solved / name).read_bytes() == (defect / name).read_bytes():
+                    raise RuntimeError(f"{label}: {name} does not differ from the solution")
+            overlay_defect(defect, solved)
         status = judge(case, solved, env, timeout)["status"]
-        if status != "pass":
-            raise RuntimeError(f"{case.name}: expected the grader to accept the solution, got {status}")
+        if status != ("fail" if defect else "pass"):
+            expected = "reject the defect" if defect else "accept the solution"
+            raise RuntimeError(f"{label}: expected the grader to {expected}, got {status}")
         for check in json.loads((solved / ".orquesta.json").read_text(encoding="utf-8"))["checks"]:
             code, output, _ = run_check(solved, check, time.monotonic() + timeout)
             if code != 0:
-                raise RuntimeError(f"{case.name}: check {check['id']} fails on the solution: {output}")
+                variant = "defect" if defect else "solution"
+                raise RuntimeError(f"{label}: check {check['id']} fails on the {variant}: {output}")
 
 
 def attempts_for(launcher, project, env, task_id):
@@ -474,6 +502,8 @@ def run_case(args, case, iteration, collection, campaign=None):
         if args.offline:
             if (case / "solution").is_dir():
                 validate_solution(case, env, args.budget)
+                for defect in case_dirs(case / "defects").values():
+                    validate_solution(case, env, args.budget, defect)
             print(f"{case.name}: reproducible base {expected_base} rejected by the grader")
             return None
         trial = {
@@ -518,8 +548,137 @@ def run_campaign(args, selected, fixtures, collection, data):
             print(f"{spent}. Stopped: {campaign['stop']}" if campaign["stop"] else spent, flush=True)
 
 
+def launch(launcher, project, env, *argv, stdin=""):
+    code, stdout, stderr = process_output([str(launcher), *argv], project, stdin, 60, env)
+    if code:
+        raise RuntimeError(f"orquesta {argv[0]} failed: {stdout}{stderr}")
+    return stdout
+
+
+def review_variant(args, case, defect, collection):
+    task = json.loads((case / "task.json").read_text(encoding="utf-8"))
+    budget = task.get("budget_seconds", args.budget)
+    launcher = ROOT / "plugin" / "bin" / "orquesta"
+    variant = defect.name if defect else "solution"
+    with tempfile.TemporaryDirectory(prefix="orquesta-review-") as folder:
+        root = Path(folder).resolve()
+        project = root / "project"
+        env = {
+            **os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+        }
+        init_project(case, project, env)
+        overlay(case / "solution", project)
+        if defect:
+            overlay_defect(defect, project)
+        config_dir, home, tmp = root / "config", root / "home", root / "tmp"
+        for path in (config_dir, home, tmp):
+            path.mkdir()
+        review_env = e2e_env(env, config_dir, root / "measurements", home, tmp)
+        if shutil.which("claude", path=env.get("PATH")) and not shutil.which("claude", path=review_env["PATH"]):
+            raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
+        launch(launcher, project, review_env, "track", "prompt",
+               stdin=json.dumps({"session_id": str(uuid.uuid4()), "cwd": str(project)}))
+        task_id = json.loads(launch(launcher, project, review_env, "metrics", "report", "--json"))["tasks"][0]["id"]
+        launch(launcher, project, review_env, "route", "--task", task_id, "--kind", "logic")
+        start = time.monotonic()
+        exit_code, stdout, stderr = process_output(
+            [str(launcher), "review", "--task", task_id, "--brief", "-"], project,
+            task.get("prompt", task["brief"]), budget + 15, review_env,
+        )
+        seconds = round(time.monotonic() - start, 3)
+        try:
+            receipt = json.loads((project / ".git" / "orquesta" / "review.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            receipt = {}
+            print(f"{case.name} {variant}: no review verdict (exit {exit_code}) {stdout}{stderr}".rstrip(),
+                  file=sys.stderr)
+        attempts, managed = managed_usage(launcher, project, review_env)
+        blocking = receipt.get("blocking")
+        names_defect_file = None
+        if defect and blocking is not None:
+            names_defect_file = any(item.get("path") in defect_files(defect) for item in blocking)
+        record = {
+            "trial": str(uuid.uuid4()), "case": case.name, "split": args.split, "variant": variant,
+            "review_mode": receipt.get("mode"), "review_reason": receipt.get("reason"),
+            "blocking": None if blocking is None else len(blocking), "names_defect_file": names_defect_file,
+            "usd": managed["usd"], "seconds": seconds, **collection,
+        }
+        return record, provider_error({}, attempts)
+
+
+def review_counts(reviews):
+    judged = [review for review in reviews if review["blocking"] is not None]
+    solutions = [review for review in judged if review["variant"] == "solution"]
+    defects = [review for review in judged if review["variant"] != "solution"]
+    costs = [review["usd"] for review in judged if review["usd"] is not None]
+    return {
+        "solutions": len(solutions), "false_alarms": sum(review["blocking"] > 0 for review in solutions),
+        "defects": len(defects), "caught": sum(review["blocking"] > 0 for review in defects),
+        "named": sum(bool(review["names_defect_file"]) for review in defects),
+        "without_verdict": len(reviews) - len(judged),
+        "usd_per_review": round(sum(costs) / len(costs), 6) if costs else None,
+    }
+
+
+def review_summary(reviews):
+    splits = sorted({review["split"] for review in reviews})
+    return {
+        "splits": {split: review_counts([item for item in reviews if item["split"] == split]) for split in splits},
+        "overall": review_counts(reviews),
+    }
+
+
+def print_review_summary(summary):
+    for label, counts in (*summary["splits"].items(), ("overall", summary["overall"])):
+        usd = "unknown" if counts["usd_per_review"] is None else f"{counts['usd_per_review']:.4f}"
+        print(f"{label}: {counts['false_alarms']}/{counts['solutions']} false alarms · "
+              f"recall {counts['caught']}/{counts['defects']}, {counts['named']}/{counts['defects']} "
+              f"naming a defect file · {usd} USD per review · {counts['without_verdict']} without a verdict")
+
+
+def run_review_check(args, selected, fixtures, collection, data):
+    plan = [(fixtures[name], defect) for _ in range(args.runs) for name in selected
+            for defect in (None, *case_dirs(fixtures[name] / "defects").values())]
+    spent = largest = 0.0
+    stop = None
+    unknown = finished = False
+    try:
+        for case, defect in plan:
+            reserve = args.max_run_usd + largest
+            if round(spent + reserve, 6) > args.max_cost_usd:
+                stop = (f"the next review reserves {reserve:g} USD, "
+                        f"which would pass the campaign cap of {args.max_cost_usd:g} USD")
+                break
+            record, error = review_variant(args, case, defect, collection)
+            label = f"{case.name} {record['variant']}"
+            if record["usd"] is None:
+                stop = f"unknown cost in {label}, so the cap cannot be enforced"
+                unknown = True
+            else:
+                spent += record["usd"]
+                largest = max(largest, record["usd"])
+            if error:
+                stop = f"{label}: {error}; the review was not recorded"
+                break
+            data["reviews"].append(record)
+            data["summary"] = review_summary(data["reviews"])
+            write_json(args.results, data)
+            found = "no verdict" if record["blocking"] is None else f"{record['blocking']} blocking"
+            print(f"{label} · {record['review_mode'] or 'no review'} · {found} · {record['seconds']:.2f}s", flush=True)
+            if stop:
+                break
+        finished = True
+    finally:
+        if data.get("summary"):
+            print_review_summary(data["summary"])
+        lower = unknown or not finished
+        total = f"{'At least ' if lower else ''}{spent:.2f} USD spent"
+        print(f"{total}. Stopped: {stop}" if stop else total, flush=True)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Run matched Orquesta benchmark cases.")
+    parser =argparse.ArgumentParser(description="Run matched Orquesta benchmark cases.")
     cases = {path.name: path for path in sorted(CASES.iterdir()) if path.is_dir()}
     reserved = {path.name: path for path in sorted(HOLDOUT.glob("*")) if path.is_dir()}
     long_cases = case_dirs(LONG)
@@ -536,20 +695,29 @@ def main():
     parser.add_argument("--review-model", help="exact Claude model ID for the two independent reviews")
     parser.add_argument("--e2e", action="store_true", help="compare Claude Code with and without the plugin")
     parser.add_argument("--director-model", default="opus")
-    parser.add_argument("--max-cost-usd", type=float, help="campaign cap, required for live --e2e runs")
-    parser.add_argument("--max-run-usd", type=float, default=5.0, help="director cap per arm")
+    parser.add_argument("--review-check", action="store_true",
+                        help="review each solution and seeded defect with the bundled orquesta review")
+    parser.add_argument("--max-cost-usd", type=float,
+                        help="campaign cap, required for live --e2e and --review-check runs")
+    parser.add_argument("--max-run-usd", type=float, default=5.0,
+                        help="director cap per arm, or the amount reserved for each review")
     parser.add_argument("--save-patches", action="store_true", help="include benchmark patches in the results")
     parser.add_argument("--traces", type=lambda p: Path(p).resolve(),
                         help="keep each live --e2e arm's transcripts in this directory")
     parser.add_argument("--offline", action="store_true", help="validate fixture setup without any model calls")
     args = parser.parse_args()
     if args.budget is None:
-        args.budget = 900 if args.e2e else 180
+        args.budget = 900 if args.e2e or args.review_check else 180
+    if args.review_check and (args.e2e or args.variant or args.implement_model or args.review_model or args.launcher):
+        parser.error("--review-check does not accept --e2e, --launcher, --variant, --implement-model or --review-model")
+    live_review = args.review_check and not args.offline
     if args.e2e:
         if args.variant or args.implement_model or args.review_model:
             parser.error("--e2e does not accept --variant, --implement-model or --review-model")
         args.launcher = args.launcher or ROOT / "plugin" / "bin" / "orquesta"
-    if not args.offline and (args.launcher is None or args.results is None):
+    if live_review and args.results is None:
+        parser.error("--results is required for --review-check")
+    if not args.offline and not live_review and (args.launcher is None or args.results is None):
         parser.error("--launcher and --results are required for model trials")
     if not 1 <= args.budget <= 3600 or args.runs <= 0:
         parser.error("expected a budget from 1 to 3600 seconds and at least one run")
@@ -563,11 +731,15 @@ def main():
     live_e2e = args.e2e and not args.offline
     if args.traces and not live_e2e:
         parser.error("--traces requires a live --e2e run")
-    if live_e2e:
+    if live_review and any(not (fixtures[name] / "solution").is_dir() for name in selected):
+        parser.error("--review-check needs cases with a solution; use --split holdout or --split long")
+    if live_e2e or live_review:
+        flag = "--e2e" if live_e2e else "--review-check"
         if IS_WINDOWS:
-            parser.error("live --e2e runs are not supported on Windows: configure would change your user PATH")
+            reason = ": configure would change your user PATH" if live_e2e else ""
+            parser.error(f"live {flag} runs are not supported on Windows{reason}")
         if any(not number(value) or value <= 0 for value in (args.max_cost_usd, args.max_run_usd)):
-            parser.error("live --e2e runs need a positive --max-cost-usd and --max-run-usd")
+            parser.error(f"live {flag} runs need a positive --max-cost-usd and --max-run-usd")
         if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
             parser.error("run `claude setup-token` and export CLAUDE_CODE_OAUTH_TOKEN")
     collection = {}
@@ -582,7 +754,7 @@ def main():
             parser.error("variants require exact Sonnet and Opus IDs via --implement-model and --review-model")
     elif args.implement_model or args.review_model:
         parser.error("per-role model IDs require a variant")
-    if live_e2e or args.variant and not args.offline:
+    if live_e2e or live_review or args.variant and not args.offline:
         changed = git(os.environ, ROOT, "status", "--porcelain",
                       "--", "plugin", "scripts/benchmark.py", "benchmark/cases", "benchmark/holdout",
                       "benchmark/long")
@@ -594,15 +766,16 @@ def main():
         }
         if live_e2e:
             collection.update(mode="e2e", director_model=args.director_model)
-        else:
+        elif not live_review:
             collection["settings"] = {"implement": {"model": args.implement_model, "effort": "medium"},
                                       "review": {"model": args.review_model, "effort": "high"}}
-    data = {"version": 1, "pairs": []}
+    records = "reviews" if live_review else "pairs"
+    data = {"version": 1, records: []}
     if args.results and args.results.exists():
         data = json.loads(args.results.read_text(encoding="utf-8"))
-        if data.get("version") != 1 or not isinstance(data.get("pairs"), list):
+        if data.get("version") != 1 or not isinstance(data.get(records), list):
             parser.error("existing results use an unknown format")
-    run_campaign(args, selected, fixtures, collection, data)
+    (run_review_check if live_review else run_campaign)(args, selected, fixtures, collection, data)
 
 
 if __name__ == "__main__":

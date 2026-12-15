@@ -279,6 +279,54 @@ much less context per task than this one did. With one run per case, the result
 shows a direction, not an estimate. Two pairs ran with Claude Code alone first.
 [Results](results/claude-e2e-long-pilot-rc8.json)
 
+## Review check
+
+The review check measures whether the independent review's blocking findings
+are right, on changes whose correctness is known. For each selected case it
+builds the repository at its base, applies the reference solution, routes a new
+task with `--kind logic` and runs the bundled `orquesta review` on it with the
+case prompt as the brief. It then repeats this for each seeded defect.
+
+A defect lives in `defects/<name>/`, laid out like `solution/`, and its files
+are copied over the solution. `defects/<name>/defect.json` holds a one-sentence
+`description` and the `files` the defect changes. Write a plausible mistake an
+implementer could make, a few lines long. The project's checks must pass on it,
+or the review stops before any model call, and the case's hidden grader must
+reject it. `--offline` enforces both, and that the grader accepts the solution
+and rejects the base. Long cases are validated with `--offline --split long`.
+
+```sh
+python3 scripts/benchmark.py --offline
+python3 scripts/benchmark.py --offline --split long
+claude setup-token
+export CLAUDE_CODE_OAUTH_TOKEN=<token>
+python3 scripts/benchmark.py --review-check --split long \
+  --max-cost-usd 5 --max-run-usd 1 --results review-check.json
+```
+
+Only holdout and long cases have solutions. A holdout case without defects
+measures false alarms only. Each review gets a temporary HOME,
+`CLAUDE_CONFIG_DIR` and `ORQUESTA_DATA`. The campaign reserves `--max-run-usd`
+plus the largest review cost so far before each review, and stops when that
+would pass `--max-cost-usd`. `--max-run-usd` does not interrupt a review that
+costs more. Live runs are not supported on Windows.
+
+The results file lists each review with its case, variant (`solution` or the
+defect's name), review mode and reason, number of blocking findings, whether one
+of them names a file the defect changes, `api_usd` and duration. Its `summary`
+reports, by split and overall:
+
+- false alarms: solutions with at least one blocking finding;
+- recall: defects with at least one blocking finding, and defects with one that
+  names a defect file;
+- cost per review.
+
+Reviews without a verdict are counted apart and left out of those figures. A
+finding on a defect counts even if it describes another problem, and a finding
+on a reference solution counts as a false alarm even if it is arguably right, so
+read the findings before drawing conclusions. These are small samples: they show
+a direction, not a rate. They never count toward the release check.
+
 ## Field study
 
 `scripts/field_study.py` is an internal measurement of Orquesta on your own

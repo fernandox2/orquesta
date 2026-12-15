@@ -2,6 +2,11 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.10 · 2026-12-15
+
+- **Review check.** `scripts/benchmark.py --review-check` runs `orquesta review` on each case's reference solution and on its seeded defects, and reports false alarms, recall and cost per review. [Review check](benchmark/README.md#review-check)
+- **Seeded defects.** The three long cases have two defects each and three holdout cases have one. `--offline` requires the grader to reject every defect and the project's checks to pass on it.
+
 ## 3.1.0-rc.9 · 2026-12-14
 
 - **Equivalent bases.** `orquesta review` and `orquesta verify` no longer discard a passing result when `--base` names another commit with the same tree as the routed base. A base with a different tree is now refused before any check or model runs. The publication error names what changed: base, HEAD, change or required gates.

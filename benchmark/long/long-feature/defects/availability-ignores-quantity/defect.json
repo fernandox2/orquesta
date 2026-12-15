@@ -1,0 +1,4 @@
+{
+  "description": "A bundle's availability ignores how many units of each component it takes.",
+  "files": ["inventory/catalog.py"]
+}

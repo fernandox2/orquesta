@@ -1,0 +1,4 @@
+{
+  "description": "A negative number of parts panics instead of returning nil.",
+  "files": ["split.go"]
+}

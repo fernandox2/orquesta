@@ -288,6 +288,7 @@ The `reviews` section groups review attempts by mode (compact, full, and full
 after a compact fallback) with their tokens and reasons.
 Each review attempt in `tasks` carries `blocking`, its count of blocking
 findings. It is null without a parsed verdict.
+The [review check](benchmark/README.md#review-check) measures whether those findings are right on changes with known correctness.
 
 The prompt hook opens a task for every prompt. The `workflow` totals count
 only tasks with a route; the others go to the `prompts` section as answers,
