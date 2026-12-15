@@ -111,7 +111,10 @@ def print_report(report, source=None):
         details = entry.get("detail") or ", ".join(entry.get("paths", []))
         state = "cached" if entry.get("cached") else entry["status"]
         print(f"  {entry['id']} {state}" + (f" · {details}" if details else ""))
-    comparison = (report.get("review") or {}).get("comparison")
+    review = report.get("review") or {}
+    if review.get("required") is False:
+        print(f"Independent review not required: {review['reason'].replace(': ', ' (')})")
+    comparison = review.get("comparison")
     if comparison:
         from orquesta_review_evidence import summary
         print(summary(comparison))
@@ -221,6 +224,11 @@ def verify_command(args, root, base, data, attached, source):
     with operation(args.task, data):
         current = policy.snapshot(root, base, data)
         risk = risk_for(args, attached, current, data)
+        if attached and not attached["route"]:
+            repo = workflow.identity(root)
+            chosen = parser_for("route").parse_args(["--kind", risk])
+            decision = router.session_route(decision_for(chosen, root, repo, base, data, attached))
+            ledger.decide_task(args.task, provider.NAME, repo, root, decision["kind"], decision)
         report = workflow.verify(root, data, current, risk, args.review_receipt, cache=checks_cache_enabled(args),
                                  task=args.task)
         if attached:
@@ -300,6 +308,7 @@ def review_held(args, root, repo, base, data, attached, held):
             finished = not args.task
             if proof["status"] != "pass":
                 raise policy.WorkflowError(proof["checks"][-1]["detail"])
+            ledger.clear_findings(workflow.identity(root), root)
         status = "answered"
         if args.json:
             print_json(receipt)
@@ -331,7 +340,8 @@ def run_held(args, root, repo, base, data, attached, held):
         raise policy.WorkflowError("A direct baseline uses a standalone implementation")
     brief = workflow.brief_from(args.brief)
     stored = attached["route"] if attached else None
-    if stored and not args.model and not args.current_model and not args.base and not getattr(args, "visual", False):
+    if (stored and stored["selected"].get("variant") != router.SESSION_VARIANT and not args.model
+            and not args.current_model and not args.base and not getattr(args, "visual", False)):
         if requested_kind(args) != stored["kind"] or len(args.explore) != stored["selected"]["explorations"]:
             raise policy.WorkflowError("Run must match the recorded kind and exploration count")
         decision = stored
@@ -360,7 +370,7 @@ def run_held(args, root, repo, base, data, attached, held):
         if status == "accepted":
             status = "unverified"
             publish_receipt = (partial(workflow.write_review, root, report["review"], None, args.incremental_review)
-                               if "review" in report else None)
+                               if "session" in report.get("review", {}) else None)
             if args.task:
                 report = ledger.record_check(task, provider.NAME, report, on_pass=publish_receipt)
             else:
@@ -368,15 +378,19 @@ def run_held(args, root, repo, base, data, attached, held):
                 finished = True
             if report["status"] == "pass":
                 status = "accepted"
+                if publish_receipt:
+                    ledger.clear_findings(workflow.identity(root), root)
+        changes = policy.change_summary(root, report) if report is not None else None
         if args.json:
             print_json({"task": task, "status": status, "route": decision, "result": response, "verification": report,
-                        **location})
+                        **({"changes": changes} if changes else {}), **location})
         else:
             print(response)
             if worktree:
                 print(f"Worktree: {worktree}")
             if report is not None:
                 print_report(report)
+                print("\n".join(policy.change_lines(changes)))
             print(f"Task {task} · {status}")
         return 0 if status in ("accepted", "answered") else 1
     except policy.WorkflowError as error:
@@ -517,7 +531,14 @@ def track(event):
         launcher = bin_dir / ("orquesta.cmd" if os.name == "nt" else "orquesta")
         print_json({"hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": f"Use the Orquesta task skill for repository changes. Its launcher is {launcher}.",
+            "additionalContext": (
+                "Make a small repository change within the repository's review threshold (2 files and 30 changed "
+                "lines by default), not critical, directly, in a linked worktree if the repository has a remote, "
+                "then run `orquesta verify --task <id> --risk <mechanical|logic>`. If it reports the independent "
+                "review pending, run `orquesta review --task <id> --brief -` with the request, then verify again. "
+                "Use the Orquesta task skill before editing larger or critical changes. "
+                f"The Orquesta launcher is {launcher}."
+            ),
         }})
         return 0
     session = payload.get("session_id")

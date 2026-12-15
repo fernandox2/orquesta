@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from support import OrquestaTestCase, ROOT, write_file
+from support import OrquestaTestCase, ROOT, remove_tree, write_file
 
 import orquesta_ledger as ledger
 import orquesta_route as router
@@ -124,7 +124,7 @@ class WorkflowTests(OrquestaTestCase):
         self.env["ORQUESTA_PYTHON"] = sys.executable
         self.env["CLAUDE_CONFIG_DIR"] = str(Path(self.home) / ".claude")
         self.env["CODEX_HOME"] = str(Path(self.home) / ".codex")
-        self.policy = {"version": 1, "checks": [{
+        self.policy = {"version": 1, "review_threshold": {"files": 0, "lines": 0}, "checks": [{
             "id": "unit", "paths": ["**"], "command": ["python", "-c", "import code; assert code.ANSWER == 42"],
         }]}
         write_file(self.root / ".gitignore", "__pycache__/\n")
@@ -1560,6 +1560,233 @@ class WorkflowTests(OrquestaTestCase):
         write_file(self.root / "code.py", "ANSWER = 43\n")
         report = self.payload("verify", "--json", status=1)
         self.assertEqual(next(item for item in report["checks"] if item["id"] == "cpu")["status"], "fail")
+
+    def default_threshold(self, **limits):
+        del self.policy["review_threshold"]
+        if limits:
+            self.policy["review_threshold"] = limits
+        self.commit_policy()
+
+    def review_row(self, report):
+        return [item["status"] for item in report["checks"] if item["id"] == "independent-review"]
+
+    def test_small_logic_change_verifies_without_review_up_to_both_limits(self):
+        self.passing_check()
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        write_file(self.root / "new.py", "A = 1\n" * 28)
+        report = self.payload("verify", "--risk", "logic", "--json")
+        self.assertEqual((report["status"], self.review_row(report)), ("pass", []))
+        self.assertEqual(report["review"], {"required": False, "reason": "small change: 2 files, 30 lines"})
+        self.assertIn("Independent review not required: small change (2 files, 30 lines)",
+                      self.call("verify", "--risk", "logic").stdout)
+
+        for name, files in (("lines", {"new.py": "A = 1\n" * 29}),
+                            ("files", {"new.py": "A = 1\n", "third.py": "B = 1\n"}),
+                            ("binary", {"new.py": "\0"})):
+            with self.subTest(over=name):
+                for path, content in files.items():
+                    write_file(self.root / path, content)
+                report = self.payload("verify", "--risk", "logic", "--json", status=1)
+                self.assertEqual(self.review_row(report), ["pending"])
+                self.assertNotIn("review", report)
+                (self.root / "third.py").unlink(missing_ok=True)
+
+    def test_critical_and_zero_threshold_always_require_review(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "critical", "--json", status=1)), ["pending"])
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+        self.policy["review_threshold"] = {"files": 0, "lines": 0}
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "logic", "--json", status=1)), ["pending"])
+
+    def test_blocking_review_of_a_small_change_still_blocks(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        receipt = str(Path(self.tmp) / "clean-receipt")
+        task, _ = self.prompt_task("small")
+        self.call("review", "--task", task, "--output", receipt, "--brief", "-", input="Set the answer")
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json")), ["pass"])
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json", status=1)), ["fail"])
+        stale = self.payload("verify", "--task", task, "--review-receipt", receipt, "--json", status=1)
+        self.assertEqual(self.review_row(stale), ["pending"])
+
+    def test_invalid_review_threshold_is_rejected(self):
+        import orquesta_policy as policy
+        for value in (1, None, {"files": -1}, {"lines": 1.5}, {"files": True}, {"other": 1}):
+            with self.subTest(value=value), self.assertRaisesRegex(WorkflowError, "review_threshold"):
+                policy.validate_policy({"version": 1, "review_threshold": value})
+
+    def test_run_skips_the_managed_review_only_for_a_small_change(self):
+        self.default_threshold()
+        result = self.payload("run", "--json", input="Fix it")
+        report = result["verification"]
+        self.assertEqual((result["status"], report["review"]["required"]), ("accepted", False))
+        self.assertEqual(len(self.fake_calls("claude")), 1)
+        self.assertFalse((self.root / ".git" / "orquesta" / "review.json").exists())
+        self.assertEqual(result["changes"], {
+            "files": [{"path": "code.py", "insertions": 1, "deletions": 1}], "insertions": 1, "deletions": 1,
+        })
+
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        write_file(self.root / "extra.py", "A = 1\n" * 40)
+        output = self.call("run", input="Fix it").stdout.replace("\r\n", "\n")
+        self.assertEqual(len(self.fake_calls("claude")), 3)
+        self.assertIn(" code.py | 2 +-\n extra.py | 40 " + "+" * 20 + "\n"
+                      " 2 files changed, 41 insertions(+), 1 deletion(-)\n", output)
+
+    def test_findings_require_a_review_of_the_task_whatever_its_size(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("findings")
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        report = self.payload("verify", "--task", task, "--risk", "logic", "--json", status=1)
+        self.assertEqual(self.review_row(report), ["pending"])
+        self.assertNotIn("review", report)
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer")
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json")), ["pass"])
+        write_file(self.root / "code.py", "ANSWER = 42\nOTHER = 1\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--task", task, "--json", status=1)), ["pending"])
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+
+    def blocked_review(self, task):
+        self.call("review", "--task", task, "--brief", "-", input="Set the answer",
+                  env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+
+    def test_findings_require_a_review_of_later_tasks_in_the_same_worktree(self):
+        self.default_threshold()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        first, _ = self.prompt_task("blocked")
+        self.blocked_review(first)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        second, _ = self.prompt_task("fix")
+        for args in (("--task", second), ()):
+            with self.subTest(args=args):
+                report = self.payload("verify", *args, "--risk", "logic", "--json", status=1)
+                self.assertEqual(self.review_row(report), ["pending"])
+        self.assertIn("Independent review required: an earlier review in this worktree found blocking issues",
+                      self.call("verify", "--task", second, "--risk", "logic", status=1).stdout)
+
+        self.call("review", "--task", second, "--brief", "-", input="Set the answer")
+        write_file(self.root / "code.py", "ANSWER = 42\nOTHER = 1\n")
+        third, _ = self.prompt_task("after-pass")
+        self.assertEqual(self.payload("verify", "--task", third, "--risk", "logic", "--json")["status"], "pass")
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+
+        self.blocked_review(first)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "logic", "--json", status=1)), ["pending"])
+
+    def test_findings_stay_with_the_tree_where_the_review_blocked(self):
+        self.default_threshold()
+        other = Path(self.tmp) / "moved"
+        self.git("worktree", "add", "-q", str(other), cwd=self.root)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("blocked")
+        self.blocked_review(task)
+        moved = self.run_orquesta("route", "--task", task, "--kind", "logic", cwd=other)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        write_file(self.root / "code.py", "\nANSWER = 42\n")
+        self.assertEqual(self.review_row(self.payload("verify", "--risk", "logic", "--json", status=1)), ["pending"])
+
+    def test_findings_in_another_worktree_do_not_require_a_review(self):
+        self.default_threshold()
+        other = Path(self.tmp) / "other"
+        self.git("worktree", "add", "-q", str(other), cwd=self.root)
+        write_file(other / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("main")
+        result = self.run_orquesta("review", "--task", task, "--brief", "-", cwd=other, input="Set the answer",
+                                   env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.payload("verify", "--risk", "logic", "--json")["status"], "pass")
+        result = self.run_orquesta("verify", "--risk", "logic", "--json", cwd=other)
+        self.assertEqual(self.review_row(json.loads(result.stdout)), ["fail"])
+        write_file(other / "code.py", "\nANSWER = 42\n")
+        result = self.run_orquesta("verify", "--risk", "logic", "--json", cwd=other)
+        self.assertEqual(self.review_row(json.loads(result.stdout)), ["pending"])
+
+    def test_run_reviews_a_small_retry_of_a_blocked_change(self):
+        self.default_threshold()
+        large = write_file(Path(self.tmp) / "large.py", "ANSWER = 42\n" + "A = 1\n" * 40)
+        small = write_file(Path(self.tmp) / "small.py", "ANSWER = 42\n")
+        result = self.payload("run", "--retries", "1", "--json", input="Fix it", status=1, env_extra={
+            "ORQUESTA_TEST_REVIEW_BLOCK": "1", "ORQUESTA_TEST_FAIL_FIRST": "1",
+            "ORQUESTA_TEST_EDIT": str(self.root / "code.py"),
+            "ORQUESTA_TEST_BROKEN": str(large), "ORQUESTA_TEST_FIXED": str(small),
+        })
+        self.assertEqual(self.review_row(result["verification"]), ["fail"])
+        self.assertEqual(result["changes"]["insertions"], 1)
+        self.assertEqual(len(self.fake_calls("claude")), 4)
+
+    def test_submodules_and_binary_files_are_over_the_threshold(self):
+        import orquesta_policy as policy
+        root = self.root.resolve()
+        module = root / "sub"
+        module.mkdir()
+        self.git("init", "-q", cwd=module)
+
+        def advance(message):
+            self.git("commit", "-q", "--allow-empty", "-m", message, cwd=module)
+
+        def assert_over(path):
+            with self.patched_environ():
+                base = policy.base_commit(root, None)
+                changes = policy.change_summary(root, policy.snapshot(root, base, self.policy))
+                self.assertEqual([(row["path"], row["insertions"]) for row in changes["files"]], [(path, None)])
+                self.assertIsNone(policy.small_change(changes, {}))
+
+        def commit(message):
+            self.git("commit", "-qm", message, cwd=self.root)
+
+        advance("first")
+        self.git("add", "sub", cwd=self.root)
+        assert_over("sub")
+        commit("add submodule")
+        advance("second")
+        assert_over("sub")
+        self.git("add", "sub", cwd=self.root)
+        commit("change submodule")
+        self.git("rm", "-qf", "--cached", "sub", cwd=self.root)
+        remove_tree(module)
+        assert_over("sub")
+        commit("delete submodule")
+        (root / "data.bin").write_bytes(b"\0one")
+        self.git("add", "data.bin", cwd=self.root)
+        commit("add binary")
+        (root / "data.bin").write_bytes(b"\0two")
+        assert_over("data.bin")
+
+    def test_verify_records_the_route_of_an_unrouted_task_and_it_ends_accepted(self):
+        self.default_threshold()
+        task, hook = self.prompt_task("fast-path")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.assertEqual(self.payload("verify", "--task", task, "--risk", "logic", "--json")["status"], "pass")
+        self.call("track", "stop", input=hook)
+        row = self.report_task(task)
+        self.assertEqual((row["status"], row["kind"], row["route"]["kind"]), ("accepted", "logic", "logic"))
+        selected = row["route"]["selected"]
+        self.assertEqual((selected["strategy"], selected["implement"]["model"]), ("direct", None))
+        other, _ = self.prompt_task("routed-by-command")
+        routed = self.payload("route", "--task", other, "--kind", "logic", "--json")
+        self.assertEqual(routed["selected"]["strategy"], "delegate")
+        self.assertNotEqual(selected["signature"], routed["selected"]["signature"])
+
+    def test_run_after_a_session_route_plans_a_managed_implementer(self):
+        self.default_threshold()
+        task, _ = self.prompt_task("session-then-run")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        self.payload("verify", "--task", task, "--risk", "logic", "--json")
+        result = self.payload("run", "--task", task, "--json", input="Fix it")
+        self.assertEqual(result["route"]["selected"]["strategy"], "delegate")
+        self.assertIsNotNone(result["route"]["selected"]["implement"]["model"])
 
     def prompt_task(self, session, **extra):
         hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})

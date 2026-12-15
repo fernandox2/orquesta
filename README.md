@@ -7,7 +7,7 @@ uses Claude models. **Orquesta for Codex** uses Codex models. Both support local
 routing, worktree isolation, project checks, independent review, and usage measurement.
 
 Each plugin assigns a director, an implementer and a model for investigations.
-Logic and critical changes receive independent review from a new session.
+Critical changes, and logic changes above a small size, receive independent review from a new session.
 Orquesta measures coordination, verification, review, retries and failed attempts.
 
 ## Available versions
@@ -18,7 +18,7 @@ With 3.0 you can run related tests first during a retry and locate the CI job th
 
 ## Recent measurements
 
-**End-to-end comparison: pending.** From 3.1, a savings claim needs the end-to-end benchmark. It gives the same request to Claude Code with and without the plugin, and each arm's cost adds the director session to every managed run. A release qualifies only on 24 held-out cases in four strata, with no more escaped defects than Claude Code alone, acceptance within 5 points, lower USD cost, and no stratum more than 10% costlier. A pilot on four small public cases, one run each, found that the plugin cost 2.4 times as much as Claude Code alone, and 1.9 times after 3.1.0-rc.6 cut the director's turns, with every change accepted in both arms: on small changes its director still costs more than routing saves. [Protocol](benchmark/README.md#end-to-end-trials) · [Pilot](benchmark/README.md#pilot-on-calibration-cases)
+**End-to-end comparison: pending.** From 3.1, a savings claim needs the end-to-end benchmark. It gives the same request to Claude Code with and without the plugin, and each arm's cost adds the director session to every managed run. A release qualifies only on 24 held-out cases in four strata, with no more escaped defects than Claude Code alone, acceptance within 5 points, lower USD cost, and no stratum more than 10% costlier. A pilot on four small public cases, one run each, found that the plugin cost 2.4 times as much as Claude Code alone. After 3.1.0-rc.6 and rc.7 cut the director's turns and sent small changes straight to the current session, it cost 1.14 times, with every change accepted in both arms. [Protocol](benchmark/README.md#end-to-end-trials) · [Pilot](benchmark/README.md#pilot-on-calibration-cases)
 
 **Managed-run comparison (3.0.0).** Both arms ran inside Orquesta's harness with the task kind supplied, and the director session was not measured. On five held-out Python tasks, Claude Code 2.1.346 ran each task once per route at commit `82576c5`. The direct CLI used Opus 5.5. Orquesta used Sonnet 5.5 for implementation and Opus 5.5 for independent review.
 
@@ -112,7 +112,7 @@ Set `language` from `/config` in Claude Code or add `"language": "spanish"` to `
 
 ## Usage
 
-With routing on, make a request in any session. The director classifies it, chooses a route and effort, delegates, and creates the worktree when the request requires file changes.
+With routing on, make a request in any session. The director classifies it, chooses a route and effort, delegates, and creates the worktree when the request requires file changes. A small change, up to 2 files and 30 changed lines and not critical, is made directly in the current session and checked with `orquesta verify --task <id> --risk <mechanical|logic>`, which also records the task's route.
 
 | Command | What it does |
 |---|---|
@@ -177,14 +177,23 @@ directory instead, where every worktree shares it. Orquesta reads the base
 commit's policy, then the working tree's, then the local one, and
 `route --explain` and `verify` name the one they used. Each check declares its
 command as an argument array and scopes it to file patterns. Changes to source files need a
-matching check. Critical paths and changed behavior require independent review.
+matching check. Critical changes always require independent review, and
+mechanical ones never do. A logic change requires it when, against the base, it
+touches more than 2 files or more than 30 added plus removed lines, new files
+included; a binary file or a submodule always counts as over the limit. Change
+the limit with `"review_threshold": {"files": 2, "lines": 30}`; 0 and 0 reviews
+every logic change. A review that exists is still recorded and can block, and
+after a review of a task has had blocking findings, that task needs a passing
+independent review whatever its size. So does any later logic or critical
+verification in the same worktree or checkout, from any task, until a review
+passes there.
 Use `performance_paths` and `benchmarks` to measure performance-sensitive
 changes with the same command on the base and the proposed tree.
 
 | Command | Use |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Inspect the route, effort, quota and sample size. Use `--json` for automation. |
-| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review. From a guarded main checkout, it creates the task's linked worktree. |
+| `orquesta run --kind logic --brief -` | Implement a change from stdin, run its checks and obtain independent review when required. Its receipt summarizes the changed files. From a guarded main checkout, it creates the task's linked worktree. |
 | `orquesta review --brief -` | Run the change's checks, then obtain review evidence for it, using the original brief from stdin. Stops if a check fails. |
 | `orquesta verify --base <sha>` | Execute the relevant checks and validate the review for that content. |
 | `orquesta metrics report --json` | Export attempts, elapsed time, token usage, quota observations and outcomes. |

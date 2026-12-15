@@ -7,8 +7,8 @@ Claude. **Orquesta para Codex** usa modelos de Codex. Comparten el motor que
 elige cómo resolver una tarea y cómo verificar el cambio.
 
 Cada plugin asigna un director, un implementador y un modelo para las
-investigaciones. Los cambios de lógica y los críticos pasan por una revisión
-independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
+investigaciones. Los cambios críticos, y los de lógica que no son chicos, pasan
+por una revisión independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
 la revisión, los reintentos y los intentos que fallan.
 
 ## Versiones disponibles
@@ -19,7 +19,7 @@ La 3.0 permite probar primero los archivos relacionados durante un reintento y l
 
 ## Mediciones recientes
 
-**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo, y 1,9 veces desde que la 3.1.0-rc.6 recortó los turnos del director, con todos los cambios aceptados en ambos brazos: en cambios chicos, su director todavía cuesta más de lo que ahorra el enrutamiento. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases)
+**Comparación de punta a punta: pendiente.** Desde la 3.1, afirmar un ahorro exige el benchmark de punta a punta. Este le da el mismo pedido a Claude Code con y sin el plugin, y el costo de cada brazo suma la sesión del director a todas las ejecuciones administradas. Una versión califica solo con 24 casos reservados en cuatro estratos, sin más defectos escapados que Claude Code solo, con la aceptación a menos de 5 puntos, un costo menor en USD y ningún estrato más de un 10 % más caro. Un piloto con cuatro casos públicos pequeños, una corrida por caso, encontró que el plugin costó 2,4 veces lo que Claude Code solo. Desde que la 3.1.0-rc.6 y la rc.7 recortaron los turnos del director y mandaron los cambios chicos directo a la sesión actual, cuesta 1,14 veces, con todos los cambios aceptados en ambos brazos. [Protocolo](benchmark/README.md#end-to-end-trials) · [Piloto](benchmark/README.md#pilot-on-calibration-cases)
 
 **Comparación de ejecuciones administradas (3.0.0).** Los dos brazos corrieron dentro del arnés de Orquesta con el tipo de tarea dado, y no se midió la sesión del director. En cinco tareas Python reservadas, Claude Code 2.1.346 ejecutó una vez cada tarea por ruta en el commit `82576c5`. El CLI directo usó Opus 5.5. Orquesta delegó la implementación a Sonnet 5.5 y la revisión independiente a Opus 5.5.
 
@@ -112,7 +112,7 @@ Fija `language` desde `/config` en Claude Code o agrega `"language": "spanish"` 
 
 ## Uso
 
-Con el enrutamiento activo, en cualquier sesión basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos.
+Con el enrutamiento activo, en cualquier sesión basta con pedir. El director clasifica el pedido, elige la ruta y el esfuerzo, delega y crea el worktree cuando hay que cambiar archivos. Un cambio chico, de hasta 2 archivos y 30 líneas cambiadas y no crítico, lo hace la sesión actual directamente y lo comprueba con `orquesta verify --task <id> --risk <mechanical|logic>`, que además registra la ruta de la tarea.
 
 | Comando | Qué hace |
 |---|---|
@@ -177,14 +177,25 @@ compartida por todos sus worktrees. Orquesta lee la política del commit base,
 después la del árbol de trabajo y por último la local, y `route --explain` y
 `verify` indican cuál usaron. Declara los comandos de la política como
 listas de argumentos y acota sus rutas por componente. El código requiere un
-control aplicable. Los cambios de lógica también requieren una revisión
-independiente. En las rutas sensibles a rendimiento, mide la misma operación
-antes y después con el umbral de la política.
+control aplicable. Los cambios críticos siempre requieren una revisión
+independiente y los mecánicos nunca. Un cambio de lógica la requiere cuando,
+contra la base, toca más de 2 archivos o más de 30 líneas entre agregadas y
+quitadas, con los archivos nuevos incluidos; un archivo binario o un submódulo
+siempre cuentan como por encima del límite. El límite se cambia con
+`"review_threshold": {"files": 2, "lines": 30}`; con 0 y 0 se revisa todo cambio
+de lógica. Una revisión que ya existe se registra igual y puede bloquear, y
+después de que una revisión de una tarea tenga hallazgos bloqueantes, esa tarea
+necesita una revisión independiente aprobada sea cual sea su tamaño. Lo mismo
+vale para cualquier verificación posterior de lógica o crítica en el mismo
+worktree o checkout, de cualquier tarea, hasta que ahí se apruebe una revisión.
+En las
+rutas sensibles a rendimiento, mide la misma operación antes y después con el
+umbral de la política.
 
 | Comando | Uso |
 |---|---|
 | `orquesta route --kind mechanical --explain` | Muestra ruta, modelo, esfuerzo, cuota y tamaño de la muestra. `--json` permite automatizar. |
-| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión según el riesgo. Desde un checkout principal protegido, crea el worktree de la tarea. |
+| `orquesta run --kind logic --brief -` | Recibe el encargo por stdin, implementa, ejecuta controles y pide una revisión cuando corresponde. Su recibo resume los archivos cambiados. Desde un checkout principal protegido, crea el worktree de la tarea. |
 | `orquesta review --brief -` | Ejecuta los controles del cambio y lo revisa con su encargo original. Se detiene si un control falla. |
 | `orquesta verify --base <sha>` | Ejecuta los controles y valida la revisión para el contenido del cambio. |
 | `orquesta metrics report --json` | Exporta tokens, tiempo, resultados e intentos. |

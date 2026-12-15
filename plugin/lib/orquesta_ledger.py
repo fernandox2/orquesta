@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS blocked_reviews (
     languages TEXT NOT NULL, causes TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS blocked_reviews_time ON blocked_reviews (observed);
+CREATE TABLE IF NOT EXISTS review_blocks (
+    task TEXT NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, root TEXT NOT NULL,
+    blocked REAL NOT NULL, cleared REAL, PRIMARY KEY (task, repo, root)
+);
 CREATE TABLE IF NOT EXISTS checkout_claims (
     repo TEXT NOT NULL, root TEXT NOT NULL, provider TEXT NOT NULL, session TEXT NOT NULL,
     claimed REAL NOT NULL, PRIMARY KEY (repo, root)
@@ -246,6 +250,35 @@ def record_blocked_review(task, report):
     with connect() as db, db:
         db.execute("INSERT INTO blocked_reviews (task,observed,state,languages,causes) VALUES(?,?,?,?,?)",
                    (task, time.time(), report["status"], ",".join(languages) or "other", ",".join(sorted(causes))))
+
+
+def record_findings(task, repo, root):
+    with connect() as db, db:
+        db.execute(
+            """INSERT INTO review_blocks (task, repo, root, blocked, cleared) VALUES (?, ?, ?, ?, NULL)
+               ON CONFLICT (task, repo, root) DO UPDATE SET blocked=excluded.blocked, cleared=NULL""",
+            (task, repo, str(root), time.time()),
+        )
+
+
+def has_findings(task):
+    with connect() as db:
+        return db.execute("SELECT 1 FROM review_blocks WHERE task=?", (task,)).fetchone() is not None
+
+
+def has_open_findings(repo, root):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return False
+    with connect() as db:
+        return db.execute(
+            "SELECT 1 FROM review_blocks WHERE repo=? AND root=? AND cleared IS NULL", (repo, str(root)),
+        ).fetchone() is not None
+
+
+def clear_findings(repo, root):
+    with connect() as db, db:
+        db.execute("UPDATE review_blocks SET cleared=? WHERE repo=? AND root=? AND cleared IS NULL",
+                   (time.time(), repo, str(root)))
 
 
 def blocked_review_totals(provider, since):

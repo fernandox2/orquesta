@@ -427,12 +427,15 @@ def review_change(root, task, data, current, risk, chosen, brief, time_left, out
     evidence["review_generation"] = report["check_generations"].get(review_key)
     if evidence["blocking"]:
         policy.invalidate_generation(policy.checks_cache_file(root), review_key)
+        ledger.record_findings(task, identity(root), root)
     if reason:
         evidence["reason"] = reason
     if mode == "full-fallback":
         evidence["fallback_reason"] = reason
     if persist:
         write_review(root, evidence, output, incremental)
+        if not evidence["blocking"]:
+            ledger.clear_findings(identity(root), root)
     return evidence
 
 
@@ -452,7 +455,9 @@ def verify(root, data, current, risk, receipt=None, cache=False, task=None):
     if evidence.get("provider") != provider.NAME:
         evidence = None
     issuer = (evidence or {}).get("task")
-    report = policy.check_change(root, current, data, risk, evidence, cache=cache, review_task=task or issuer)
+    report = policy.check_change(root, current, data, risk, evidence, cache=cache, review_task=task or issuer,
+                                 had_findings=bool(task) and ledger.has_findings(task),
+                                 open_findings=ledger.has_open_findings(identity(root), root))
     if task and issuer and issuer != task and risk != "mechanical" and evidence.get("blocking") == []:
         # Reuse depends on both tasks. A later block on either must also revoke the saved proof.
         key = policy.review_generation_key(issuer, current["fingerprint"])
@@ -575,12 +580,15 @@ def execute(root, data, base, kind, decision, task, brief, questions, timeout, r
                 else:
                     report = policy.check_change(root, current, data, risk, deadline=deadline,
                                                  require_review=not baseline, cache=cache, failures=failures,
-                                                 force_checks=bool(fast_feedback), review_task=task, observe_tests=incremental_review)
+                                                 force_checks=bool(fast_feedback), review_task=task, observe_tests=incremental_review,
+                                                 had_findings=ledger.has_findings(task),
+                                                 open_findings=ledger.has_open_findings(identity(root), root))
                 if fast_feedback:
                     report["fast_feedback"] = list(feedback_history)
                 check_states = [item["status"] for item in report["checks"] if item["id"] != "independent-review"]
                 review = None
-                if not baseline and risk != "mechanical" and all(state == "pass" for state in check_states):
+                if (not baseline and risk != "mechanical" and "review" not in report
+                        and all(state == "pass" for state in check_states)):
                     if capacity(provider.quota()) == 0:
                         raise policy.WorkflowError("Quota reached the reserve limit before independent review")
                     reviewer = selected["review"] if risk == kind else None
