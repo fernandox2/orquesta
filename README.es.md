@@ -70,6 +70,8 @@ Desde la 3.1, Orquesta empieza solo midiendo. Sus hooks registran prompts, sesio
 
 Sin `--global`, el nivel vale solo para ese repo. Las cuentas configuradas con `orquesta configure` antes de la 3.1 siguen enrutando y bloqueando, y la primera sesión después de actualizar lo avisa.
 
+Para medir Orquesta contra Claude Code solo en tu propio trabajo, ejecuta `git config --global orquesta.trial true`. Cada sesión nueva de Claude se asigna al azar a enrutamiento activado o desactivado, y el plugin sigue midiendo ambas. `python3 scripts/field_study.py --trial --since <fecha de inicio>` compara el costo por prompt de las dos mitades. Para terminar la prueba, quita la clave.
+
 `/orquesta:configure` ofrece los cambios de cuenta que un plugin no puede hacer solo: la barra de estado con la cuota, el agente `Explore`, el modelo de los subagentes, los comandos de terminal y la compactación anticipada. Muestra una vista previa y aplica solo los que elijas. Si agregaste los comandos de terminal, abre una terminal nueva.
 
 La rama `estable` avanza cuando se promueve una versión. Para recibir sus actualizaciones, activa la actualización automática de `orquesta` en la pestaña Marketplaces de `/plugin`. [Historial de versiones](CHANGELOG.md)

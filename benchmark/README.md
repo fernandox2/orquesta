@@ -513,6 +513,15 @@ The simulation compacted at task boundaries. Net of the compaction's own cost, i
 
 The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, 41 of the 48 measured delegated tasks were handed off with more than 200K tokens of context. For those 41 alone, delegation cost 31 to 78% (45% central). Together, the two results suggest that delegation pays only when the director's context is large.
 
+### Field trial (pre-registered)
+
+This protocol is fixed before any result exists. `git config --global orquesta.trial true` assigns each new Claude session to routing on or off by a hash of its session id, and `python3 scripts/field_study.py --trial --since 2026-12-15` reports the comparison.
+
+- The maintainer's sessions are assigned at random from 2026-12-15 for at least 14 days.
+- Unit: director session. Metric: list-price USD per human prompt, director plus managed runs.
+- Decision: savings are claimed only if the upper bound of the 95% interval of the on/off ratio is below 1 with at least 30 sessions per arm. The interval is a cluster bootstrap over sessions. Results are published as ratios and shares, without amounts.
+- Before/after comparisons of compaction use mean context per request and the share of requests above 200K, because both arms compact at the same window.
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed

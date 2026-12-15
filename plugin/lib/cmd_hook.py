@@ -156,7 +156,7 @@ def session_start():
         # A failed 1.x upgrade has no launcher yet and would be recorded as a new account for good.
         if refreshed is not None or cuenta_lib.stable_launcher_installed(cuenta):
             new_level = intentar(cuenta_lib.record_account_level, cuenta)
-    route = intentar(cuenta_lib.route_enabled, directorio, cuenta)
+    route = intentar(cuenta_lib.route_enabled, directorio, cuenta, entrada.get("session_id"))
     notice = None if new_level == "default" and route else LEVEL_NOTICES.get(new_level)
     intentar(imprimir_reglas, route, migrated, provider_migration, notice)
     return 0
@@ -286,7 +286,8 @@ def pre_compact():
     facts = ""
     try:
         entrada = leer_entrada()
-        if not cuenta_lib.route_enabled(directorio_de_entrada(entrada), cuenta_lib.cuenta_actual()):
+        if not cuenta_lib.route_enabled(directorio_de_entrada(entrada), cuenta_lib.cuenta_actual(),
+                                        entrada.get("session_id")):
             return 0
         facts = task_facts(entrada.get("session_id"))
     except Exception:

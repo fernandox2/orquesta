@@ -2,6 +2,12 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.13 · 2026-12-15
+
+- **Session trial.** With `git config --global orquesta.trial true`, each new Claude session is assigned at random to routing on or off. It only turns routing off where it is on, and the plugin keeps measuring both halves.
+- **Field study periods.** `scripts/field_study.py` takes `--since` and `--until` to cover a period, and `--trial` to compare the cost per human prompt of the two halves with a 95% bootstrap interval and a verdict.
+- **Pre-registered field trial.** The protocol, metric and decision rule are published before any result. [Field trial](benchmark/README.md#field-trial-pre-registered)
+
 ## 3.1.0-rc.12 · 2026-12-15
 
 - **Capacity without a 5-hour window.** A fresh quota sample counts with the windows it reports. An account that reports only its 7-day window, always or right after a 5-hour reset, now gets two agent slots under the same thresholds instead of one, so parallel exploration can run and one task no longer blocks every other on that account.
