@@ -221,11 +221,17 @@ def record_account_level(cuenta):
     return level
 
 
-def route_enabled(directory, cuenta):
+def trial_arm(session):
+    return "on" if hashlib.sha256(session.encode("utf-8")).digest()[0] % 2 == 0 else "off"
+
+
+def route_enabled(directory, cuenta, session=None):
     configured = registro.config_value("orquesta.route", directory, args=("--type=bool",))
-    if configured:
-        return configured == "true"
-    return account_level(cuenta) == "legacy"
+    enabled = configured == "true" if configured else account_level(cuenta) == "legacy"
+    if (enabled and isinstance(session, str) and session
+            and registro.config_value("orquesta.trial", directory, args=("--type=bool",)) == "true"):
+        return trial_arm(session) == "on"
+    return enabled
 
 
 def repository_isolation(root):

@@ -1,17 +1,21 @@
 import argparse
 import json
+import math
 import os
+import random
 import re
 import statistics
 import subprocess
 import sys
 import time
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
+from orquesta_cuenta import trial_arm
 from orquesta_policy import number
 from orquesta_transcripciones import cuentas_claude, listar_conversaciones
 from orquesta_usage import token
@@ -31,6 +35,10 @@ SCENARIOS = (
 THRESHOLDS = (100_000, 150_000, 200_000)
 SUMMARY_TOKENS = 20_000
 COMPACTION_OUTPUT_TOKENS = 8_000
+LONG_CONTEXT = 200_000
+MIN_ARM_SESSIONS = 30
+RESAMPLES = 2000
+MANAGED_ROLES = ("implement", "retry", "review", "review-compact", "query")
 
 
 def usd(**tokens):
@@ -69,11 +77,29 @@ def read_events(path):
         return
 
 
+def event_time(event):
+    stamp = event.get("timestamp")
+    if number(stamp):
+        return stamp / 1000 if stamp > 1e11 else stamp
+    if not isinstance(stamp, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp)
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def parse(path):
     requests, calls = {}, defaultdict(lambda: {"count": 0, "chars": 0, "skill_chars": 0, "run_requests": []})
     pending, task, epoch, boundary = {}, None, 0, False
+    session, prompts = Path(path).stem, 0
     for event in read_events(path):
         kind = event.get("type")
+        if isinstance(event.get("sessionId"), str) and event["sessionId"]:
+            session = event["sessionId"]
+        if kind == "user" and as_dict(event.get("origin")).get("kind") == "human":
+            prompts += 1
         if kind == "attachment":
             attachment = as_dict(event.get("attachment"))
             if attachment.get("type") == "hook_additional_context":
@@ -97,7 +123,8 @@ def parse(path):
                     previous = requests[request]["values"]
                     requests[request]["values"] = {name: max(previous[name], values[name]) for name in values}
                 else:
-                    requests[request] = {"id": request, "task": task, "values": values, "model": model, "epoch": epoch}
+                    requests[request] = {"id": request, "task": task, "values": values, "model": model, "epoch": epoch,
+                                       "time": event_time(event)}
             for block in blocks(message.get("content")):
                 if block.get("type") != "tool_use":
                     continue
@@ -129,11 +156,11 @@ def parse(path):
             drops += 1
         record["epoch"] += drops
         previous = record["context"]
-    return list(requests.values()), calls
+    return list(requests.values()), calls, session, prompts
 
 
 def profile(path):
-    requests, _ = parse(path)
+    requests = parse(path)[0]
     if not requests:
         return None
     contexts = [request["context"] for request in requests]
@@ -301,20 +328,85 @@ def review_study(reviews):
     }
 
 
-def study(report, accounts):
-    ledger = ledger_tasks(report)
+def in_period(moment, since, until):
+    return number(moment) and (since is None or moment >= since) and (until is None or moment < until)
+
+
+def bootstrap(on, off):
+    rng = random.Random(0)
+    ratios = []
+    for _ in range(RESAMPLES):
+        sums = [(sum(row["usd"] for row in drawn), sum(row["prompts"] for row in drawn))
+                for drawn in (rng.choices(arm, k=len(arm)) for arm in (on, off))]
+        (on_usd, on_prompts), (off_usd, off_prompts) = sums
+        if on_prompts and off_prompts and off_usd:
+            ratios.append((on_usd / on_prompts) / (off_usd / off_prompts))
+    if not ratios:
+        return None
+    ratios.sort()
+    return [ratios[int(0.025 * len(ratios))], ratios[min(len(ratios) - 1, int(0.975 * len(ratios)))]]
+
+
+def trial_study(rows, matched, ledger):
+    claimed, arms = set(), {"on": [], "off": []}
+    for row in rows:
+        tasks = {request["task"] for request in row["requests"] if request["task"] in matched} - claimed
+        claimed |= tasks
+        arms[trial_arm(row["session"])].append({
+            "prompts": row["prompts"], "requests": row["requests"],
+            "director": sum(usd(**request["values"]) for request in row["requests"]),
+            "managed": sum(spent(with_role(ledger[task], *MANAGED_ROLES)) for task in tasks),
+        })
+    result = {}
+    for name, group in arms.items():
+        for row in group:
+            row["usd"] = row["director"] + row["managed"]
+        contexts = [request["context"] for row in group for request in row["requests"]]
+        prompts = sum(row["prompts"] for row in group)
+        total = sum(row["usd"] for row in group)
+        result[name] = {
+            "sessions": len(group), "human_prompts": prompts,
+            "director_usd": sum(row["director"] for row in group),
+            "managed_usd": sum(row["managed"] for row in group),
+            "usd_per_prompt": total / prompts if prompts else None,
+            "mean_context": statistics.mean(contexts) if contexts else 0,
+            "share_over_200k": sum(context > LONG_CONTEXT for context in contexts) / len(contexts) if contexts else 0,
+        }
+    on, off = result["on"], result["off"]
+    ratio = on["usd_per_prompt"] / off["usd_per_prompt"] if on["usd_per_prompt"] and off["usd_per_prompt"] else None
+    interval = bootstrap(arms["on"], arms["off"])
+    if min(on["sessions"], off["sessions"]) < MIN_ARM_SESSIONS:
+        verdict = "insufficient sample"
+    elif interval and interval[1] < 1:
+        verdict = "Orquesta saved"
+    elif interval and interval[0] > 1:
+        verdict = "Orquesta cost more"
+    else:
+        verdict = "inconclusive"
+    return {**result, "ratio": ratio, "interval": interval, "verdict": verdict}
+
+
+def study(report, accounts, since=None, until=None, trial=False):
+    ledger = {task: info for task, info in ledger_tasks(report).items()
+              if since is None and until is None or in_period(info["started"], since, until)}
     managed = {attempt["session"] for task in ledger.values() for attempt in task["attempts"]
                if attempt.get("role") != "session" and isinstance(attempt.get("session"), str)}
     started = [task["started"] for task in ledger.values() if number(task["started"])]
-    since = min(started, default=time.time()) - 86400
-    sessions, profiles, seen, origins = [], {}, set(), {}
+    listed_from = since if since is not None else min(started, default=time.time()) - 86400
+    sessions, profiles, seen, origins, rows = [], {}, set(), {}, []
     for account in accounts:
-        for path, role in listar_conversaciones(account, None, since):
+        for path, role in listar_conversaciones(account, None, listed_from):
             stem = Path(path).stem
             if stem in managed:
                 profiles[stem] = profile(path) or profiles.get(stem)
             elif role == "director":
-                requests, calls = parse(path)
+                requests, calls, session, prompts = parse(path)
+                if since is not None or until is not None:
+                    begun = next((request["time"] for request in requests), None)
+                    if begun is None:
+                        begun = os.path.getmtime(path)
+                    if not in_period(begun, since, until):
+                        continue
                 first = next((request for request in requests if "opus" in request["model"]), None)
                 if first:
                     _, tasks = origins.setdefault(first["id"], (first["context"], set()))
@@ -324,6 +416,7 @@ def study(report, accounts):
                 seen.update(request["id"] for request in requests)
                 if requests:
                     sessions.append((requests, calls))
+                    rows.append({"session": session, "prompts": prompts, "requests": requests})
     found = director_tasks(sessions, ledger)
     matched = {task: info for task, info in found.items() if info["opus"]}
     delegated = {task for task in matched if with_role(ledger[task], "implement", "retry")}
@@ -346,7 +439,7 @@ def study(report, accounts):
     measured = [item for item in (delegation(matched[task], ledger[task], profiles) for task in delegated) if item]
     reviews = [with_role(ledger[task], "review", "review-compact") for task in matched]
     starting = starting_context(origins.values(), sessions, matched, director_usd)
-    return {
+    result = {
         "coverage": {
             "ledger_tasks": len(ledger), "director_sessions": starting["sessions"], "matched_tasks": len(matched),
             "tasks_not_opus": len(found) - len(matched), "tasks_without_transcript": len(ledger) - len(found),
@@ -367,6 +460,9 @@ def study(report, accounts):
         "reviews": review_study(reviews),
         "compaction": [compaction(sessions, matched, threshold) for threshold in THRESHOLDS],
     }
+    if trial:
+        result["trial"] = trial_study(rows, matched, ledger)
+    return result
 
 
 def print_study(result):
@@ -421,24 +517,55 @@ def print_study(result):
               f"re-reads avoided US${row['reread_avoided_usd']:.2f} · net US${row['net_saving_usd']:+.2f}")
 
 
+def print_trial(trial):
+    print("\nSession trial (routing on vs off, assigned by session id):")
+    for name in ("on", "off"):
+        arm = trial[name]
+        per_prompt = f"US${arm['usd_per_prompt']:.4f}" if arm["usd_per_prompt"] is not None else "n/a"
+        print(f"  {name:3} sessions {arm['sessions']:4} · human prompts {arm['human_prompts']:5} · director "
+              f"US${arm['director_usd']:.2f} · managed US${arm['managed_usd']:.2f} · per prompt {per_prompt} · "
+              f"mean context {arm['mean_context'] / 1000:.0f}K · over 200K {arm['share_over_200k']:.0%}")
+    if trial["ratio"] is None or trial["interval"] is None:
+        print("  on/off ratio of USD per human prompt: n/a")
+    else:
+        low, high = trial["interval"]
+        print(f"  on/off ratio of USD per human prompt: {trial['ratio']:.2f} (95% interval {low:.2f} to {high:.2f})")
+    print(f"  Verdict: {trial['verdict']}")
+
+
+def instant(text):
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (ValueError, OverflowError, OSError):
+        raise argparse.ArgumentTypeError(f"expected an ISO 8601 date or date-time, got {text!r}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Measure Orquesta on your own usage. Runs locally.")
     parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--since", type=instant, help="start of the period (ISO 8601 date or local date-time)")
+    parser.add_argument("--until", type=instant, help="end of the period, exclusive")
+    parser.add_argument("--trial", action="store_true", help="compare sessions with routing on and off")
     parser.add_argument("--metrics", type=Path, help="read a saved `orquesta metrics report --json`")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.days <= 0:
         parser.error("--days expects a positive number")
+    if args.since is not None and args.until is not None and args.until <= args.since:
+        parser.error("--until must be after --since")
+    days = max(1, math.ceil((time.time() - args.since) / 86400) + 1) if args.since is not None else args.days
     try:
-        report = load_report(args.metrics, args.days)
+        report = load_report(args.metrics, days)
     except (OSError, ValueError, subprocess.SubprocessError):
         print("field_study: could not read the metrics report", file=sys.stderr)
         return 1
-    result = study(report, cuentas_claude())
+    result = study(report, cuentas_claude(), args.since, args.until, args.trial)
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:
         print_study(result)
+        if args.trial:
+            print_trial(result["trial"])
     return 0
 
 

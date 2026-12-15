@@ -6,7 +6,11 @@ import time
 import unittest
 from pathlib import Path
 
+from datetime import datetime
+
 from support import ROOT, OrquestaTestCase, write_file
+
+from orquesta_cuenta import trial_arm
 
 DIRECT = "11111111-1111-1111-1111-111111111111"
 DELEGATED = "22222222-2222-2222-2222-222222222222"
@@ -33,6 +37,23 @@ def request(identity, fresh=0, written=0, read=0, output=0, model="claude-opus-5
 
 def attempt(role, session, api_usd):
     return {"role": role, "session": session, "api_usd": api_usd}
+
+
+def sessions_in(arm, count):
+    found, index = [], 0
+    while len(found) < count:
+        if trial_arm(f"trial-{index}") == arm:
+            found.append(f"trial-{index}")
+        index += 1
+    return found
+
+
+def human(session):
+    return {"type": "user", "origin": {"kind": "human"}, "sessionId": session, "message": {"content": "SECRET"}}
+
+
+def tagged(session, events, timestamp=None):
+    return [{**event, "sessionId": session, **({"timestamp": timestamp} if timestamp else {})} for event in events]
 
 
 class FieldStudyTests(OrquestaTestCase):
@@ -202,6 +223,72 @@ class FieldStudyTests(OrquestaTestCase):
         self.assertIn("  50-100K ", output)
         self.assertNotIn("  <50K ", output)
         self.assertNotIn("  >=200K ", output)
+
+    def trial_sessions(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        on, off = sessions_in("on", 1)[0], sessions_in("off", 1)[0]
+        self.transcript("on-file", tagged(on, [
+            human(on), *prompt(DELEGATED)[1:], request("o1", read=100_000, output=1000),
+            human(on), request("o2", read=300_000),
+            {"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "done"}},
+        ]))
+        self.transcript("off-file", tagged(off, [human(off), request("f1", read=200_000, output=500)]))
+
+    def test_trial_groups_sessions_by_arm(self):
+        self.trial_sessions()
+        trial = json.loads(self.run_study("--json", "--trial"))["trial"]
+        on, off = trial["on"], trial["off"]
+        self.assertEqual((on["sessions"], on["human_prompts"], off["sessions"], off["human_prompts"]), (1, 2, 1, 1))
+        self.assert_usd(on["director_usd"], 0.10)
+        self.assert_usd(on["managed_usd"], 0.17)
+        self.assert_usd(off["managed_usd"], 0)
+        self.assert_usd(on["usd_per_prompt"], 0.135)
+        self.assert_usd(off["usd_per_prompt"], 0.05)
+        self.assert_usd(on["mean_context"], 200_000)
+        self.assert_usd(on["share_over_200k"], 0.5)
+        self.assert_usd(off["share_over_200k"], 0)
+        self.assert_usd(trial["ratio"], 2.7)
+        self.assert_usd(trial["interval"][0], 2.7)
+        self.assert_usd(trial["interval"][1], 2.7)
+        self.assertEqual(trial["verdict"], "insufficient sample")
+        output = self.run_study("--trial")
+        self.assertIn("on  sessions    1 · human prompts     2", output)
+        self.assertIn("ratio of USD per human prompt: 2.70 (95% interval 2.70 to 2.70)", output)
+        self.assertIn("Verdict: insufficient sample", output)
+        self.assertNotIn("trial", json.loads(self.run_study("--json")))
+
+    def test_trial_verdicts_need_thirty_sessions_per_arm(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        for on_read, off_read, verdict in (
+            (50_000, 200_000, "Orquesta saved"), (200_000, 50_000, "Orquesta cost more"),
+            (100_000, 100_000, "inconclusive"),
+        ):
+            for arm, read in (("on", on_read), ("off", off_read)):
+                for session in sessions_in(arm, 30):
+                    self.transcript(session, tagged(session, [human(session), request(session + "-r", read=read)]))
+            with self.subTest(verdict=verdict):
+                trial = json.loads(self.run_study("--json", "--trial"))["trial"]
+                self.assertEqual((trial["on"]["sessions"], trial["off"]["sessions"]), (30, 30))
+                self.assertEqual(trial["verdict"], verdict)
+
+    def test_period_keeps_only_tasks_and_sessions_inside_it(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        now = time.time()
+        self.transcript("inside", tagged("inside-id", [human("inside-id"), *prompt(DELEGATED)[1:],
+                                                         request("i1", read=100_000)], now - 1.5 * 86400))
+        self.transcript("before", tagged("before-id", [human("before-id"), request("b1", read=100_000)],
+                                         now - 3 * 86400))
+        self.transcript("after", tagged("after-id", [human("after-id"), request("a1", read=100_000)], now))
+        self.metrics.write_text(json.dumps({"tasks": [
+            {"id": DELEGATED, "started": now - 1.5 * 86400, "attempts": [attempt("implement", "implementer-session", 0.1)]},
+            {"id": DIRECT, "started": now - 3 * 86400, "attempts": [attempt("session", "x", None)]},
+        ]}), encoding="utf-8")
+        edges = [datetime.fromtimestamp(now - days * 86400).strftime("%Y-%m-%dT%H:%M") for days in (2, 1)]
+        result = json.loads(self.run_study("--json", "--trial", "--since", edges[0], "--until", edges[1]))
+        self.assertEqual(result["coverage"]["ledger_tasks"], 1)
+        self.assertEqual(result["trial"]["on"]["sessions"] + result["trial"]["off"]["sessions"], 1)
+        wide = json.loads(self.run_study("--json", "--trial", "--since", "2000-01-01"))
+        self.assertEqual(wide["trial"]["on"]["sessions"] + wide["trial"]["off"]["sessions"], 3)
 
     def test_tasks_without_any_transcript_and_an_unreadable_report(self):
         self.env["ORQUESTA_ACCOUNTS"] = str(Path(self.tmp) / "missing")

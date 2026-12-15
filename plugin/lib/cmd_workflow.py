@@ -574,7 +574,7 @@ def track(event):
         if provider.NAME == "claude":
             # The Codex package does not bundle orquesta_cuenta.
             from orquesta_cuenta import cuenta_actual, route_enabled
-            if not route_enabled(str(root), cuenta_actual()):
+            if not route_enabled(str(root), cuenta_actual(), session):
                 return 0
         context =f"Orquesta task ID for this turn: {task}. Use --task {task} for route and verification."
         model = payload.get("model")

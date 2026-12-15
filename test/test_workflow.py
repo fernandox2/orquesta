@@ -15,6 +15,7 @@ from support import OrquestaTestCase, ROOT, remove_tree, write_file
 import orquesta_ledger as ledger
 import orquesta_route as router
 from orquesta_benchmark import compare
+from orquesta_cuenta import trial_arm
 from orquesta_policy import WorkflowError
 
 
@@ -1116,6 +1117,14 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(task["status"], "answered")
         self.use_codex()
         self.assertTrue(self.prompt_context().startswith("Orquesta task ID for this turn: "))
+
+    def test_prompt_hook_in_an_off_trial_session_records_the_task_without_context(self):
+        self.git("config", "orquesta.trial", "true", cwd=self.root)
+        sessions = {arm: next(f"trial-{index}" for index in range(100) if trial_arm(f"trial-{index}") == arm)
+                    for arm in ("on", "off")}
+        self.assertTrue(self.native_hook("prompt", sessions["on"]).stdout.startswith("{"))
+        self.assertEqual(self.native_hook("prompt", sessions["off"]).stdout, "")
+        self.assertEqual(len(self.payload("metrics", "report", "--json")["tasks"]), 2)
 
     def test_policy_accepts_schema_and_worktree_isolation_only(self):
         import orquesta_policy as policy

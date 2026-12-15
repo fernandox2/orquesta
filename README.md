@@ -69,6 +69,8 @@ From 3.1, Orquesta starts by measuring only. Its hooks record prompts, sessions 
 
 Leave out `--global` to set a level for one repo. Accounts set up with `orquesta configure` before 3.1 keep routing and blocking, and their first session after the update says so.
 
+To measure Orquesta against Claude Code alone on your own work, run `git config --global orquesta.trial true`. Each new Claude session is then assigned at random to routing on or off, and the plugin keeps measuring both. `python3 scripts/field_study.py --trial --since <start date>` compares the cost per prompt of the two halves. Unset the key to end the trial.
+
 `/orquesta:configure` offers the account changes a plugin cannot make by itself: the status line with quota, the `Explore` agent, the subagent model, terminal commands and earlier compaction. It shows a preview and applies only the changes you choose. Open a new terminal if you added the terminal commands.
 
 The `estable` branch advances when a stable release is promoted. To receive its updates, enable auto-update for `orquesta` in the Marketplaces tab of `/plugin`. [Changelog](CHANGELOG.md)

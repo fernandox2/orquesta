@@ -12,7 +12,7 @@ from support import IS_WINDOWS, PLUGIN, OrquestaTestCase, find_shell, wait_until
 
 import orquesta_ledger as ledger
 import orquesta_policy as policy
-from orquesta_cuenta import instalar_explore, sincronizar_copia_estable
+from orquesta_cuenta import instalar_explore, route_enabled, sincronizar_copia_estable, trial_arm
 
 
 class SessionStartTests(OrquestaTestCase):
@@ -52,9 +52,10 @@ class SessionStartTests(OrquestaTestCase):
             )
         self.finished = Path(self.calls_dir) / "session_probe.jsonl.finished"
 
-    def start(self, source="startup", cwd=None, **options):
+    def start(self, source="startup", cwd=None, session=None, **options):
         cwd = self.cwd if cwd is None else cwd
-        result = self.run_orquesta("hook", "session-start", input=json.dumps({"source": source, "cwd": str(cwd)}), **options)
+        entry = {"source": source, "cwd": str(cwd), **({"session_id": session} if session else {})}
+        result = self.run_orquesta("hook", "session-start", input=json.dumps(entry), **options)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
@@ -150,6 +151,46 @@ class SessionStartTests(OrquestaTestCase):
                     self.git("config", scope, "--unset", "orquesta.route", cwd=self.cwd)
                     context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"] if stdout else ""
                     self.assertEqual(context, rules if expected else "")
+
+    def test_trial_arm_is_stable_and_covers_both_arms(self):
+        arms = [trial_arm(f"session-{index}") for index in range(40)]
+        self.assertEqual(arms, [trial_arm(f"session-{index}") for index in range(40)])
+        self.assertEqual(set(arms), {"on", "off"})
+        digest = hashlib.sha256(b"session-0").digest()[0]
+        self.assertEqual(trial_arm("session-0"), "on" if digest % 2 == 0 else "off")
+
+    def test_trial_turns_routing_off_for_half_of_the_sessions_only_where_it_is_on(self):
+        self.git("init", "-q", cwd=self.cwd)
+        rules = self.rules.read_text(encoding="utf-8").strip()
+        on = next(f"s{index}" for index in range(100) if trial_arm(f"s{index}") == "on")
+        off = next(f"s{index}" for index in range(100) if trial_arm(f"s{index}") == "off")
+        self.git("config", "--global", "orquesta.route", "true")
+        self.git("config", "--global", "orquesta.trial", "true")
+        self.assertEqual(self.context(self.start("clear", session=on)), rules)
+        self.assertEqual(self.start("clear", session=off).stdout, "")
+        self.assertEqual(self.context(self.start("clear")), rules)
+        self.git("config", "--global", "orquesta.route", "false")
+        self.assertEqual(self.start("clear", session=on).stdout, "")
+        self.assertEqual(self.start("clear", session=off).stdout, "")
+
+    def test_route_enabled_applies_the_trial_per_session(self):
+        self.git("init", "-q", cwd=self.cwd)
+        self.git("config", "--global", "orquesta.trial", "true")
+        on = next(f"s{index}" for index in range(100) if trial_arm(f"s{index}") == "on")
+        off = next(f"s{index}" for index in range(100) if trial_arm(f"s{index}") == "off")
+        previous = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            cwd, account = str(self.cwd), str(self.account)
+            self.assertTrue(route_enabled(cwd, account, on))
+            self.assertFalse(route_enabled(cwd, account, off))
+            self.assertTrue(route_enabled(cwd, account))
+            self.assertTrue(route_enabled(cwd, account, ""))
+            self.git("config", "--global", "orquesta.route", "false")
+            self.assertFalse(route_enabled(cwd, account, on))
+        finally:
+            os.environ.clear()
+            os.environ.update(previous)
 
     def test_provider_notice_survives_without_rules(self):
         write_file(self.marker, "default\n")
