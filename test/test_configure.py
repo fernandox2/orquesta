@@ -340,6 +340,15 @@ class ConfigureTests(OrquestaTestCase):
         self.assertEqual(self.config(), {"modelSettings": models, "autoCompactWindow": 200000})
         self.assertNotIn("claude-opus-5-5", self.configure("--compact-window", "off"))
 
+    def test_compact_window_is_written_beside_model_settings_that_are_not_an_object(self):
+        for models in (["claude-opus-5-5"], "auto"):
+            with self.subTest(models=models):
+                write_file(self.settings, json.dumps({"modelSettings": models}))
+                output = self.configure("--compact-window", "200000")
+                self.assertNotIn("unexpected structure", output)
+                self.assertNotIn("takes precedence", output)
+                self.assertEqual(self.config(), {"modelSettings": models, "autoCompactWindow": 200000})
+
     def test_compact_window_off_removes_the_key(self):
         write_file(self.settings, json.dumps({"autoCompactWindow": 300000}))
         self.assertIn("autoCompactWindow removed", self.configure("--compact-window", "off"))
