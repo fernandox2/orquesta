@@ -14,9 +14,10 @@ from support import ROOT
 
 sys.path.insert(0, str(Path(ROOT) / "scripts"))
 from benchmark import (
-    attempts_for, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
+    attempts_for, director_context, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
     select_tree, validate_solution,
 )
+from orquesta_benchmark import validate
 
 GIT_ENV = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
 USAGE = {"input": 1, "cached": 2, "output": 3, "cache_write": 4}
@@ -38,6 +39,28 @@ def make_case(folder, solution=None):
         (case / "solution").mkdir()
         (case / "solution" / "value.py").write_text(solution, encoding="utf-8")
     return case
+
+
+def make_long_case(folder):
+    case = make_case(folder, "VALUE = 2\n")
+    shared = case.parent / "_projects" / "shared"
+    shared.parent.mkdir()
+    (case / "project").rename(shared)
+    task = json.loads((case / "task.json").read_text(encoding="utf-8"))
+    (case / "task.json").write_text(json.dumps({**task, "project": "shared"}), encoding="utf-8")
+    return case
+
+
+def request(identity, fresh, read=0, written=0, **extra):
+    usage = {"input_tokens": fresh, "cache_read_input_tokens": read, "cache_creation_input_tokens": written,
+             "output_tokens": 999}
+    return {"type": "assistant", "requestId": identity, "message": {"usage": usage}, **extra}
+
+
+def write_transcript(config, session, entries):
+    path = Path(config) / "projects" / "-repo" / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries) + "not json\n", encoding="utf-8")
 
 
 def attempt(role, usd, usage=USAGE):
@@ -169,6 +192,8 @@ class EndToEndTests(unittest.TestCase):
 
         def director(*rest):
             (project / "value.py").write_text("VALUE = 2\n", encoding="utf-8")
+            if result.get("session_id"):
+                write_transcript(self.folder / "config", result["session_id"], [request("one", 5, 10, 15)])
             return 0, json.dumps(result), ""
 
         metrics = subprocess.CompletedProcess([], 0, stdout=json.dumps({"tasks": [{"attempts": attempts}]}))
@@ -188,6 +213,81 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual((measured["usd"], measured["tokens"]), (1.75, 120))
         self.assertEqual((measured["accepted"], measured["first_pass"], measured["retries"]), (True, False, 1))
         self.assertEqual((measured["tree"], measured["managed"]["attempts"]), ("main", 2))
+
+    def test_the_director_context_comes_from_the_session_of_the_result(self):
+        self.assertEqual(self.run_one([], session_id="abc")["director"]["context"],
+                         {"requests": 1, "max": 30, "mean": 30})
+
+    def test_context_counts_each_director_request_once(self):
+        write_transcript(self.folder, "abc", [
+            request("one", 1, 2, 3), request("one", 1, 2, 3), request("two", 10, 20, 30),
+            request("subagent", 500, isSidechain=True),
+            {"type": "user", "requestId": "three", "message": {"usage": {}}},
+        ])
+        self.assertEqual(director_context(self.folder, "abc"), {"requests": 2, "max": 60, "mean": 33})
+
+    def test_context_is_unknown_without_a_readable_transcript(self):
+        self.assertIsNone(director_context(self.folder, "abc"))
+        self.assertIsNone(director_context(self.folder, None))
+        (self.folder / "projects" / "-repo" / "abc.jsonl").mkdir(parents=True)
+        self.assertIsNone(director_context(self.folder, "abc"))
+        write_transcript(self.folder, "partial", [request("one", None)])
+        self.assertIsNone(director_context(self.folder, "partial"))
+
+    def test_a_shared_project_is_the_base_of_its_case(self):
+        case = make_long_case(self.folder)
+        project = self.folder / "copy"
+        init_project(case, project, GIT_ENV)
+        self.assertEqual((project / "value.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+        validate_solution(case, GIT_ENV, 60)
+
+    def test_a_case_budget_overrides_the_campaign_budget(self):
+        case = make_case(self.folder)
+        task = json.loads((case / "task.json").read_text(encoding="utf-8"))
+        (case / "task.json").write_text(json.dumps({**task, "budget_seconds": 1800}), encoding="utf-8")
+        budgets = []
+
+        def arm(args, *rest):
+            budgets.append(args.budget)
+            return {"usd": 1, "status": "completed", "tokens": 1, "seconds": 1, "grader": {"status": "pass"},
+                    "managed": {"usd": 0}, "director": {"context": {"requests": 1, "max": 70, "mean": 40}}}
+
+        args = Namespace(e2e=True, offline=False, variant=None, runs=1, split="long", budget=60, retries=0,
+                         max_cost_usd=10, max_run_usd=2.0, results=self.folder / "results.json")
+        data = {"version": 1, "pairs": []}
+        output = io.StringIO()
+        with patch("benchmark.run_e2e_arm", side_effect=arm), contextlib.redirect_stdout(output):
+            run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
+        self.assertEqual((budgets, data["pairs"][0]["budget_seconds"], args.budget), ([1800, 1800], 1800, 60))
+        self.assertIn("context max 70 mean 40", output.getvalue())
+
+    def selected(self, *argv):
+        with patch.object(sys, "argv", ["benchmark.py", *argv]), patch("benchmark.run_campaign") as campaign:
+            main()
+        return campaign.call_args[0][1]
+
+    def test_the_long_split_selects_only_long_cases(self):
+        self.assertEqual(self.selected("--offline", "--split", "long"),
+                         ["long-bughunt", "long-feature", "long-refactor"])
+        default = self.selected("--offline")
+        self.assertIn("python-page", default)
+        self.assertNotIn("long-feature", default)
+
+    def test_live_runs_do_not_mix_long_and_other_cases(self):
+        self.assertIn("require --split long", self.rejection("--case", "long-feature"))
+        self.assertIn("require --split long", self.rejection("--split", "long", "--case", "python-page"))
+
+    def test_the_long_cases_reject_their_base_and_accept_their_solution(self):
+        with patch.object(sys, "argv", ["benchmark.py", "--offline", "--split", "long"]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            main()
+        self.assertEqual(output.getvalue().count("rejected by the grader"), 3)
+
+    def test_reports_accept_long_pairs(self):
+        arm = {"accepted": True, "first_pass": True, "escaped_defects": 0, "seconds": 1, "tokens": 1, "usd": 1}
+        validate([{"provider": "claude", "case": "long-feature", "base": "a" * 40, "brief_hash": "b" * 64,
+                   "trial": "one", "split": "long", "kind": "logic", "budget_seconds": 1800, "mode": "e2e",
+                   "baseline": arm, "workflow": arm}], "claude")
 
     def test_an_unmeasured_managed_attempt_leaves_usd_and_tokens_unknown(self):
         measured = self.run_one([attempt("implement", None, {key: None for key in USAGE})])

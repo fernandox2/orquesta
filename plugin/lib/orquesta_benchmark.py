@@ -60,7 +60,7 @@ def validate(rows, provider):
         if pair["trial"] in seen:
             raise WorkflowError(f"Duplicate trial {pair['trial']}")
         seen.add(pair["trial"])
-        if pair.get("split") not in ("calibration", "holdout") or pair.get("kind") not in (
+        if pair.get("split") not in ("calibration", "holdout", "long") or pair.get("kind") not in (
             "mechanical", "logic", "critical",
         ):
             raise WorkflowError("Each pair needs a known split and task kind")

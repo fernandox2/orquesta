@@ -211,6 +211,65 @@ the main checkout under `auto` isolation. With one run per case, differences of 
 few cents are within run-to-run variation. Two pairs ran with Claude Code alone
 first. [Results](results/claude-e2e-pilot-rc7.json)
 
+## Long tasks
+
+The `long` split measures whether Orquesta saves cost when a task takes a lot of
+reading: the director's context should stay small while managed runs do the bulk
+of it. Its cases live in [`long/`](long). They share one Python inventory and
+ordering library, [`long/_projects/inventory`](long/_projects/inventory), and
+each needs several of its modules.
+
+| Case | Task |
+|---|---|
+| `long-feature` | Add product bundles that reserve component stock and are reported apart. |
+| `long-bughunt` | Find why the sales report differs from the orders by one minor unit, from the symptom alone. |
+| `long-refactor` | Replace the global settings singleton with explicit configuration, keeping the command line's behavior. |
+
+A case names its shared project with `"project"` in `task.json`, and may set
+`"budget_seconds"` to replace `--budget`; these three allow 1,800 seconds.
+
+Check the fixtures without using quota, then run a capped pilot with the token
+described under [end-to-end trials](#end-to-end-trials):
+
+```sh
+python3 scripts/benchmark.py --offline --split long
+python3 scripts/benchmark.py --e2e --split long --max-run-usd 3 --max-cost-usd 15 \
+  --results dist/claude-e2e-long.json
+plugin/bin/orquesta benchmark dist/claude-e2e-long.json
+```
+
+Every `--e2e` arm records `director.context`, read from the director session's
+transcript: `requests` is the number of distinct model requests, and `max` and
+`mean` are the tokens of context per request, counting uncached input, cache
+reads and cache writes. Subagent and managed-run requests are not part of it.
+The arm's summary line prints `max` and `mean`. The value is `null` when there
+is no readable transcript, as after a timeout that leaves no session id. Long
+pairs never count toward the release check.
+
+#### Pilot: 3.1.0-rc.8
+
+The three long cases ran once each at `7d669bf`, with Claude Code 2.1.347.
+
+| Case | Claude Code alone | With Orquesta | Ratio | Time, alone → with Orquesta | Director's maximum context, alone → with Orquesta | Managed runs |
+|---|---|---|---|---|---|---|
+| `long-bughunt` | US$0.35 | US$0.89 | 2.53× | 62 s → 158 s | 37.8K → 36.2K tokens | implementer, compact review, full review |
+| `long-feature` | US$0.59 | US$1.84 | 3.10× | 101 s → 271 s | 48.2K → 46.2K tokens | implementer, three full reviews |
+| `long-refactor` | US$0.29 | US$0.57 | 1.95× | 42 s → 106 s | 35.3K → 31.5K tokens | implementer, compact review |
+| **Total** | **US$1.24** | **US$3.31** | **2.67×** | **205 s → 534 s** | | |
+
+Every change passed its grader in both arms. These tasks were not long for
+Claude Code alone: it finished each in 6 to 9 requests and under two minutes,
+and its context stayed under 50K tokens. With Orquesta, the director's own cost
+fell by 14% in total, because its context grew almost as much: its maximum was 4
+to 11% smaller. The managed runs added US$0.31 to US$1.35 per case, more than
+the director saved. In `long-feature`, three full independent reviews ran for
+one implementation and took most of its managed cost. At this size, delegation
+does not pay for itself. Savings would need a director whose context, without
+Orquesta, grows far beyond what these cases reached, and a director that adds
+much less context per task than this one did. With one run per case, the result
+shows a direction, not an estimate. Two pairs ran with Claude Code alone first.
+[Results](results/claude-e2e-long-pilot-rc8.json)
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed
