@@ -395,6 +395,32 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("You cannot run commands.", instructions)
         self.assertIn("Orquesta runs the project's checks", instructions)
 
+    def test_capacity_counts_the_windows_the_account_reports(self):
+        def windows(*pairs):
+            return [{"window": name, "used": used} for name, used in pairs]
+        cases = (
+            ((), 1),
+            ((("7d", 75),), 2),
+            ((("7d", 80),), 1),
+            ((("5h", 84),), 2),
+            ((("5h", 85),), 1),
+            ((("5h", 10), ("7d", 79)), 2),
+            ((("5h", 96),), 0),
+            ((("5h", 10), ("7d", 95)), 0),
+        )
+        for pairs, expected in cases:
+            self.assertEqual(router.capacity(windows(*pairs)), expected, pairs)
+
+    def test_account_reporting_only_the_seven_day_window_gets_two_slots(self):
+        now = time.time()
+        write_file(Path(self.env["CLAUDE_CONFIG_DIR"]) / "orquesta-cuota.json", json.dumps({
+            "seven_day": {"used_percentage": 75, "resets_at": now + 86400},
+            "actualizado": now,
+        }))
+        quota = self.payload("route", "--json")["quota"]
+        self.assertEqual(quota["state"], "partial")
+        self.assertEqual(quota["free_slots"], 2)
+
     def test_direct_mode_and_quota_reservations(self):
         self.guard_checkout()
         self.claude_quota(24, age=901)

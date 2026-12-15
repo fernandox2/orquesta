@@ -23,9 +23,7 @@ def capacity(windows):
         return 1
     if any(window["used"] >= 95 for window in windows):
         return 0
-    if len({window["window"] for window in windows}) > 1 and all(
-        window["used"] < (80 if window["window"] == "7d" else 85) for window in windows
-    ):
+    if all(window["used"] < (80 if window["window"] == "7d" else 85) for window in windows):
         return 2
     return 1
 
