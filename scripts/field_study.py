@@ -266,6 +266,41 @@ def starting_context(origins, sessions, matched, director_usd):
     }
 
 
+def tally(attempts):
+    return {"count": len(attempts), "usd": spent(attempts)}
+
+
+def review_study(reviews):
+    every = [attempt for attempts in reviews for attempt in attempts]
+    by_reason = defaultdict(list)
+    for attempt in every:
+        by_reason[str(attempt.get("review") or "unlabeled")].append(attempt)
+    repeats, fix_loops = [], 0
+    for attempts in reviews:
+        passed = blocked = fixed = False
+        for attempt in attempts:
+            if passed:
+                repeats.append(attempt)
+            found = attempt.get("blocking")
+            if token(found):
+                blocked = blocked or found > 0
+                passed = passed or found == 0
+                fixed = fixed or (blocked and found == 0)
+        fix_loops += fixed
+    recorded = [attempt for attempt in every if token(attempt.get("blocking"))]
+    return {
+        **tally(every),
+        "unpriced": sum(not number(attempt.get("api_usd")) for attempt in every),
+        "tasks": sum(bool(attempts) for attempts in reviews),
+        "tasks_with_more_than_one": sum(len(attempts) > 1 for attempts in reviews),
+        "by_reason": {label: tally(by_reason[label]) for label in sorted(by_reason)},
+        "recorded": tally(recorded),
+        "with_blocking": tally([attempt for attempt in recorded if attempt["blocking"]]),
+        "repeats_after_pass": tally(repeats),
+        "fix_loop_tasks": fix_loops,
+    }
+
+
 def study(report, accounts):
     ledger = ledger_tasks(report)
     managed = {attempt["session"] for task in ledger.values() for attempt in task["attempts"]
@@ -310,7 +345,6 @@ def study(report, accounts):
 
     measured = [item for item in (delegation(matched[task], ledger[task], profiles) for task in delegated) if item]
     reviews = [with_role(task, "review", "review-compact") for task in ledger.values()]
-    every_review = [attempt for attempts in reviews for attempt in attempts]
     starting = starting_context(origins.values(), sessions, matched, director_usd)
     return {
         "coverage": {
@@ -330,12 +364,7 @@ def study(report, accounts):
                 for _, label in BUCKETS
             ],
         },
-        "reviews": {
-            "count": len(every_review), "usd": spent(every_review),
-            "unpriced": sum(not number(attempt.get("api_usd")) for attempt in every_review),
-            "tasks": sum(bool(attempts) for attempts in reviews),
-            "tasks_with_more_than_one": sum(len(attempts) > 1 for attempts in reviews),
-        },
+        "reviews": review_study(reviews),
         "compaction": [compaction(sessions, threshold) for threshold in THRESHOLDS],
     }
 
@@ -376,6 +405,16 @@ def print_study(result):
     reviews = result["reviews"]
     print(f"\nReviews: {reviews['count']} · US${reviews['usd']:.2f} ({reviews['unpriced']} without cost) · "
           f"{reviews['tasks']} tasks, {reviews['tasks_with_more_than_one']} with more than one")
+    for label, group in reviews["by_reason"].items():
+        print(f"  {label}: {group['count']} · US${group['usd']:.2f}")
+    recorded, blocking, repeats = (reviews[key] for key in ("recorded", "with_blocking", "repeats_after_pass"))
+    if recorded["count"]:
+        print(f"  recorded outcome: {recorded['count']} · US${recorded['usd']:.2f} · with blocking findings "
+              f"{blocking['count']} · US${blocking['usd']:.2f}")
+        print(f"  repeats after a pass: {repeats['count']} · US${repeats['usd']:.2f} · "
+              f"tasks with a fix loop: {reviews['fix_loop_tasks']}")
+    else:
+        print("  no review in this period has a recorded outcome")
     print("\nSimulated compaction at task boundaries:")
     for row in result["compaction"]:
         print(f"  over {row['threshold'] // 1000}K: {row['compactions']} compactions · cost US${row['cost_usd']:.2f} · "

@@ -283,6 +283,10 @@ Una ventana de cuota puede incluir uso concurrente. El
 cada herramienta directa y con su plugin.
 La sección `reviews` agrupa los intentos de revisión por modo (compacta,
 completa y completa tras una compacta insuficiente) con sus tokens y motivos.
+Cada intento de revisión en `tasks` incluye `blocking` y `findings`, sus
+cantidades de hallazgos bloqueantes y no bloqueantes. Ambos son null si no hubo
+un veredicto interpretable. El protocolo de revisión actual solo informa
+hallazgos bloqueantes, así que `findings` es 0.
 
 El hook abre una tarea por cada prompt. Los totales de `workflow` cuentan solo
 las tareas con ruta; las demás van a la sección `prompts` como respuestas,

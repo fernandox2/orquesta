@@ -285,6 +285,9 @@ concurrent sessions. Validated savings come from paired trials, including
 failed work, review and rework. See the [benchmark protocol](benchmark/README.md).
 The `reviews` section groups review attempts by mode (compact, full, and full
 after a compact fallback) with their tokens and reasons.
+Each review attempt in `tasks` carries `blocking` and `findings`, its counts of
+blocking and non-blocking findings. Both are null without a parsed verdict.
+The current review protocol reports only blocking findings, so `findings` is 0.
 
 The prompt hook opens a task for every prompt. The `workflow` totals count
 only tasks with a route; the others go to the `prompts` section as answers,

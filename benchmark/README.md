@@ -338,7 +338,13 @@ the rest.
   the next compaction, detected from compaction events, compact summaries or a
   context drop of more than 40% from above 30K tokens.
 - **Reviews.** Count and cost across the ledger report, and the tasks with more
-  than one.
+  than one. They are also grouped by the mode and reason of the `review` field.
+  For reviews with a recorded outcome, it gives their count and cost and those
+  with at least one blocking finding. A repeat after a pass is a review that
+  followed one without blocking findings in the same task. A fix loop is a task
+  where a review with blocking findings was later followed by one without.
+  Older rows, failed reviews and compact passes that asked for a full review
+  have no outcome.
 - **Compaction.** A simulation that compacts at a task boundary when the context
   exceeds 100K, 150K or 200K tokens. Each compaction costs one read of the
   context, 8K output tokens and a 20K-token summary write. The context then

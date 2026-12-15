@@ -134,6 +134,40 @@ class FieldStudyTests(OrquestaTestCase):
         self.assert_usd(low["reread_avoided_usd"], 0.022)
         self.assert_usd(low["net_saving_usd"], -0.324)
 
+    def test_review_outcomes_repeats_and_fix_loops(self):
+        def review(label, blocking, api_usd, role="review"):
+            return {**attempt(role, None, api_usd), "review": label, "blocking": blocking,
+                    "findings": None if blocking is None else 0}
+
+        self.metrics.write_text(json.dumps({"tasks": [
+            {"id": DIRECT, "started": time.time(), "attempts": [
+                review("full:critical", 2, 0.1), review("full:critical", 0, 0.2),
+                review("full:large-diff", None, 0.4), review("compact", 1, 0.8, "review-compact"),
+            ]},
+            {"id": DELEGATED, "started": time.time(), "attempts": [
+                review("compact", 0, 1.6, "review-compact"), review("compact", 3, 3.2, "review-compact"),
+            ]},
+        ]}), encoding="utf-8")
+        reviews = json.loads(self.run_study("--json"))["reviews"]
+        self.assertEqual({label: group["count"] for label, group in reviews["by_reason"].items()},
+                         {"compact": 3, "full:critical": 2, "full:large-diff": 1})
+        self.assert_usd(reviews["by_reason"]["compact"]["usd"], 5.6)
+        for key, count, cost in (("recorded", 5, 5.9), ("with_blocking", 3, 4.1), ("repeats_after_pass", 3, 4.4)):
+            with self.subTest(key=key):
+                self.assertEqual(reviews[key]["count"], count)
+                self.assert_usd(reviews[key]["usd"], cost)
+        self.assertEqual(reviews["fix_loop_tasks"], 1)
+        output = self.run_study()
+        self.assertIn("  full:critical: 2 · US$0.30", output)
+        self.assertIn("recorded outcome: 5 · US$5.90 · with blocking findings 3 · US$4.10", output)
+        self.assertIn("repeats after a pass: 3 · US$4.40 · tasks with a fix loop: 1", output)
+
+    def test_reviews_without_a_recorded_outcome_are_reported_as_such(self):
+        output = self.run_study()
+        self.assertIn("  unlabeled: 2 · US$0.07", output)
+        self.assertIn("no review in this period has a recorded outcome", output)
+        self.assertNotIn("repeats after a pass", output)
+
     def test_starting_context_covers_sessions_with_matched_tasks(self):
         first = request("s1", written=90_000)
         self.transcript("second-session", [request("h1", read=1000, model="claude-haiku-5-5"), *prompt(UNSEEN), first])

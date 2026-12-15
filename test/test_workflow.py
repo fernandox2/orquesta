@@ -829,6 +829,36 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("Reviews compact · 1 attempt · 110 tokens\n", text)
         self.assertIn("Reviews full-fallback · 2 attempts · 220 tokens · additional-context 1", text)
 
+    def review_counts(self):
+        rows = self.payload("metrics", "report", "--json")["tasks"]
+        return [(attempt["role"], attempt["blocking"], attempt["findings"])
+                for row in rows for attempt in row["attempts"]]
+
+    def test_review_command_records_the_outcome_only_of_a_parsed_verdict(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        for env, status in (({}, 0), ({"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, 1),
+                            ({"ORQUESTA_TEST_NEEDS_CONTEXT": "1"}, 0)):
+            self.call("review", "--brief", "-", input="Fix it", env_extra=env, status=status)
+        self.call("review", "--brief", "-", input="Fix it", env_extra={"ORQUESTA_TEST_RETIRED": "opus"}, status=1)
+        counts = self.review_counts()
+        self.assertEqual(counts[:4], [
+            ("review-compact", 0, 0), ("review-compact", 1, 0),
+            ("review-compact", None, None), ("review", 0, 0),
+        ])
+        self.assertTrue(counts[4:])
+        self.assertEqual({item[1:] for item in counts[4:]}, {(None, None)})
+
+    def test_run_records_review_outcomes_including_after_a_retry(self):
+        self.payload("run", "--json", input="Fix it")
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        self.payload("run", "--retries", "1", "--json", input="Fix it",
+                     env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual(self.review_counts(), [
+            ("implement", None, None), ("review-compact", 0, 0),
+            ("implement", None, None), ("review-compact", 1, 0),
+            ("retry", None, None), ("review-compact", 1, 0),
+        ])
+
     def native_hook(self, event, session):
         hook = json.dumps({"cwd": str(self.root), "session_id": session})
         return self.call("track", event, input=hook)
@@ -914,7 +944,7 @@ class WorkflowTests(OrquestaTestCase):
         with closing(sqlite3.connect(data / ledger.DB_NAME)) as db, db:
             db.executescript(ledger.SCHEMA.replace(
                 ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,"
-                "\n    review TEXT", "",
+                "\n    review TEXT, blocking INTEGER, findings INTEGER", "",
             ))
             db.execute("INSERT INTO tasks VALUES ('old', 'claude', 'repo', NULL, 'logic', NULL, 'workflow', "
                        "'root', 1, 2, 'accepted', 1, 1, NULL, NULL, 0)")
@@ -926,9 +956,13 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(ledger.total_tokens(row), 11)
         self.assertIsNone(row["attempts"][0]["observed_model"])
         self.assertIsNone(row["attempts"][0]["review"])
+        self.assertEqual((row["attempts"][0]["blocking"], row["attempts"][0]["findings"]), (None, None))
         with self.patched_environ():
             ledger.label_review(["first"], "full:requested")
-            reviews = ledger.review_totals(ledger.task_rows("claude"))
+            ledger.record_review_outcome("first", 2, 0)
+            rows = ledger.task_rows("claude")
+            reviews = ledger.review_totals(rows)
+        self.assertEqual((rows[0]["attempts"][0]["blocking"], rows[0]["attempts"][0]["findings"]), (2, 0))
         self.assertEqual((reviews["full"]["attempts"], reviews["full"]["tokens"]), (1, 11))
         self.assertEqual(reviews["compact"]["attempts"], 0)
 
