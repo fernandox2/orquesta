@@ -6,6 +6,7 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 
 - **Long-task benchmark.** `scripts/benchmark.py --split long` runs three multi-module tasks on a shared inventory library: a feature, a bug hunt and a refactor. A case can name a shared project and set its own `budget_seconds`. `orquesta benchmark` reads these pairs; the release check does not count them. [Long tasks](benchmark/README.md#long-tasks)
 - **Director context.** Every end-to-end arm records the requests, maximum and mean context of its director session, and prints the maximum and mean.
+- **Long-task pilot.** On the three long cases the plugin arm cost 2.67 times Claude Code alone and took 2.6 times as long, with every change accepted in both arms. Claude Code alone finished each task in 6 to 9 requests, and the director's maximum context was only 4 to 11% smaller than its own. In one case three full independent reviews ran for one implementation. [Pilot](benchmark/README.md#pilot-310-rc8)
 
 ## 3.1.0-rc.7 · 2026-12-14
 
