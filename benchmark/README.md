@@ -396,8 +396,8 @@ run after four reviews.
 | bundles-reported-low-stock | 21 KB | Compact | Blocked, file named | 0.11 | 0.20–0.24 |
 | long-refactor solution | 16.2 KB | Compact, then full | Passed | 0.30 | 0.18–0.22 |
 
-The compact review caught both feature defects at less than half the cost of
-a full review. On the refactor it asked for more context, and the fallback
+The compact review caught both feature defects at about half the cost of a
+full review, 42 to 56%. On the refactor it asked for more context, and the fallback
 cost more than a direct full review. The limit stays at 16 KB: four reviews
 cannot show how often field diffs between 16 and 32 KB would fall back.
 [Results](results/claude-review-check-compact32.json)
