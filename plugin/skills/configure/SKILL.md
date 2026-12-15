@@ -1,7 +1,7 @@
 ---
 name: configure
 description: Lets you choose which Orquesta changes to apply to this Claude Code account and git setup. Asks for confirmation before changing anything.
-argument-hint: "[--statusline] [--explore] [--subagent-model] [--terminal] [--all] [--auto-cleanup] [--remove]"
+argument-hint: "[--statusline] [--explore] [--subagent-model] [--terminal] [--all] [--auto-cleanup] [--compact-window N|off] [--remove]"
 disable-model-invocation: true
 ---
 
@@ -16,6 +16,7 @@ Otherwise:
    - Subagent model (`--subagent-model`): subagents without a model use Sonnet.
    - Terminal commands (`--terminal`): adds `orquesta` to the shell startup file (the user PATH on Windows).
    - Automatic cleanup (`--auto-cleanup`): removes merged branches and worktrees when a session starts.
+   - Earlier compaction (`--compact-window N`, at least 100000; `off` removes it): sets `autoCompactWindow`, so compaction runs near 92% of N. Compactions are more frequent and lose detail, while Orquesta's PreCompact hook, with routing on, asks the summary to keep the working state. `/autocompact` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` override it.
    - Routing: routes work between models.
    - Worktree guard: `auto` (recommended) requires a worktree for critical tasks and lets one session at a time edit the main checkout (under auto, the first session that edits the main checkout keeps it while it is active or has uncommitted changes there; other sessions use a task worktree), `block` (strict) always requires one, and `ask` asks first. Keep a level already in effect unless the user chooses another.
 3. If any option with a flag was chosen, run `orquesta configure --dry-run` with those flags and show the output verbatim. Show the git config commands for the chosen levels too. Ask for confirmation.

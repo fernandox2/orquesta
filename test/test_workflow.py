@@ -228,6 +228,38 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["checks"][-1]["status"], "pending")
         self.assertIn("clean committed checkout", self.call("verify", "--ci", "--base", self.start, status=1).stderr)
 
+    def routed_task(self):
+        with self.patched_environ():
+            import orquesta_workflow
+            root = self.root.resolve()
+            task = ledger.start_task("claude", orquesta_workflow.identity(root), root, "unclassified")
+        self.call("route", "--task", task, "--json")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        return task
+
+    def test_review_and_verify_accept_another_base_with_the_routed_tree(self):
+        task = self.routed_task()
+        self.git("commit", "--allow-empty", "-qm", "same tree", cwd=self.root)
+        other = self.git("rev-parse", "HEAD", cwd=self.root)
+        receipt = self.payload("review", "--task", task, "--base", other, "--brief", "-", "--json", input="Fix it")
+        self.assertEqual((receipt["blocking"], receipt["base"]), ([], self.start))
+        report = self.payload("verify", "--task", task, "--base", other, "--json")
+        self.assertEqual(report["status"], "pass")
+
+    def test_review_and_verify_refuse_a_base_with_another_tree_before_any_work(self):
+        task = self.routed_task()
+        write_file(self.root / "other.txt", "other\n")
+        self.git("add", "other.txt", cwd=self.root)
+        self.git("commit", "-qm", "another tree", cwd=self.root)
+        other = self.git("rev-parse", "HEAD", cwd=self.root)
+        for command in (("review", "--brief", "-"), ("verify",)):
+            with self.subTest(command=command[0]):
+                result = self.call(*command, "--task", task, "--base", "HEAD", input="Fix it", status=1)
+                for expected in (other, self.start, "--base HEAD", "omit --base"):
+                    self.assertIn(expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.assertFalse(self.fake_calls("claude"))
+
     def test_failed_or_missing_checks_and_blocking_review_stop_acceptance(self):
         result = self.payload("run", "--json", "--brief", "-", input="Fix it",
                               env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
@@ -649,6 +681,26 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("modified during focused testing", result.stdout + result.stderr)
         self.assertEqual(len(self.fake_calls("claude")), 1)
 
+    def test_review_answers_with_prose_around_the_findings(self):
+        import orquesta_workflow as workflow
+        finding = {"path": "code.py", "line": 1, "message": "Wrong answer {value}"}
+        found = {"blocking": [finding]}
+        clean = {"blocking": []}
+        fence = "```json\n{}\n```".format
+        cases = (
+            ("fenced after prose", "Revisé el diff:\n\n" + fence(json.dumps(found)), found),
+            ("fenced before prose", fence(json.dumps(found)) + "\nThat is all, see {}.", found),
+            ("last fence wins", fence(json.dumps(clean)) + "\nCorrection:\n" + fence(json.dumps(found)), found),
+            ("unfenced", f"Draft {json.dumps(clean)}\nFinal: {json.dumps(found)} Done {{sic}}.", found),
+            ("invalid fence", "Result:\n" + fence('{"blocking":[{"path":"code.py","line":0,"message":"x"}]}'), {}),
+            ("invalid last fence", fence(json.dumps(found)) + "\n" + fence('{"blocking":"none"}'), {}),
+            ("invalid object", 'Result: {"blocking":"none"}', {}),
+            ("no object", "No findings.", {}),
+        )
+        for name, text, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(workflow.review_response({"text": text}), expected)
+
     def test_stale_required_check_never_starts_a_reviewer_or_its_fallback(self):
         import cmd_workflow as cli
         import orquesta_policy as policy
@@ -797,6 +849,35 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("Reviews compact · 1 attempt · 110 tokens\n", text)
         self.assertIn("Reviews full-fallback · 2 attempts · 220 tokens · additional-context 1", text)
 
+    def review_counts(self):
+        rows = self.payload("metrics", "report", "--json")["tasks"]
+        return [(attempt["role"], attempt["blocking"]) for row in rows for attempt in row["attempts"]]
+
+    def test_review_command_records_the_outcome_only_of_a_parsed_verdict(self):
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        for env, status in (({}, 0), ({"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, 1),
+                            ({"ORQUESTA_TEST_NEEDS_CONTEXT": "1"}, 0)):
+            self.call("review", "--brief", "-", input="Fix it", env_extra=env, status=status)
+        self.call("review", "--brief", "-", input="Fix it", env_extra={"ORQUESTA_TEST_RETIRED": "opus"}, status=1)
+        counts = self.review_counts()
+        self.assertEqual(counts[:4], [
+            ("review-compact", 0), ("review-compact", 1),
+            ("review-compact", None), ("review", 0),
+        ])
+        self.assertTrue(counts[4:])
+        self.assertEqual({blocking for _, blocking in counts[4:]}, {None})
+
+    def test_run_records_review_outcomes_including_after_a_retry(self):
+        self.payload("run", "--json", input="Fix it")
+        write_file(self.root / "code.py", "ANSWER = 0\n")
+        self.payload("run", "--retries", "1", "--json", input="Fix it",
+                     env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
+        self.assertEqual(self.review_counts(), [
+            ("implement", None), ("review-compact", 0),
+            ("implement", None), ("review-compact", 1),
+            ("retry", None), ("review-compact", 1),
+        ])
+
     def native_hook(self, event, session):
         hook = json.dumps({"cwd": str(self.root), "session_id": session})
         return self.call("track", event, input=hook)
@@ -882,7 +963,7 @@ class WorkflowTests(OrquestaTestCase):
         with closing(sqlite3.connect(data / ledger.DB_NAME)) as db, db:
             db.executescript(ledger.SCHEMA.replace(
                 ",\n    requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,"
-                "\n    review TEXT", "",
+                "\n    review TEXT, blocking INTEGER", "",
             ))
             db.execute("INSERT INTO tasks VALUES ('old', 'claude', 'repo', NULL, 'logic', NULL, 'workflow', "
                        "'root', 1, 2, 'accepted', 1, 1, NULL, NULL, 0)")
@@ -894,9 +975,13 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(ledger.total_tokens(row), 11)
         self.assertIsNone(row["attempts"][0]["observed_model"])
         self.assertIsNone(row["attempts"][0]["review"])
+        self.assertIsNone(row["attempts"][0]["blocking"])
         with self.patched_environ():
             ledger.label_review(["first"], "full:requested")
-            reviews = ledger.review_totals(ledger.task_rows("claude"))
+            ledger.record_review_outcome("first", 2)
+            rows = ledger.task_rows("claude")
+            reviews = ledger.review_totals(rows)
+        self.assertEqual(rows[0]["attempts"][0]["blocking"], 2)
         self.assertEqual((reviews["full"]["attempts"], reviews["full"]["tokens"]), (1, 11))
         self.assertEqual(reviews["compact"]["attempts"], 0)
 
@@ -957,6 +1042,15 @@ class WorkflowTests(OrquestaTestCase):
                 self.git("config", "orquesta.contextBudget", value, cwd=self.root)
                 self.assertEqual("context is 200,000 tokens" in self.prompt_context(self.assistant_line()), notice)
         self.git("config", "--unset", "orquesta.contextBudget", cwd=self.root)
+
+    def test_prompt_hook_suggests_compact_only_above_200k(self):
+        suggestion = "suggest /compact to the user at the end of the turn"
+        above = self.prompt_context(self.assistant_line(2))
+        self.assertIn(suggestion, above)
+        self.assertIn("suggest /clear", above)
+        at_limit = self.prompt_context(self.assistant_line())
+        self.assertIn("context is 200,000 tokens", at_limit)
+        self.assertNotIn(suggestion, at_limit)
 
     def test_prompt_hook_ignores_compacted_stale_and_missing_transcripts(self):
         compact = json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})
@@ -1404,9 +1498,16 @@ class WorkflowTests(OrquestaTestCase):
             with patch.object(ledger, "publish_verification", change_worktree), patch.object(cli, "print_json", output.append):
                 code = cli.verify_command(args, root, base, self.policy, attached, "base")
             self.assertEqual((code, output[0]["status"]), (1, "pending"))
+            self.assertTrue(output[0]["checks"][-1]["detail"].endswith("publication: change."))
             self.assertIsNone(ledger.active_task("claude", "publishing")["checked_head"])
 
             write_file(root / "code.py", "ANSWER = 42\n")
+            def move_head(*params, **kwargs):
+                self.git("commit", "--allow-empty", "-qm", "moved", cwd=root)
+                return original(*params, **kwargs)
+            with patch.object(ledger, "publish_verification", move_head), patch.object(cli, "print_json", output.append):
+                cli.verify_command(args, root, base, self.policy, attached, "base")
+            self.assertTrue(output[-1]["checks"][-1]["detail"].endswith("publication: HEAD."))
             for managed in (True, False):
                 with self.subTest(attached=managed):
                     flags = ["--task", task] if managed else []
@@ -1419,7 +1520,7 @@ class WorkflowTests(OrquestaTestCase):
                         policy.invalidate_cached_check(root, "unit", result["fingerprint"])
                         return original(check_task, provider, result, **options)
                     with patch.object(ledger, "publish_verification", revoke), patch.object(cli, "print_json") as emit:
-                        with self.assertRaisesRegex(WorkflowError, "changed before publication"):
+                        with self.assertRaisesRegex(WorkflowError, "changed before publication: required gates"):
                             cli.review_command(args, root, cli.workflow.identity(root), base, self.policy,
                                                attached if managed else None)
                         emit.assert_not_called()

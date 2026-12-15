@@ -15,7 +15,7 @@ from orquesta_registro import directorio_de_datos, resolve_data_dir
 UNKNOWN = {"input": None, "cached": None, "output": None, "cache_write": None}
 ATTEMPT_COLUMNS = {
     "requested_model": "TEXT", "observed_model": "TEXT", "observed_effort": "TEXT", "rounds": "INTEGER",
-    "native_turns": "INTEGER", "review": "TEXT",
+    "native_turns": "INTEGER", "review": "TEXT", "blocking": "INTEGER",
 }
 REVIEW_MODES = ("compact", "full", "full-fallback")
 FINAL_STATES = ("accepted", "answered", "failed", "unverified", "abandoned")
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     session TEXT, model TEXT, effort TEXT, usage TEXT,
     api_usd REAL, billed_usd REAL,
     requested_model TEXT, observed_model TEXT, observed_effort TEXT, rounds INTEGER, native_turns INTEGER,
-    review TEXT
+    review TEXT, blocking INTEGER
 );
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts (task);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_session
@@ -140,6 +140,16 @@ def active_task(provider, session):
     return dict(row) if row else None
 
 
+def latest_routed_root(provider, session):
+    if not (Path(resolve_data_dir()) / DB_NAME).is_file():
+        return None
+    with connect() as db:
+        row = db.execute("""SELECT root FROM tasks WHERE provider=? AND session=? AND route IS NOT NULL
+                            ORDER BY started DESC, rowid DESC""",
+                         (provider, session)).fetchone()
+    return row["root"] if row else None
+
+
 def isolation_reason(provider, session, repo, root, claim=False):
     current = active_task(provider, session) if session else None
     if current and "critical" in (current["kind"], json.loads(current["route"] or "{}").get("kind")):
@@ -218,6 +228,11 @@ def label_review(attempts, outcome):
         db.executemany("UPDATE attempts SET review=? WHERE id=?", ((outcome, attempt) for attempt in attempts))
 
 
+def record_review_outcome(attempt, blocking):
+    with connect() as db, db:
+        db.execute("UPDATE attempts SET blocking=? WHERE id=?", (blocking, attempt))
+
+
 def editor_sessions(task):
     with connect() as db:
         return {row["session"] for row in db.execute(
@@ -292,28 +307,32 @@ def blocked_review_totals(provider, since):
     return {"calls": sum(row["calls"] for row in groups), "groups": groups}
 
 
-def proof_matches(row, proof):
+def stale_part(row, proof):
     """Validate the checked revision and all required gate generations while holding the writer."""
     root = Path(row["root"])
     base = proof["base"]
     try:
         route = json.loads(row["route"] or "{}")
         if route and route.get("base") != base:
-            return False
+            return "base"
+        if policy.git_text(root, "rev-parse", "HEAD") != proof.get("head"):
+            return "HEAD"
         data = policy.read_policy(root, base)
         current = policy.snapshot(root, base, data)
-        risk = policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
+        if current["fingerprint"] != proof["fingerprint"]:
+            return "change"
+        risk =policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
         checks = policy.selected(data.get("checks", []), current["paths"], risk)
         benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
         extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, proof["fingerprint"])
         required = {check["id"] for check in checks} | set(extra.values())
         saved = proof.get("check_generations")
-        return (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
-                and isinstance(saved, dict) and required.issubset(saved)
-                and current["fingerprint"] == proof["fingerprint"] and not policy.invalidated_checks(root, saved)
-                and policy.git_text(root, "rev-parse", "HEAD") == proof.get("head"))
+        valid = (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
+                 and isinstance(saved, dict) and required.issubset(saved)
+                 and not policy.invalidated_checks(root, saved))
+        return None if valid else "required gates"
     except (OSError, TypeError, ValueError, WorkflowError):
-        return False
+        return "change"
 
 
 def publish_verification(task, provider, result, count_check, finish_as=None, on_pass=None):
@@ -324,9 +343,10 @@ def publish_verification(task, provider, result, count_check, finish_as=None, on
                          (task, provider)).fetchone()
         if row is None:
             raise WorkflowError("Cannot record verification for an inactive task")
-        if result["status"] == "pass" and not proof_matches(row, result):
+        part = stale_part(row, result) if result["status"] == "pass" else None
+        if part:
             stale = {"id": "snapshot", "status": "pending",
-                     "detail": "The verified HEAD, change, route or required gates changed before publication."}
+                     "detail": f"A verification input changed before publication: {part}."}
             result = {**result, "status": "pending", "checks": [*result["checks"], stale]}
             result.pop("review", None)
         passed = result["status"] == "pass"
@@ -382,7 +402,7 @@ def confirmed(db, row, status):
              "risk": row["checked_risk"], "check_generations": generations}
     if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
             or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
-            or not proof_matches(row, proof)):
+            or stale_part(row, proof)):
         return "unverified"
     return status
 
@@ -521,7 +541,7 @@ def task_rows(provider, since=0, repo=None):
         attempts = {}
         for row in db.execute(f"""
             SELECT id, task, role, duration, status, session, model, effort, usage, api_usd, billed_usd,
-                   requested_model, observed_model, observed_effort, rounds, native_turns, review
+                   requested_model, observed_model, observed_effort, rounds, native_turns, review, blocking
             FROM attempts WHERE task IN (SELECT id FROM tasks WHERE {where}) ORDER BY started
         """, args):
             attempt = dict(row)

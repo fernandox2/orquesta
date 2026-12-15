@@ -21,6 +21,7 @@ from orquesta_usage import (
 NAME = "claude"
 PIN_KEY = "orquesta.claudeModel"
 REVIEW_VARIANTS = ("full", "compact", "focused")
+COMPACT_SUGGESTION_TOKENS = 200000
 USAGE_KEYS = {
     "input": "input_tokens",
     "cached": "cache_read_input_tokens",
@@ -160,11 +161,17 @@ def context_notice(transcript, root):
         return ""
     if budget <= 0 or tokens < budget:
         return ""
-    return (
+    notice = (
         f" This conversation's context is {tokens:,} tokens. Delegate broad reading to Explore and"
         " multi-file implementation to orquesta run; suggest /clear or a new orquesta task only if"
         " this prompt starts unrelated work."
     )
+    if tokens > COMPACT_SUGGESTION_TOKENS:
+        notice += (
+            " When this prompt starts new work, suggest /compact to the user at the end of the turn,"
+            " with a focus on what continues."
+        )
+    return notice
 
 
 def summarize_usage(rows):

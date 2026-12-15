@@ -314,6 +314,46 @@ class ConfigureTests(OrquestaTestCase):
         self.assertIn("has an unexpected structure", output)
         self.assertEqual(self.config()["env"], ["not", "an", "object"])
 
+    def test_compact_window_is_written_and_removed_only_when_configure_set_it(self):
+        write_file(self.settings, json.dumps({"language": "spanish"}))
+        before = self.snapshot()
+        preview = self.configure("--compact-window", "200000", "--dry-run")
+        self.assertIn("Would apply: settings.json: autoCompactWindow set to 200000", preview)
+        self.assertEqual(self.snapshot(), before)
+        self.configure("--compact-window", "100000")
+        self.assertEqual(self.config(), {"language": "spanish", "autoCompactWindow": 100000})
+        self.assertEqual(self.state()["compact_window"], 100000)
+        self.configure("--subagent-model")
+        self.assertEqual(self.config()["autoCompactWindow"], 100000)
+        self.configure("--remove")
+        self.assertEqual(self.config(), {"language": "spanish"})
+
+    def test_compact_window_off_removes_the_key(self):
+        write_file(self.settings, json.dumps({"autoCompactWindow": 300000}))
+        self.assertIn("autoCompactWindow removed", self.configure("--compact-window", "off"))
+        self.assertEqual(self.config(), {})
+        self.assertIn("No changes", self.configure("--compact-window", "off"))
+
+    def test_compact_window_set_by_the_user_survives_remove(self):
+        write_file(self.settings, json.dumps({"autoCompactWindow": 200000}))
+        self.assertIn("No changes", self.configure("--compact-window", "200000"))
+        self.configure("--remove")
+        self.assertEqual(self.config(), {"autoCompactWindow": 200000})
+        self.configure("--compact-window", "150000")
+        write_file(self.settings, json.dumps({"autoCompactWindow": 250000}))
+        self.configure("--remove")
+        self.assertEqual(self.config(), {"autoCompactWindow": 250000})
+
+    def test_compact_window_rejects_invalid_values(self):
+        before = self.snapshot()
+        for args in (("--compact-window",), ("--compact-window", "99999"), ("--compact-window", "1e6"),
+                     ("--compact-window", "--dry-run"), ("--remove", "--compact-window", "off")):
+            with self.subTest(args=args):
+                result = self.run_orquesta("configure", *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("orquesta configure:", result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_remove_dry_run_then_remove(self):
         self.configure("--all", "--auto-cleanup")
         before = self.snapshot()

@@ -133,6 +133,15 @@ says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
 
+Each arm's configuration directory is removed with the arm. To keep its
+transcripts, add `--traces DIR` to a live `--e2e` run. The runner copies every
+`projects/**/*.jsonl` of the arm (the director session, its subagents and every
+managed run) to `DIR/<case>/<trial>/<arm>/`, and records that path, relative to
+`DIR`, as `traces` in the arm's measurement. Settings and credentials are not
+copied, and the login token is replaced with `[redacted]` in the copies. The
+transcripts still hold prompts, code and command output, so review them before
+sharing.
+
 The arms run with `bypassPermissions` and are not sandboxed: separate directories,
 the plugin copy and the cleared `PWD` keep the answers out of their way, but an
 agent that searched the whole disk could still find this repository.
@@ -269,6 +278,117 @@ Orquesta, grows far beyond what these cases reached, and a director that adds
 much less context per task than this one did. With one run per case, the result
 shows a direction, not an estimate. Two pairs ran with Claude Code alone first.
 [Results](results/claude-e2e-long-pilot-rc8.json)
+
+## Field study
+
+`scripts/field_study.py` is an internal measurement of Orquesta on your own
+usage. It runs locally, reads only your Orquesta ledger and Claude Code
+transcripts, and sends nothing: the results stay on your machine unless you share
+them. Its output holds aggregates only, never prompts, paths or session IDs.
+
+```sh
+python3 scripts/field_study.py --days 30
+python3 scripts/field_study.py --metrics report.json --json
+```
+
+`--days` (default 30) is the period asked of `orquesta metrics report`.
+`--metrics` reads a saved `orquesta metrics report --json` instead. Accounts come
+from `ORQUESTA_ACCOUNTS`, or `~/.claude` and `~/.claude-*`.
+
+The ledger and the transcripts are joined by the task ID that the
+`UserPromptSubmit` hook adds to the director session. A task counts when all of
+its director requests are Opus. Only those are priced, with Opus 5.5 list-price
+equivalents per million tokens: input 4, 1-hour cache write 8, cache read 0.2 and
+output 20. These prices reproduce exactly the costs Claude Code reported for the
+benchmark arms. Managed runs use their recorded `api_usd`. Every section below
+uses these matched tasks. The coverage line says
+how many ledger tasks and managed transcripts were found; check it before reading
+the rest.
+
+- **Starting context.** The context of the first Opus request in each director
+  session with a matched task: the median, minimum and maximum. A resumed
+  session counts once with the session it continues. The starting context holds
+  the system prompt, tool definitions, MCP server instructions, the skills and
+  agents listings, and CLAUDE.md files and memory; `/context` in a new session
+  shows its breakdown. Its re-reading share is, over every priced request, the
+  smaller of the request's context and the median start at the cache read price,
+  over the director spend. The estimated saving per 10K tokens removed from it
+  is 10K at the cache read price for every priced request, plus 10K at the
+  1-hour cache write price for every cache rebuild: a priced request that writes
+  at least half the median start to the cache.
+- **Context regimes.** Tasks and spend by the context at the task's first
+  request. The re-reading share is each request's whole context at the cache read
+  price, over the director spend.
+- **Delegation.** For each task with implement or retry attempts, the cost of
+  doing the same work in the director's session is estimated from the
+  implementer's transcripts, at the director's context when it called
+  `orquesta run`. The net saving subtracts the implementer's cost and the
+  director's Orquesta overhead: re-reading the context for each `orquesta`
+  command, and writing and later re-reading the commands, their output and what
+  the Skill tool returned. A task missing an implementer transcript or cost is
+  left out.
+
+  | Scenario | Director requests | Output | Cache writes | Carry |
+  |---|---|---|---|---|
+  | `upper` | all of the implementer's | 100% | all after the first request's context | yes |
+  | `central` | 1/3 | 65% | context growth to its peak | yes |
+  | `central-no-carry` | 1/3 | 65% | context growth to its peak | no |
+  | `lower` | 1/5 | 50% | context growth to its peak | no |
+
+  Carry is the director re-reading the work's context in its later requests until
+  the next compaction, detected from compaction events, compact summaries or a
+  context drop of more than 40% from above 30K tokens.
+- **Reviews.** Count and cost in matched tasks, and the tasks with more
+  than one. They are also grouped by the mode and reason of the `review` field.
+  For reviews with a recorded outcome, it gives their count and cost and those
+  with at least one blocking finding. A repeat after a pass is a review that
+  followed one without blocking findings in the same task. A fix loop is a task
+  where a review with blocking findings was later followed by one without.
+  Older rows, failed reviews and compact passes that asked for a full review
+  have no outcome.
+- **Compaction.** A simulation over the requests of matched tasks, in session
+  order, that compacts at a task boundary when the context
+  exceeds 100K, 150K or 200K tokens. Each compaction costs one read of the
+  context, 8K output tokens and a 20K-token summary write. The context then
+  continues from 20K with the same growth, until the session's next real
+  compaction.
+
+These are estimates, not a matched comparison. The scenario factors are
+assumptions, nothing measures whether a director or a compacted session would
+have produced the same result, and skill instructions that Claude Code loads
+outside the tool result are not counted in the overhead.
+
+### Maintainer's account
+
+`scripts/field_study.py` at 3.1.0-rc.9 ran on the maintainer's account. It covered 5.6 days and matched 922 of 995 ledger tasks to their transcripts. That gave 42 director sessions, plus 243 of 244 managed transcripts. Amounts are left out. Each share is of the director's spend in matched tasks unless it says otherwise.
+
+| Measure | Result |
+|---|---|
+| Director's starting context | median 81K tokens (57K to 89K) |
+| Re-reading the starting context | 17% |
+| Each 10K tokens removed from the start | 3.1% |
+| Re-reading accumulated context | 51% |
+| Tasks that started above 200K tokens | 74% of tasks, 67% of director spend |
+| Independent reviews | 13%: 128 reviews in 113 tasks, 11 tasks with more than one |
+| Managed implementer runs, in the 48 delegated tasks measured | 4.9% |
+
+48 of the 50 delegated tasks could be measured. For each scenario, the table gives the cost of the implementers plus the director's Orquesta overhead. That cost is a share of the estimated cost of doing the same work in the director's session.
+
+| Scenario | Delegation cost | Tasks that saved |
+|---|---|---|
+| `upper` | 30% | 46 of 48 |
+| `central` | 43% | 46 of 48 |
+| `central-no-carry` | 65% | 44 of 48 |
+| `lower` | 78% | 44 of 48 |
+
+The simulation compacted at task boundaries. Net of the compaction's own cost, it saved this share of the director's spend:
+- above 200K tokens, 17%, with about 20 compactions a day;
+- above 150K tokens, 20%;
+- above 100K tokens, 21%.
+
+116 reviews have a recorded mode. Of those, 78 were full because the task was critical, and 21 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
+
+The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, 41 of the 48 measured delegated tasks were handed off with more than 200K tokens of context. For those 41 alone, delegation cost 31 to 78% (45% central). Together, the two results suggest that delegation pays only when the director's context is large.
 
 ## Claude Python experiment
 

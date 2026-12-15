@@ -369,6 +369,19 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
     }
 
 
+def copy_traces(env, destination):
+    config = Path(env["CLAUDE_CONFIG_DIR"])
+    secret = env.get("CLAUDE_CODE_OAUTH_TOKEN", "").encode()
+    destination.mkdir(parents=True, exist_ok=True)
+    for source in config.glob("projects/**/*.jsonl"):
+        if source.is_symlink() or not source.is_file():
+            continue
+        content = source.read_bytes()
+        target = destination / source.relative_to(config)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.replace(secret, b"[redacted]") if secret else content)
+
+
 def run_case(args, case, iteration, collection, campaign=None):
     task = json.loads((case / "task.json").read_text(encoding="utf-8"))
     if "budget_seconds" in task:
@@ -385,6 +398,7 @@ def run_case(args, case, iteration, collection, campaign=None):
         offset = iteration % len(arms)
         arms = arms[offset:] + arms[:offset]
         results = {}
+        trial_id = str(uuid.uuid4())
         expected_base = None
         provider_name = collection.get("provider")
         settings = collection.get("settings")
@@ -423,6 +437,10 @@ def run_case(args, case, iteration, collection, campaign=None):
                         raise RuntimeError("claude shares a PATH directory with an installed orquesta; separate them")
                     measurement = run_e2e_arm(args, project, arm_env, base, case, prompt, name,
                                               args.max_run_usd, plugin)
+                    if getattr(args, "traces", None):
+                        traces = Path(case.name, trial_id, name)
+                        copy_traces(arm_env, args.traces / traces)
+                        measurement["traces"] = traces.as_posix()
                     results[name] = measurement
                     if measurement["usd"] is None:
                         campaign["stop"] = f"unknown cost in {case.name} {name}, so the cap cannot be enforced"
@@ -459,7 +477,7 @@ def run_case(args, case, iteration, collection, campaign=None):
             print(f"{case.name}: reproducible base {expected_base} rejected by the grader")
             return None
         trial = {
-            "trial": str(uuid.uuid4()), "provider": provider_name, "case": case.name,
+            "trial": trial_id, "provider": provider_name, "case": case.name,
             "split": args.split, "kind": task["kind"], "budget_seconds": args.budget, "base": expected_base,
             "brief_hash": hashlib.sha256(prompt.encode()).hexdigest(), "order": list(arms),
             "max_retries": args.retries, **collection, **results,
@@ -521,6 +539,8 @@ def main():
     parser.add_argument("--max-cost-usd", type=float, help="campaign cap, required for live --e2e runs")
     parser.add_argument("--max-run-usd", type=float, default=5.0, help="director cap per arm")
     parser.add_argument("--save-patches", action="store_true", help="include benchmark patches in the results")
+    parser.add_argument("--traces", type=lambda p: Path(p).resolve(),
+                        help="keep each live --e2e arm's transcripts in this directory")
     parser.add_argument("--offline", action="store_true", help="validate fixture setup without any model calls")
     args = parser.parse_args()
     if args.budget is None:
@@ -541,6 +561,8 @@ def main():
     if not args.offline and any((name in long_cases) != (args.split == "long") for name in selected):
         parser.error("long cases require --split long, which takes no other cases")
     live_e2e = args.e2e and not args.offline
+    if args.traces and not live_e2e:
+        parser.error("--traces requires a live --e2e run")
     if live_e2e:
         if IS_WINDOWS:
             parser.error("live --e2e runs are not supported on Windows: configure would change your user PATH")

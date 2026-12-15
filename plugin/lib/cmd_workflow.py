@@ -141,6 +141,17 @@ def print_plan(decision, source):
                  if estimate["tokens_per_acceptance"] is not None else ""))
 
 
+def routed_base(root, task, name, requested, routed):
+    trees = {policy.git_text(root, "rev-parse", "--verify", f"{commit}^{{tree}}") for commit in (requested, routed)}
+    if len(trees) > 1:
+        raise policy.WorkflowError(
+            f"--base {name} ({requested}) differs from {routed}, the base task {task} was routed against. "
+            f"Route the task again with --base {name}, or omit --base"
+        )
+    # The fingerprint covers the base commit, and Stop recomputes it from the routed one.
+    return routed
+
+
 def action_context(command, args):
     root = policy.repo_root()
     repo = workflow.identity(root)
@@ -157,6 +168,8 @@ def action_context(command, args):
     required = command not in ("route",) and not (command == "run" and kind == "query")
     try:
         base = policy.base_commit(root, args.base or (previous.get("base") if previous else None))
+        if command in ("review", "verify") and args.base and previous and previous.get("base"):
+            base = routed_base(root, args.task, args.base, base, previous["base"])
         data, source = policy.load_policy(root, base, required=required, allow_local=not getattr(args, "ci", False))
     except (policy.WorkflowError, OSError) as error:
         if not worktree:

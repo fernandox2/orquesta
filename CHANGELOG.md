@@ -2,6 +2,18 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0-rc.9 · 2026-12-14
+
+- **Equivalent bases.** `orquesta review` and `orquesta verify` no longer discard a passing result when `--base` names another commit with the same tree as the routed base. A base with a different tree is now refused before any check or model runs. The publication error names what changed: base, HEAD, change or required gates.
+- **Benchmark transcripts.** `scripts/benchmark.py --e2e --traces DIR` keeps each arm's transcripts. [End-to-end trials](benchmark/README.md#end-to-end-trials)
+- **Field study.** `scripts/field_study.py` estimates context, delegation, review and compaction costs from your local ledger and transcripts. Every section uses the tasks matched to their transcripts. [Field study](benchmark/README.md#field-study)
+- **Review answers.** A review that puts prose around its findings is no longer discarded. When the whole answer is not a valid findings object, the last fenced `json` block is read, or without one the last JSON object in the text, under the same validation.
+- **Review outcomes.** Each review attempt with a parsed verdict records its blocking finding count, shown as `blocking` in `orquesta metrics report --json`. The field study reports reviews by mode and reason, those with blocking findings, repeats after a pass and fix loops.
+- **Earlier compaction.** `orquesta configure --compact-window N` sets `autoCompactWindow` (at least 100000) in the account's settings, and `off` removes it. `--remove` removes it only if configure set it.
+- **Compaction summaries.** With routing on, a `PreCompact` hook asks the summary to keep Orquesta's working state, including the latest task's worktree and branch.
+- **Compaction suggestion.** Above 200,000 tokens of context, the context notice also asks the director to suggest `/compact` when a prompt starts new work.
+- **Field study results.** Published the maintainer's account results as shares, without amounts. [Maintainer's account](benchmark/README.md#maintainers-account)
+
 ## 3.1.0-rc.8 · 2026-12-14
 
 - **Long-task benchmark.** `scripts/benchmark.py --split long` runs three multi-module tasks on a shared inventory library: a feature, a bug hunt and a refactor. A case can name a shared project and set its own `budget_seconds`. `orquesta benchmark` reads these pairs; the release check does not count them. [Long tasks](benchmark/README.md#long-tasks)
