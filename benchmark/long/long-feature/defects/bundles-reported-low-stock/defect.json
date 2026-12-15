@@ -1,0 +1,5 @@
+{
+  "description": "Bundles, which hold no stock of their own, are listed as running low.",
+  "files": ["inventory/catalog.py"],
+  "tests": ["tests/test_bundles.py"]
+}

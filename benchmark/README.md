@@ -279,6 +279,107 @@ much less context per task than this one did. With one run per case, the result
 shows a direction, not an estimate. Two pairs ran with Claude Code alone first.
 [Results](results/claude-e2e-long-pilot-rc8.json)
 
+## Review check
+
+The review check measures whether the independent review's blocking findings
+are right, on changes whose correctness is known. For each selected case it
+builds the repository at its base, applies the reference solution, routes a new
+task with `--kind logic` and runs the bundled `orquesta review` on it with the
+case prompt as the brief. It then repeats this for each seeded defect.
+
+A reference solution is a complete change, with regression tests for the
+requirements in its brief, so that a missing test is not a reason to block it.
+
+A defect lives in `defects/<name>/`, laid out like `solution/`, and its files
+are copied over the solution. `defects/<name>/defect.json` holds a one-sentence
+`description`, the `files` that contain the bug and, optionally, the `tests` it
+also changes. Write a plausible mistake an implementer could make, a few lines
+long. Where the solution's tests expose it, add a copy of the test file without
+the assertions that do, as an implementer whose tests missed the bug would leave
+it. The project's checks must pass on the defect, or the review stops before any
+model call, and the case's hidden grader must reject it. `--offline` enforces
+both, and that the grader accepts the solution and rejects the base, for every
+case. `--offline --split long` validates only the long ones.
+
+```sh
+python3 scripts/benchmark.py --offline
+python3 scripts/benchmark.py --offline --split long
+claude setup-token
+export CLAUDE_CODE_OAUTH_TOKEN=<token>
+python3 scripts/benchmark.py --review-check --split long \
+  --max-cost-usd 5 --max-run-usd 1 --results review-check.json
+```
+
+Only holdout and long cases have solutions. A holdout case without defects
+measures false alarms only. Each review gets a temporary HOME,
+`CLAUDE_CONFIG_DIR` and `ORQUESTA_DATA`. The campaign reserves `--max-run-usd`
+plus the largest review cost so far before each review, and stops when that
+would pass `--max-cost-usd`. `--max-run-usd` does not interrupt a review that
+costs more. `--review-full` passes `--full` to every review, to compare the
+default review with a full one. Live runs are not supported on Windows.
+
+The results file lists each review with its case, variant (`solution` or the
+defect's name), review mode and reason, its blocking findings with their path,
+line and message, whether one of them names a file that contains the bug, `usd`
+and duration. Its `summary` reports, by split and overall:
+
+- false alarms: solutions with at least one blocking finding;
+- recall: defects with at least one blocking finding, and defects with one that
+  names a file with the bug;
+- cost per review.
+
+Reviews without a verdict are counted apart and left out of those figures. A
+finding on a defect counts even if it describes another problem, and a finding
+on a reference solution counts as a false alarm even if it is arguably right, so
+read the findings before drawing conclusions. These are small samples: they show
+a direction, not a rate. They never count toward the release check.
+
+### Claude 3.1.0-rc.10 measurement
+
+On December 15, 2026, the check reviewed the 5 reference solutions and 8 seeded
+defects of the three long cases and two holdout cases, `python-paging` and
+`typescript-parse-duration`. The Go case was left out because the machine had no
+Go toolchain. Each variant was reviewed with the default review and with
+`--full`, from commit `7f137fa`.
+[`claude-review-check-rc10.json`](results/claude-review-check-rc10.json) holds
+every review with its findings.
+
+| Review | Correct solutions blocked | Defects blocked | With a finding on the file with the bug | USD per review, long · holdout |
+|---|---:|---:|---:|---:|
+| Default | 0/5 | 8/8 | 8/8 | 0.19 · 0.028 |
+| Full (`--full`) | 0/5 | 8/8 | 8/8 | 0.20 · 0.049 |
+
+Every finding on a defect described the seeded bug. Most defects also got a
+second finding on the test that let the bug through.
+
+The default review is compact, and escalates to a full review when the diff is
+large or when the compact reviewer asks for more context. In the long cases it
+escalated for 6 of 9 variants, so it cost about as much as `--full`. The one
+escalation after a compact attempt cost 0.34 USD, against 0.25 USD for the same
+solution reviewed with `--full`. In the holdout cases it stayed compact and cost
+41% less. The default run on the long cases stopped at its cost cap after four
+reviews and was completed with the two remaining cases, so it reviewed the
+long-feature solution twice. Both reviews passed it.
+
+A first run, from commit `7e60a2f`, blocked 4 of 5 solutions in both modes,
+because the reference solutions had no regression tests yet. All but one of
+those findings asked for a missing or weak regression test, which the reviewer
+is told to block. The other, from a full review, found a real performance
+regression: the long-feature report reloaded the catalog once per order line.
+The tests and the fix went into the fixtures, which is why the solutions now
+pass. Because the solutions were completed after seeing what the reviewer asked
+for, 0/5 shows that the reviewer passed them once its requests were met. It is
+not an independent false-alarm rate. The results file keeps the first run.
+
+After the measurement, the branch's own review found two more gaps. The
+TypeScript solution did not test zero amounts or repeated units, and the Go
+solution, which was not measured, did not test negative parts. Both solutions
+gained those tests, and their defects a copy of the test file without the
+assertions that expose them. The TypeScript case was not measured again.
+
+Each variant was reviewed once per mode, so the figures show a direction, not a
+rate.
+
 ## Field study
 
 `scripts/field_study.py` is an internal measurement of Orquesta on your own

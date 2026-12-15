@@ -1,0 +1,5 @@
+{
+  "description": "The sales report prices stored lines without the order's coupon.",
+  "files": ["inventory/reports.py"],
+  "tests": ["tests/test_reconciliation.py"]
+}

@@ -17,6 +17,12 @@ test("parseDuration sums its parts", () => {
   assert.equal(parseDuration("30s1h"), 3630);
 });
 
+test("parseDuration accepts zero amounts and repeated units", () => {
+  assert.equal(parseDuration("0s"), 0);
+  assert.equal(parseDuration("1h0m"), 3600);
+  assert.equal(parseDuration("1m1m"), 120);
+});
+
 test("parseDuration rejects malformed input", () => {
   for (const input of ["", "10", "h", "5x", "1h 30m", "-5s"]) {
     assert.throws(() => parseDuration(input), RangeError);

@@ -1,0 +1,5 @@
+{
+  "description": "The coupon is rounded on each line instead of once on the order, which changes what is charged.",
+  "files": ["inventory/pricing.py"],
+  "tests": ["tests/test_reconciliation.py"]
+}

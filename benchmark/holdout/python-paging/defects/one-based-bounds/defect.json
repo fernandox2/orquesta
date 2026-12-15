@@ -1,0 +1,5 @@
+{
+  "description": "The bounds count items from 1, so page 1 does not start at 0.",
+  "files": ["paging.py"],
+  "tests": ["test_paging.py"]
+}
