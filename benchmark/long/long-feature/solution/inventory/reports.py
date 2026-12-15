@@ -48,6 +48,7 @@ class ReportService:
     def sales_summary(self, since=None, until=None):
         """Totals for orders placed from ``since`` to ``until``, both included."""
         summary = SalesSummary(currency=get_settings().currency)
+        bundles = {product.sku for product in self.catalog.find(include_inactive=True) if product.is_bundle}
         for order in self._sales(since, until):
             summary.orders += 1
             summary.shipping += order.shipping
@@ -59,7 +60,7 @@ class ReportService:
                 summary.discount += line.gross - net
                 summary.net += net
                 summary.tax += tax
-                table = summary.bundles if self.catalog.get(line.sku).is_bundle else summary.by_product
+                table = summary.bundles if line.sku in bundles else summary.by_product
                 row = table.setdefault(line.sku, {"quantity": 0, "net": 0})
                 row["quantity"] += line.quantity
                 row["net"] += net

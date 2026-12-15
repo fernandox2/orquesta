@@ -92,13 +92,15 @@ def overlay_defect(defect, project):
 
 def defect_files(defect):
     manifest = json.loads((defect / "defect.json").read_text(encoding="utf-8"))
-    description, files = manifest.get("description"), manifest.get("files")
+    description, files, tests = manifest.get("description"), manifest.get("files"), manifest.get("tests", [])
     overlaid = sorted(path.relative_to(defect).as_posix() for path in defect.rglob("*")
                       if path.is_file() and path.name != "defect.json" and "__pycache__" not in path.parts)
-    if (not isinstance(description, str) or not description.strip() or not overlaid
-            or not isinstance(files, list) or sorted(map(str, files)) != overlaid):
-        raise RuntimeError(f"{defect}: defect.json needs a description and exactly the files the defect changes")
-    return overlaid
+    if (not isinstance(description, str) or not description.strip()
+            or not isinstance(files, list) or not files or not isinstance(tests, list)
+            or sorted(map(str, files + tests)) != overlaid):
+        raise RuntimeError(f'{defect}: defect.json needs a description, and "files" (the bug) plus "tests" '
+                           "must list exactly the files the defect changes")
+    return overlaid, files
 
 
 def validate_solution(case, env, timeout, defect=None):
@@ -108,7 +110,7 @@ def validate_solution(case, env, timeout, defect=None):
         shutil.copytree(project_dir(case), solved)
         shutil.copytree(case / "solution", solved, dirs_exist_ok=True)
         if defect:
-            for name in defect_files(defect):
+            for name in defect_files(defect)[0]:
                 if (solved / name).is_file() and (solved / name).read_bytes() == (defect / name).read_bytes():
                     raise RuntimeError(f"{label}: {name} does not differ from the solution")
             overlay_defect(defect, solved)
@@ -597,7 +599,8 @@ def review_variant(args, case, defect, collection):
         blocking = receipt.get("blocking")
         names_defect_file = None
         if defect and blocking is not None:
-            names_defect_file = any(item.get("path") in defect_files(defect) for item in blocking)
+            bug_files = defect_files(defect)[1]
+            names_defect_file = any(item.get("path") in bug_files for item in blocking)
         record = {
             "trial": str(uuid.uuid4()), "case": case.name, "split": args.split, "variant": variant,
             "review_mode": receipt.get("mode"), "review_reason": receipt.get("reason"),
@@ -729,7 +732,7 @@ def main():
         parser.error("expected a budget from 1 to 3600 seconds and at least one run")
     splits = {"calibration": cases, "holdout": reserved, "long": long_cases}
     everything = args.offline and args.split != "long"
-    selected = args.case or list({**cases, **reserved} if everything else splits[args.split])
+    selected = args.case or list(fixtures if everything else splits[args.split])
     if not args.offline and args.split == "calibration" and any(name in reserved for name in selected):
         parser.error("reserved cases require --split holdout")
     if not args.offline and any((name in long_cases) != (args.split == "long") for name in selected):

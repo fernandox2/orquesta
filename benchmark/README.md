@@ -287,13 +287,19 @@ builds the repository at its base, applies the reference solution, routes a new
 task with `--kind logic` and runs the bundled `orquesta review` on it with the
 case prompt as the brief. It then repeats this for each seeded defect.
 
+A reference solution is a complete change, with regression tests for the
+requirements in its brief, so that a missing test is not a reason to block it.
+
 A defect lives in `defects/<name>/`, laid out like `solution/`, and its files
 are copied over the solution. `defects/<name>/defect.json` holds a one-sentence
-`description` and the `files` the defect changes. Write a plausible mistake an
-implementer could make, a few lines long. The project's checks must pass on it,
-or the review stops before any model call, and the case's hidden grader must
-reject it. `--offline` enforces both, and that the grader accepts the solution
-and rejects the base. Long cases are validated with `--offline --split long`.
+`description`, the `files` that contain the bug and, optionally, the `tests` it
+also changes. Write a plausible mistake an implementer could make, a few lines
+long. Where the solution's tests expose it, add a copy of the test file without
+the assertions that do, as an implementer whose tests missed the bug would leave
+it. The project's checks must pass on the defect, or the review stops before any
+model call, and the case's hidden grader must reject it. `--offline` enforces
+both, and that the grader accepts the solution and rejects the base, for every
+case. `--offline --split long` validates only the long ones.
 
 ```sh
 python3 scripts/benchmark.py --offline
@@ -313,7 +319,7 @@ costs more. Live runs are not supported on Windows.
 
 The results file lists each review with its case, variant (`solution` or the
 defect's name), review mode and reason, number of blocking findings, whether one
-of them names a file the defect changes, `api_usd` and duration. Its `summary`
+of them names a file that contains the bug, `api_usd` and duration. Its `summary`
 reports, by split and overall:
 
 - false alarms: solutions with at least one blocking finding;

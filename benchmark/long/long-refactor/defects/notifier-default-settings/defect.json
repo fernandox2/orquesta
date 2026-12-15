@@ -1,4 +1,5 @@
 {
   "description": "The notifier is built with default settings instead of the app's.",
-  "files": ["inventory/app.py"]
+  "files": ["inventory/app.py"],
+  "tests": ["tests/test_isolation.py"]
 }

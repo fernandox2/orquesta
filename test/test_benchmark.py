@@ -41,12 +41,15 @@ def make_case(folder, solution=None):
     return case
 
 
-def make_defect(case, content, name="off-by-one"):
+def make_defect(case, content, name="off-by-one", test=None):
     defect = case / "defects" / name
     defect.mkdir(parents=True)
     (defect / "value.py").write_text(content, encoding="utf-8")
-    (defect / "defect.json").write_text(json.dumps({"description": "Wrong value", "files": ["value.py"]}),
-                                        encoding="utf-8")
+    manifest = {"description": "Wrong value", "files": ["value.py"]}
+    if test:
+        (defect / "test_value.py").write_text(test, encoding="utf-8")
+        manifest["tests"] = ["test_value.py"]
+    (defect / "defect.json").write_text(json.dumps(manifest), encoding="utf-8")
     return defect
 
 
@@ -280,7 +283,7 @@ class EndToEndTests(unittest.TestCase):
                          ["long-bughunt", "long-feature", "long-refactor"])
         default = self.selected("--offline")
         self.assertIn("python-page", default)
-        self.assertNotIn("long-feature", default)
+        self.assertIn("long-feature", default)
 
     def test_live_runs_do_not_mix_long_and_other_cases(self):
         self.assertIn("require --split long", self.rejection("--case", "long-feature"))
@@ -565,6 +568,22 @@ class EndToEndTests(unittest.TestCase):
             with self.subTest(content=content, files=files), self.assertRaisesRegex(RuntimeError, message):
                 validate_solution(case, GIT_ENV, 60, defect)
 
+    def test_a_defect_may_list_a_weakened_test_apart_from_the_bug(self):
+        case = make_case(self.folder, "VALUE = 2\n")
+        (case / "solution" / "test_value.py").write_text("STRICT = True\n", encoding="utf-8")
+        defect = make_defect(case, "VALUE = 3\n", test="STRICT = False\n")
+        validate_solution(case, GIT_ENV, 60, defect)
+        for test, manifest, message in (
+            ("STRICT = True\n", {"tests": ["test_value.py"]}, "test_value.py does not differ"),
+            ("STRICT = False\n", {}, "exactly the files"),
+            ("STRICT = False\n", {"files": [], "tests": ["test_value.py", "value.py"]}, "exactly the files"),
+        ):
+            (defect / "test_value.py").write_text(test, encoding="utf-8")
+            (defect / "defect.json").write_text(
+                json.dumps({"description": "Wrong", "files": ["value.py"], **manifest}), encoding="utf-8")
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(RuntimeError, message):
+                validate_solution(case, GIT_ENV, 60, defect)
+
     def test_offline_runs_validate_every_defect(self):
         case = make_case(self.folder, "VALUE = 2\n")
         make_defect(case, "VALUE = 2 \n")
@@ -647,6 +666,8 @@ import uuid
 
 brief = sys.stdin.read()
 blocking = [{"path": "value.py", "line": 1, "message": "Wrong value"}] if "+VALUE = 3" in brief else []
+if "+VALUE = 4" in brief:
+    blocking = [{"path": "test_value.py", "line": 1, "message": "Weak test"}]
 content = {"blocking": blocking}
 if not ARGV[ARGV.index("--tools") + 1]:
     content["needs_full_review"] = False
@@ -659,12 +680,12 @@ print(json.dumps({"subtype": "success", "result": json.dumps(content), "total_co
 
 @unittest.skipIf(os.name == "nt", "live --review-check runs are not supported on Windows")
 class ReviewCheckTests(OrquestaTestCase):
-    def check(self, cap):
+    def check(self, cap, value="VALUE = 3\n", test=None):
         self.fake("claude", REVIEWING_CLAUDE)
         folder = Path(self.tmp)
         case = make_case(folder, "VALUE = 2\n")
         (case / "project" / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
-        make_defect(case, "VALUE = 3\n")
+        make_defect(case, value, test=test)
         args = Namespace(runs=1, split="holdout", budget=60, max_cost_usd=cap, max_run_usd=1.0,
                          results=folder / "results.json", review_full=False)
         output = io.StringIO()
@@ -690,6 +711,12 @@ class ReviewCheckTests(OrquestaTestCase):
         self.assertNotIn("pairs", data)
         self.assertIn("overall: 0/1 false alarms · recall 1/1, 1/1 naming a defect file", output)
         self.assertEqual(output.splitlines()[-1], "0.01 USD spent")
+
+    def test_a_finding_on_a_weakened_test_does_not_name_the_defect_file(self):
+        data, _ = self.check(10, "VALUE = 4\n", test="STRICT = False\n")
+        defect = data["reviews"][1]
+        self.assertEqual((defect["blocking"], defect["findings"][0]["path"], defect["names_defect_file"]),
+                         (1, "test_value.py", False))
 
     def test_the_cap_reserves_the_largest_review_on_top_of_the_run_limit(self):
         data, output = self.check(1.008)
