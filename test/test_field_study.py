@@ -72,7 +72,7 @@ class FieldStudyTests(OrquestaTestCase):
                 attempt("review-compact", "first-review", 0.05),
                 attempt("review", "second-review", 0.02),
             ]},
-            {"id": UNSEEN, "started": now, "attempts": []},
+            {"id": UNSEEN, "started": now, "attempts": [attempt("review", None, 9.0)]},
         ]}))
 
     def transcript(self, session, events):
@@ -128,7 +128,16 @@ class FieldStudyTests(OrquestaTestCase):
         reviews = result["reviews"]
         self.assertEqual((reviews["count"], reviews["tasks"], reviews["tasks_with_more_than_one"]), (2, 1, 1))
         self.assert_usd(reviews["usd"], 0.07)
-        low, middle, high = result["compaction"]
+        self.assertEqual([(row["compactions"], row["reread_avoided_usd"]) for row in result["compaction"]],
+                         [(0, 0.0)] * 3)
+
+    def test_compaction_counts_only_requests_of_matched_tasks(self):
+        self.transcript("director-session", [
+            *prompt(DIRECT), request("d1", read=130_000),
+            *prompt(UNTRACKED), request("u1", read=140_000),
+            *prompt(DELEGATED), request("g1", read=150_000),
+        ])
+        low, middle, high = json.loads(self.run_study("--json"))["compaction"]
         self.assertEqual((low["compactions"], middle["compactions"], high["compactions"]), (1, 0, 0))
         self.assert_usd(low["cost_usd"], 0.346)
         self.assert_usd(low["reread_avoided_usd"], 0.022)

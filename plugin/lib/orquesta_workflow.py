@@ -1,5 +1,6 @@
 import difflib
 import json
+import re
 import sys
 import time
 import uuid
@@ -51,6 +52,7 @@ DELTA_REVIEW = (
     '{"blocking":[],"needs_full_review":true}. Otherwise return JSON with needs_full_review:false and '
     'a blocking array of confirmed findings, each with repository-relative path, positive line and message.'
 )
+FENCED_JSON = re.compile(r"^[ \t]*```json[ \t\r]*\n(.*?)^[ \t]*```", re.IGNORECASE | re.MULTILINE | re.DOTALL)
 MAX_COMPACT_PATCH = 16_384
 MAX_COMPACT_GUIDANCE = 16_384
 DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
@@ -163,20 +165,39 @@ def failure(role, result):
     return policy.WorkflowError(f"{role} failed: {detail.strip()[-700:]}")
 
 
-def review_response(result):
-    text = result["text"].strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = text.partition("\n")[2][:-3].strip()
-    response = json_object(text)
+def valid_findings(response):
     blocking = response.get("blocking")
-    if not isinstance(blocking, list) or not all(
+    return isinstance(blocking, list) and all(
         isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
         and not Path(item["path"]).is_absolute() and ".." not in Path(item["path"]).parts
         and type(item.get("line")) is int and item["line"] > 0
         and isinstance(item.get("message"), str) and item["message"].strip() for item in blocking
-    ):
-        return {}
-    return response
+    )
+
+
+def last_json_object(text):
+    decoder = json.JSONDecoder()
+    found = {}
+    position = text.find("{")
+    while position >= 0:
+        try:
+            found, end = decoder.raw_decode(text, position)
+        except ValueError:
+            end = position + 1
+        position = text.find("{", end)
+    return found
+
+
+def review_response(result):
+    text = result["text"].strip()
+    whole = text
+    if whole.startswith("```") and whole.endswith("```"):
+        whole = whole.partition("\n")[2][:-3].strip()
+    response = json_object(whole)
+    if not valid_findings(response):
+        fenced = FENCED_JSON.findall(text)
+        response = json_object(fenced[-1]) if fenced else last_json_object(text)
+    return response if valid_findings(response) else {}
 
 
 def require_current_checks(root, report):

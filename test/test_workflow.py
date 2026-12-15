@@ -681,6 +681,26 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIn("modified during focused testing", result.stdout + result.stderr)
         self.assertEqual(len(self.fake_calls("claude")), 1)
 
+    def test_review_answers_with_prose_around_the_findings(self):
+        import orquesta_workflow as workflow
+        finding = {"path": "code.py", "line": 1, "message": "Wrong answer {value}"}
+        found = {"blocking": [finding]}
+        clean = {"blocking": []}
+        fence = "```json\n{}\n```".format
+        cases = (
+            ("fenced after prose", "Revisé el diff:\n\n" + fence(json.dumps(found)), found),
+            ("fenced before prose", fence(json.dumps(found)) + "\nThat is all, see {}.", found),
+            ("last fence wins", fence(json.dumps(clean)) + "\nCorrection:\n" + fence(json.dumps(found)), found),
+            ("unfenced", f"Draft {json.dumps(clean)}\nFinal: {json.dumps(found)} Done {{sic}}.", found),
+            ("invalid fence", "Result:\n" + fence('{"blocking":[{"path":"code.py","line":0,"message":"x"}]}'), {}),
+            ("invalid last fence", fence(json.dumps(found)) + "\n" + fence('{"blocking":"none"}'), {}),
+            ("invalid object", 'Result: {"blocking":"none"}', {}),
+            ("no object", "No findings.", {}),
+        )
+        for name, text, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(workflow.review_response({"text": text}), expected)
+
     def test_stale_required_check_never_starts_a_reviewer_or_its_fallback(self):
         import cmd_workflow as cli
         import orquesta_policy as policy

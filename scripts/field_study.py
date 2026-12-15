@@ -232,14 +232,14 @@ def economics(measured):
     }
 
 
-def compaction(sessions, threshold):
+def compaction(sessions, matched, threshold):
     count, cost, avoided = 0, 0.0, 0.0
     for requests, _ in sessions:
         removed, previous = 0, None
-        for request in (request for request in requests if "opus" in request["model"]):
+        for request in (request for request in requests if request["task"] in matched):
             if previous and request["epoch"] != previous["epoch"]:
                 removed = 0
-            elif previous and request["task"] != previous["task"] and request["task"]:
+            elif previous and request["task"] != previous["task"]:
                 context = max(0, previous["context"] - removed)
                 if context > threshold:
                     count += 1
@@ -344,7 +344,7 @@ def study(report, accounts):
         regimes.append(row)
 
     measured = [item for item in (delegation(matched[task], ledger[task], profiles) for task in delegated) if item]
-    reviews = [with_role(task, "review", "review-compact") for task in ledger.values()]
+    reviews = [with_role(ledger[task], "review", "review-compact") for task in matched]
     starting = starting_context(origins.values(), sessions, matched, director_usd)
     return {
         "coverage": {
@@ -365,7 +365,7 @@ def study(report, accounts):
             ],
         },
         "reviews": review_study(reviews),
-        "compaction": [compaction(sessions, threshold) for threshold in THRESHOLDS],
+        "compaction": [compaction(sessions, matched, threshold) for threshold in THRESHOLDS],
     }
 
 

@@ -300,7 +300,8 @@ The ledger and the transcripts are joined by the task ID that the
 its director requests are Opus. Only those are priced, with Opus 5.5 list-price
 equivalents per million tokens: input 4, 1-hour cache write 8, cache read 0.2 and
 output 20. These prices reproduce exactly the costs Claude Code reported for the
-benchmark arms. Managed runs use their recorded `api_usd`. The coverage line says
+benchmark arms. Managed runs use their recorded `api_usd`. Every section below
+uses these matched tasks. The coverage line says
 how many ledger tasks and managed transcripts were found; check it before reading
 the rest.
 
@@ -337,7 +338,7 @@ the rest.
   Carry is the director re-reading the work's context in its later requests until
   the next compaction, detected from compaction events, compact summaries or a
   context drop of more than 40% from above 30K tokens.
-- **Reviews.** Count and cost across the ledger report, and the tasks with more
+- **Reviews.** Count and cost in matched tasks, and the tasks with more
   than one. They are also grouped by the mode and reason of the `review` field.
   For reviews with a recorded outcome, it gives their count and cost and those
   with at least one blocking finding. A repeat after a pass is a review that
@@ -345,7 +346,8 @@ the rest.
   where a review with blocking findings was later followed by one without.
   Older rows, failed reviews and compact passes that asked for a full review
   have no outcome.
-- **Compaction.** A simulation that compacts at a task boundary when the context
+- **Compaction.** A simulation over the requests of matched tasks, in session
+  order, that compacts at a task boundary when the context
   exceeds 100K, 150K or 200K tokens. Each compaction costs one read of the
   context, 8K output tokens and a 20K-token summary write. The context then
   continues from 20K with the same growth, until the session's next real
@@ -367,7 +369,7 @@ outside the tool result are not counted in the overhead.
 | Each 10K tokens removed from the start | 3.1% |
 | Re-reading accumulated context | 51% |
 | Tasks that started above 200K tokens | 74% of tasks, 67% of director spend |
-| Independent reviews | 18%: 175 reviews in 158 tasks, 13 tasks with more than one |
+| Independent reviews | 13%: 128 reviews in 113 tasks, 11 tasks with more than one |
 | Managed implementer runs | 4.9% |
 
 There were 48 delegated tasks. For each scenario, the table gives the cost of the implementers plus the director's Orquesta overhead. That cost is a share of the estimated cost of doing the same work in the director's session.
@@ -380,11 +382,11 @@ There were 48 delegated tasks. For each scenario, the table gives the cost of th
 | `lower` | 78% | 44 of 48 |
 
 The simulation compacted at task boundaries. Net of the compaction's own cost, it saved this share of the director's spend:
-- above 200K tokens, 18%, with about 21 compactions a day;
+- above 200K tokens, 17%, with about 20 compactions a day;
 - above 150K tokens, 20%;
-- above 100K tokens, 22%.
+- above 100K tokens, 21%.
 
-159 reviews have a recorded mode. Of those, 94 were full because the task was critical, and 45 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
+116 reviews have a recorded mode. Of those, 78 were full because the task was critical, and 21 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
 
 The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, most tasks started above 200K tokens, and there the estimate favors delegation. Together, the two results suggest that delegation pays only when the director's context is large.
 
