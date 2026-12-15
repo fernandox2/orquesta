@@ -324,8 +324,10 @@ To lower that cost:
 - `orquesta configure --compact-window N` writes `"autoCompactWindow": N`, at least
   100000, to the account's `settings.json`, and compaction runs at about 92% of N.
   Compactions become more frequent and lose detail. `--compact-window off` removes
-  the key, and `--remove` removes it only if configure set it. `/autocompact` and
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` override the setting.
+  the key, and `--remove` removes it only if configure set it. A window that
+  `/autocompact` saved for one model under `modelSettings` takes precedence for
+  that model, and configure names those models. `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+  overrides both.
 
 ## Team setup
 

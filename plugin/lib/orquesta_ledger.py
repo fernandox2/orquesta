@@ -477,7 +477,7 @@ def capacity_error(db, account, capacity, used):
                else "another Orquesta process")
         holders.append(f"{who} (until {time.strftime('%H:%M', time.localtime(expires))} at the latest)")
     return WorkflowError(f"{prefix} ({used} of {capacity} slots in use): {'; '.join(holders)}. "
-                         "Wait for that task or for a quota reset")
+                         "Wait for a task to finish or for a quota reset")
 
 
 @contextmanager

@@ -6,6 +6,7 @@ Releases follow [semver](https://semver.org/). The Claude Code marketplace track
 
 - **Capacity errors.** When no agent slot is free, `run` and `review` name the task and worktree holding each slot and the latest time its lease ends. With a quota window at 95% or more, the error says that launches are paused until a quota reset.
 - **Fixture check.** The repository policy validates the long benchmark fixtures offline when `benchmark/` or `scripts/benchmark.py` change.
+- **Per-model compaction windows.** `orquesta configure --compact-window N` names the models whose own window, saved by `/autocompact` under `modelSettings`, takes precedence over N. With a saved `auto`, Opus 5.5 keeps compacting near 367K tokens whatever N is.
 
 ## 3.1.0-rc.10 · 2026-12-15
 

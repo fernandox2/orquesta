@@ -325,8 +325,9 @@ Para bajarlo:
   menos 100000, en el `settings.json` de la cuenta, y la compactación ocurre cerca
   del 92 % de N. Las compactaciones pasan a ser más frecuentes y pierden detalle.
   `--compact-window off` quita la clave, y `--remove` la quita solo si la puso
-  configure. `/autocompact` y `CLAUDE_CODE_AUTO_COMPACT_WINDOW` mandan sobre el
-  ajuste.
+  configure. La ventana que `/autocompact` guardó para un modelo en
+  `modelSettings` manda para ese modelo, y configure nombra esos modelos.
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` manda sobre las dos.
 
 ## En equipo
 
