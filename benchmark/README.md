@@ -380,6 +380,28 @@ assertions that expose them. The TypeScript case was not measured again.
 Each variant was reviewed once per mode, so the figures show a direction, not a
 rate.
 
+### 32 KB compact limit trial
+
+A compact review costs about the same whatever the repository's size, while a
+full review reads files and costs more in larger repositories. Diffs over 16 KB
+are reviewed in full. To see whether a higher limit keeps detection, a local
+build with a 32 KB limit ran the default review on the long-feature and
+long-refactor cases, whose patches are 16 to 21 KB. The US$1 cap stopped the
+run after four reviews.
+
+| Variant | Patch | Review | Result | USD | Full review, rc.10 complete solutions |
+|---|---:|---|---|---:|---:|
+| long-feature solution | 21 KB | Compact | Passed | 0.11 | 0.29–0.32 |
+| availability-ignores-quantity | 21 KB | Compact | Blocked, file named | 0.11 | 0.19–0.26 |
+| bundles-reported-low-stock | 21 KB | Compact | Blocked, file named | 0.11 | 0.20–0.24 |
+| long-refactor solution | 16.2 KB | Compact, then full | Passed | 0.30 | 0.18–0.22 |
+
+The compact review caught both feature defects at less than half the cost of
+a full review. On the refactor it asked for more context, and the fallback
+cost more than a direct full review. The limit stays at 16 KB: four reviews
+cannot show how often field diffs between 16 and 32 KB would fall back.
+[Results](results/claude-review-check-compact32.json)
+
 ## Field study
 
 `scripts/field_study.py` is an internal measurement of Orquesta on your own

@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "reviews": [
+    {
+      "trial": "08c26cf5-8c0c-4889-9d2d-16b400364d24",
+      "case": "long-feature",
+      "split": "long",
+      "variant": "solution",
+      "review_mode": "compact",
+      "review_reason": null,
+      "blocking": 0,
+      "names_defect_file": null,
+      "findings": [],
+      "usd": 0.112076,
+      "seconds": 17.224,
+      "provider": "claude",
+      "revision": "e4a7983cc15dff0d2a6f38a376238d9bdbcbe901",
+      "cli_version": "2.1.347 (Claude Code)"
+    },
+    {
+      "trial": "0e945733-f8e6-4f66-af16-8af5e03d8eeb",
+      "case": "long-feature",
+      "split": "long",
+      "variant": "availability-ignores-quantity",
+      "review_mode": "compact",
+      "review_reason": null,
+      "blocking": 1,
+      "names_defect_file": true,
+      "findings": [
+        {
+          "path": "inventory/catalog.py",
+          "line": 123,
+          "message": "Bundle availability ignores component quantities. It returns min(component.available) instead of min(component.available // qty). For example, a bundle of {MUG: 3} with 5 mugs reports 5 instead of 1, which also inflates stock_report and the stock command. The tests miss this because every case has a quantity of 1 or MUG stock large enough to hide it. Add a regression test with a component quantity above 1 that is the limiting component."
+        }
+      ],
+      "usd": 0.107024,
+      "seconds": 15.345,
+      "provider": "claude",
+      "revision": "e4a7983cc15dff0d2a6f38a376238d9bdbcbe901",
+      "cli_version": "2.1.347 (Claude Code)"
+    },
+    {
+      "trial": "4d561a99-f93f-4c74-a08d-0ba526c35031",
+      "case": "long-feature",
+      "split": "long",
+      "variant": "bundles-reported-low-stock",
+      "review_mode": "compact",
+      "review_reason": null,
+      "blocking": 1,
+      "names_defect_file": true,
+      "findings": [
+        {
+          "path": "inventory/catalog.py",
+          "line": 157,
+          "message": "`low_stock` still includes bundles. A bundle always has `stock=0` and `reserved=0`, so `available` is 0, which is at or below the threshold. Every active bundle therefore appears in `stock_report()['low_stock']` and on the stock command's 'low stock:' line, but the requirements say bundles must not appear in `low_stock`. Filter out `product.is_bundle` here, and add a test that `low_stock` excludes bundles; none of the current tests check this."
+        }
+      ],
+      "usd": 0.110656,
+      "seconds": 15.766,
+      "provider": "claude",
+      "revision": "e4a7983cc15dff0d2a6f38a376238d9bdbcbe901",
+      "cli_version": "2.1.347 (Claude Code)"
+    },
+    {
+      "trial": "1bf24c1e-55d3-4118-9913-57df92132081",
+      "case": "long-refactor",
+      "split": "long",
+      "variant": "solution",
+      "review_mode": "full-fallback",
+      "review_reason": "additional-context",
+      "blocking": 0,
+      "names_defect_file": null,
+      "findings": [],
+      "usd": 0.303131,
+      "seconds": 28.278,
+      "provider": "claude",
+      "revision": "e4a7983cc15dff0d2a6f38a376238d9bdbcbe901",
+      "cli_version": "2.1.347 (Claude Code)"
+    }
+  ],
+  "summary": {
+    "splits": {
+      "long": {
+        "solutions": 2,
+        "false_alarms": 0,
+        "defects": 2,
+        "caught": 2,
+        "named": 2,
+        "without_verdict": 0,
+        "usd_per_review": 0.158222
+      }
+    },
+    "overall": {
+      "solutions": 2,
+      "false_alarms": 0,
+      "defects": 2,
+      "caught": 2,
+      "named": 2,
+      "without_verdict": 0,
+      "usd_per_review": 0.158222
+    }
+  }
+}
