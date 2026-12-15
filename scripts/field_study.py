@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
 from orquesta_cuenta import trial_arm
 from orquesta_policy import number
-from orquesta_transcripciones import cuentas_claude, listar_conversaciones
+from orquesta_transcripciones import cuentas_claude, listar_conversaciones, marca_de_tiempo
 from orquesta_usage import token
 
 PRICE = {"input": 4.0, "write": 8.0, "read": 0.2, "output": 20.0}
@@ -77,29 +77,17 @@ def read_events(path):
         return
 
 
-def event_time(event):
-    stamp = event.get("timestamp")
-    if number(stamp):
-        return stamp / 1000 if stamp > 1e11 else stamp
-    if not isinstance(stamp, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp)
-        return parsed.timestamp()
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
 def parse(path):
     requests, calls = {}, defaultdict(lambda: {"count": 0, "chars": 0, "skill_chars": 0, "run_requests": []})
     pending, task, epoch, boundary = {}, None, 0, False
-    session, prompts = Path(path).stem, 0
+    session, prompts = Path(path).stem, []
     for event in read_events(path):
         kind = event.get("type")
         if isinstance(event.get("sessionId"), str) and event["sessionId"]:
             session = event["sessionId"]
         if kind == "user" and as_dict(event.get("origin")).get("kind") == "human":
-            prompts += 1
+            if isinstance(event.get("uuid"), str) and event["uuid"]:
+                prompts.append(event["uuid"])
         if kind == "attachment":
             attachment = as_dict(event.get("attachment"))
             if attachment.get("type") == "hook_additional_context":
@@ -124,7 +112,7 @@ def parse(path):
                     requests[request]["values"] = {name: max(previous[name], values[name]) for name in values}
                 else:
                     requests[request] = {"id": request, "task": task, "values": values, "model": model, "epoch": epoch,
-                                       "time": event_time(event)}
+                                       "time": marca_de_tiempo(event.get("timestamp"))}
             for block in blocks(message.get("content")):
                 if block.get("type") != "tool_use":
                     continue
@@ -393,14 +381,14 @@ def study(report, accounts, since=None, until=None, trial=False):
                if attempt.get("role") != "session" and isinstance(attempt.get("session"), str)}
     started = [task["started"] for task in ledger.values() if number(task["started"])]
     listed_from = since if since is not None else min(started, default=time.time()) - 86400
-    sessions, profiles, seen, origins, rows = [], {}, set(), {}, []
+    sessions, profiles, seen, seen_prompts, origins, rows = [], {}, set(), set(), {}, []
     for account in accounts:
         for path, role in listar_conversaciones(account, None, listed_from):
             stem = Path(path).stem
             if stem in managed:
                 profiles[stem] = profile(path) or profiles.get(stem)
             elif role == "director":
-                requests, calls, session, prompts = parse(path)
+                requests, calls, session, prompt_ids = parse(path)
                 if since is not None or until is not None:
                     begun = next((request["time"] for request in requests), None)
                     if begun is None:
@@ -414,9 +402,11 @@ def study(report, accounts, since=None, until=None, trial=False):
                 # A resumed session copies the earlier requests into its new transcript.
                 requests = [request for request in requests if request["id"] not in seen]
                 seen.update(request["id"] for request in requests)
+                prompt_ids = list(dict.fromkeys(uuid for uuid in prompt_ids if uuid not in seen_prompts))
+                seen_prompts.update(prompt_ids)
                 if requests:
                     sessions.append((requests, calls))
-                    rows.append({"session": session, "prompts": prompts, "requests": requests})
+                    rows.append({"session": session, "prompts": len(prompt_ids), "requests": requests})
     found = director_tasks(sessions, ledger)
     matched = {task: info for task, info in found.items() if info["opus"]}
     delegated = {task for task in matched if with_role(ledger[task], "implement", "retry")}

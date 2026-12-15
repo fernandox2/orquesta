@@ -6,7 +6,8 @@ import time
 import unittest
 from pathlib import Path
 
-from datetime import datetime
+from datetime import datetime, timezone
+from uuid import uuid4
 
 from support import ROOT, OrquestaTestCase, write_file
 
@@ -48,12 +49,17 @@ def sessions_in(arm, count):
     return found
 
 
-def human(session):
-    return {"type": "user", "origin": {"kind": "human"}, "sessionId": session, "message": {"content": "SECRET"}}
+def human(session, uuid=None):
+    return {"type": "user", "origin": {"kind": "human"}, "sessionId": session, "uuid": uuid or str(uuid4()),
+            "message": {"content": "SECRET"}}
 
 
-def tagged(session, events, timestamp=None):
-    return [{**event, "sessionId": session, **({"timestamp": timestamp} if timestamp else {})} for event in events]
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def tagged(session, events, epoch=None):
+    return [{**event, "sessionId": session, **({"timestamp": iso(epoch)} if epoch else {})} for event in events]
 
 
 class FieldStudyTests(OrquestaTestCase):
@@ -256,6 +262,17 @@ class FieldStudyTests(OrquestaTestCase):
         self.assertIn("ratio of USD per human prompt: 2.70 (95% interval 2.70 to 2.70)", output)
         self.assertIn("Verdict: insufficient sample", output)
         self.assertNotIn("trial", json.loads(self.run_study("--json")))
+
+    def test_resumed_session_counts_each_human_prompt_once(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        on = sessions_in("on", 1)[0]
+        self.transcript("first", tagged(on, [human(on, "p1"), request("o1", read=100_000)]))
+        self.transcript("resumed", tagged(on, [
+            human(on, "p1"), request("o1", read=100_000), human(on, "p2"), request("o2", read=100_000),
+        ]))
+        trial = json.loads(self.run_study("--json", "--trial"))["trial"]
+        self.assertEqual(trial["on"]["human_prompts"], 2)
+        self.assert_usd(trial["on"]["director_usd"], 0.04)
 
     def test_trial_verdicts_need_thirty_sessions_per_arm(self):
         (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
