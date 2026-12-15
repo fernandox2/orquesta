@@ -424,6 +424,25 @@ class WorkflowTests(OrquestaTestCase):
                     raise KeyboardInterrupt
             self.assertEqual(ledger.active_slots(account), 0)
 
+    def test_capacity_error_names_the_holder_of_each_slot(self):
+        with self.patched_environ():
+            task, _ = self.prompt_task("holder")
+            root = ledger.get_task(task, "claude")["root"]
+            with ledger.reserve("shared", 1, 1, 60, task=task):
+                with self.assertRaises(WorkflowError) as cm:
+                    with ledger.reserve("shared", 1, 1, 60):
+                        self.fail("reserved beyond capacity")
+                message = str(cm.exception)
+                self.assertIn("No capacity left", message)
+                self.assertIn(task, message)
+                self.assertIn(root, message)
+                self.assertRegex(message, r"\d\d:\d\d")
+                with self.assertRaises(WorkflowError) as cm:
+                    with ledger.reserve("shared", 0, 1, 60):
+                        self.fail("reserved while paused")
+                self.assertIn("quota", str(cm.exception))
+                self.assertNotIn(task, str(cm.exception))
+
     def test_unavailable_role_model_reports_failure_without_substituting_account_default(self):
         env = {"ORQUESTA_TEST_RETIRED": "sonnet"}
         result = self.payload("run", "--json", "--brief", "-", input="Fix it", env_extra=env, status=1)

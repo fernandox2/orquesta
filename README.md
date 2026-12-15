@@ -220,7 +220,7 @@ override the managed models for a task, use `--model` or the corresponding
 Use `--profile time` or `--profile tokens` to change the priority. In balanced
 routing, the default time margin is 10%. Available capacity comes from recent
 native measurements. A fresh observation leaves up to two slots per configured
-account profile. Unknown quota limits it to one. At 95% the plugin pauses worker launches.
+account profile. Unknown quota limits it to one. At 95% the plugin pauses worker launches. When no slot is free, the error names the task and worktree holding each slot and the latest time its lease ends.
 
 Claude reviews a logic change in compact mode when its checks pass: one
 request without tools carries the requirements, the check results, the patch
@@ -324,8 +324,10 @@ To lower that cost:
 - `orquesta configure --compact-window N` writes `"autoCompactWindow": N`, at least
   100000, to the account's `settings.json`, and compaction runs at about 92% of N.
   Compactions become more frequent and lose detail. `--compact-window off` removes
-  the key, and `--remove` removes it only if configure set it. `/autocompact` and
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` override the setting.
+  the key, and `--remove` removes it only if configure set it. A window that
+  `/autocompact` saved for one model under `modelSettings` takes precedence for
+  that model, and configure names those models. `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+  overrides both.
 
 ## Team setup
 

@@ -460,6 +460,26 @@ def active_slots(account):
                           (account, time.time())).fetchone()[0]
 
 
+def capacity_error(db, account, capacity, used):
+    prefix = "No capacity left for this account"
+    if capacity <= 0:
+        return WorkflowError(f"{prefix}. A quota window reached 95%, so launches are paused. Wait for a quota reset")
+    rows = db.execute(
+        """SELECT tasks.id, tasks.root, leases.worktree, leases.expires FROM leases
+           LEFT JOIN lease_tasks ON lease_tasks.lease=leases.id
+           LEFT JOIN tasks ON tasks.id=lease_tasks.task
+           WHERE leases.account=? AND leases.slots>0 ORDER BY leases.expires""",
+        (account,),
+    ).fetchall()
+    holders = []
+    for task, root, worktree, expires in rows:
+        who = (f"task {task} in {root}" if task else f"a run in {worktree}" if worktree
+               else "another Orquesta process")
+        holders.append(f"{who} (until {time.strftime('%H:%M', time.localtime(expires))} at the latest)")
+    return WorkflowError(f"{prefix} ({used} of {capacity} slots in use): {'; '.join(holders)}. "
+                         "Wait for a task to finish or for a quota reset")
+
+
 @contextmanager
 def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False, task=None):
     identifier = str(uuid.uuid4())
@@ -475,7 +495,7 @@ def reserve(account, capacity, requested, ttl, worktree=None, allow_serial=False
         available = capacity - used
         slots = min(available, requested) if allow_serial else requested
         if requested and not 1 <= slots <= available:
-            raise WorkflowError("No capacity left for this account. Wait for an active task or a quota reset")
+            raise capacity_error(db, account, capacity, used)
         try:
             db.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?)",
                        (identifier, account, slots, now + ttl, str(worktree) if worktree else None))

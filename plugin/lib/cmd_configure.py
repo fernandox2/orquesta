@@ -295,6 +295,13 @@ def remove_subagent_model(ajustes, ctx, hechos):
 
 def apply_compact_window(ajustes, ctx, hechos):
     window = ctx.compact_window
+    models = ajustes.get("modelSettings")
+    own = sorted(f"{model} ({entry[COMPACT_WINDOW_SETTING]})" for model, entry in models.items()
+                 if isinstance(entry, dict) and entry.get(COMPACT_WINDOW_SETTING) not in (None, window)
+                 ) if isinstance(models, dict) and window != "off" else []
+    if own:
+        ctx.avisar(f"These models keep their own {COMPACT_WINDOW_SETTING} in modelSettings, which takes precedence: "
+                   f"{', '.join(own)}. Run /autocompact {window} with each model to apply {window} to it")
     if window == "off":
         if COMPACT_WINDOW_SETTING not in ajustes:
             return

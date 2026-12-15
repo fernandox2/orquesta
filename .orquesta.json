@@ -56,6 +56,20 @@
         "-c",
         "claude plugin validate . && claude plugin validate plugin"
       ]
+    },
+    {
+      "id": "benchmark",
+      "paths": [
+        "benchmark/**",
+        "scripts/benchmark.py"
+      ],
+      "command": [
+        "python3",
+        "scripts/benchmark.py",
+        "--offline",
+        "--split",
+        "long"
+      ]
     }
   ],
   "critical_paths": [
