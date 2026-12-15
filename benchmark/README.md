@@ -304,6 +304,17 @@ benchmark arms. Managed runs use their recorded `api_usd`. The coverage line say
 how many ledger tasks and managed transcripts were found; check it before reading
 the rest.
 
+- **Starting context.** The context of the first Opus request in each director
+  session with a matched task: the median, minimum and maximum. A resumed
+  session counts once with the session it continues. The starting context holds
+  the system prompt, tool definitions, MCP server instructions, the skills and
+  agents listings, and CLAUDE.md files and memory; `/context` in a new session
+  shows its breakdown. Its re-reading share is, over every priced request, the
+  smaller of the request's context and the median start at the cache read price,
+  over the director spend. The estimated saving per 10K tokens removed from it
+  is 10K at the cache read price for every priced request, plus 10K at the
+  1-hour cache write price for every cache rebuild: a priced request that writes
+  at least half the median start to the cache.
 - **Context regimes.** Tasks and spend by the context at the task's first
   request. The re-reading share is each request's whole context at the cache read
   price, over the director spend.

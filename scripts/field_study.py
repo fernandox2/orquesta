@@ -251,13 +251,28 @@ def compaction(sessions, threshold):
             "net_saving_usd": avoided - cost}
 
 
+def starting_context(origins, sessions, matched, director_usd):
+    starts = [context for context, tasks in origins if not tasks.isdisjoint(matched)]
+    priced = [request for requests, _ in sessions for request in requests if request["task"] in matched]
+    median = statistics.median(starts) if starts else 0
+    reread_usd = usd(read=sum(min(request["context"], median) for request in priced))
+    rebuilds = sum(request["values"]["write"] >= median / 2 for request in priced)
+    return {
+        "sessions": len(starts), "median_tokens": median, "min_tokens": min(starts, default=0),
+        "max_tokens": max(starts, default=0), "reread_usd": reread_usd,
+        "reread_share": reread_usd / director_usd if director_usd else 0,
+        "priced_requests": len(priced), "cache_rebuilds": rebuilds,
+        "saving_usd_per_10k_tokens": usd(read=len(priced) * 10_000, write=rebuilds * 10_000),
+    }
+
+
 def study(report, accounts):
     ledger = ledger_tasks(report)
     managed = {attempt["session"] for task in ledger.values() for attempt in task["attempts"]
                if attempt.get("role") != "session" and isinstance(attempt.get("session"), str)}
     started = [task["started"] for task in ledger.values() if number(task["started"])]
     since = min(started, default=time.time()) - 86400
-    sessions, profiles, seen = [], {}, set()
+    sessions, profiles, seen, origins = [], {}, set(), {}
     for account in accounts:
         for path, role in listar_conversaciones(account, None, since):
             stem = Path(path).stem
@@ -265,6 +280,10 @@ def study(report, accounts):
                 profiles[stem] = profile(path) or profiles.get(stem)
             elif role == "director":
                 requests, calls = parse(path)
+                first = next((request for request in requests if "opus" in request["model"]), None)
+                if first:
+                    _, tasks = origins.setdefault(first["id"], (first["context"], set()))
+                    tasks.update(request["task"] for request in requests)
                 # A resumed session copies the earlier requests into its new transcript.
                 requests = [request for request in requests if request["id"] not in seen]
                 seen.update(request["id"] for request in requests)
@@ -292,15 +311,17 @@ def study(report, accounts):
     measured = [item for item in (delegation(matched[task], ledger[task], profiles) for task in delegated) if item]
     reviews = [with_role(task, "review", "review-compact") for task in ledger.values()]
     every_review = [attempt for attempts in reviews for attempt in attempts]
+    starting = starting_context(origins.values(), sessions, matched, director_usd)
     return {
         "coverage": {
-            "ledger_tasks": len(ledger), "director_sessions": len(sessions), "matched_tasks": len(matched),
+            "ledger_tasks": len(ledger), "director_sessions": starting["sessions"], "matched_tasks": len(matched),
             "tasks_not_opus": len(found) - len(matched), "tasks_without_transcript": len(ledger) - len(found),
             "managed_runs": len(managed),
             "managed_transcripts_found": sum(bool(work) for work in profiles.values()),
         },
         "director": {"usd": director_usd, "reread_usd": reread_usd,
                      "reread_share": reread_usd / director_usd if director_usd else 0},
+        "starting_context": starting,
         "context": regimes,
         "delegation": {
             "delegated_tasks": len(delegated), **economics(measured),
@@ -326,8 +347,17 @@ def print_study(result):
           f"{coverage['director_sessions']} director sessions · managed transcripts "
           f"{coverage['managed_transcripts_found']}/{coverage['managed_runs']}")
     print(f"Director spend US${director['usd']:.2f} · re-reading context {director['reread_share']:.0%}")
+    starting = result["starting_context"]
+    if starting["sessions"]:
+        print(f"Starting context: {starting['sessions']} director sessions · median "
+              f"{starting['median_tokens'] / 1000:.0f}K · min {starting['min_tokens'] / 1000:.0f}K · max "
+              f"{starting['max_tokens'] / 1000:.0f}K · re-reading it {starting['reread_share']:.0%} of director spend")
+        print(f"  each 10K tokens removed saves about US${starting['saving_usd_per_10k_tokens']:.2f} "
+              f"({starting['priced_requests']} priced requests, {starting['cache_rebuilds']} cache rebuilds)")
     print("\nBy director context at the start of the task:")
     for row in result["context"]:
+        if not (row["not_delegated"]["tasks"] or row["delegated"]["tasks"]):
+            continue
         for mode in ("not_delegated", "delegated"):
             group = row[mode]
             print(f"  {row['context']:9} {mode.replace('_', ' '):14} tasks {group['tasks']:4} · director "

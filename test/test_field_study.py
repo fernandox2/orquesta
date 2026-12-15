@@ -134,15 +134,39 @@ class FieldStudyTests(OrquestaTestCase):
         self.assert_usd(low["reread_avoided_usd"], 0.022)
         self.assert_usd(low["net_saving_usd"], -0.324)
 
+    def test_starting_context_covers_sessions_with_matched_tasks(self):
+        first = request("s1", written=90_000)
+        self.transcript("second-session", [request("h1", read=1000, model="claude-haiku-5-5"), *prompt(UNSEEN), first])
+        self.transcript("third-session", [*prompt(UNSEEN), request("t1", read=70_000)])
+        self.transcript("resumed-session", [*prompt(UNSEEN), first, request("s2", written=40_000, read=160_000)])
+        self.transcript("other-session", [request("o1", written=10_000)])
+        result = json.loads(self.run_study("--json"))
+        starting = result["starting_context"]
+        self.assertEqual(result["coverage"]["director_sessions"], 3)
+        self.assertEqual(
+            [starting[key] for key in ("sessions", "median_tokens", "min_tokens", "max_tokens",
+                                       "priced_requests", "cache_rebuilds")],
+            [3, 70_000, 50_000, 90_000, 6, 2],
+        )
+        self.assert_usd(starting["reread_usd"], 400_000 * 0.2 / 1e6)
+        self.assert_usd(starting["reread_share"], 0.08 / 1.408)
+        self.assert_usd(starting["saving_usd_per_10k_tokens"], (6 * 10_000 * 0.2 + 2 * 10_000 * 8) / 1e6)
+
     def test_text_output_is_aggregate_only(self):
         output = self.run_study()
         self.assertIn("2/3 ledger tasks matched", output)
         self.assertIn("managed transcripts 1/3", output)
+        self.assertIn("Starting context: 1 director sessions · median 50K · min 50K · max 50K", output)
+        self.assertIn("  50-100K ", output)
+        self.assertNotIn("  <50K ", output)
+        self.assertNotIn("  >=200K ", output)
 
     def test_tasks_without_any_transcript_and_an_unreadable_report(self):
         self.env["ORQUESTA_ACCOUNTS"] = str(Path(self.tmp) / "missing")
         result = json.loads(self.run_study("--json"))
         self.assertEqual((result["coverage"]["matched_tasks"], result["delegation"]["tasks"]), (0, 0))
+        self.assertEqual(set(result["starting_context"].values()), {0})
+        self.assertNotIn("Starting context", self.run_study())
         self.metrics.unlink()
         failed = subprocess.run(
             [sys.executable, str(Path(ROOT) / "scripts" / "field_study.py"), "--metrics", str(self.metrics)],
