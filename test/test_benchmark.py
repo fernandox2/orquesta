@@ -10,7 +10,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
-from support import ROOT
+from support import ROOT, OrquestaTestCase
 
 sys.path.insert(0, str(Path(ROOT) / "scripts"))
 from benchmark import (
@@ -530,12 +530,60 @@ class EndToEndTests(unittest.TestCase):
         with patch("benchmark.IS_WINDOWS", True):
             self.assertIn("not supported on Windows", self.rejection())
 
+    def test_traces_need_a_live_run(self):
+        self.assertIn("--traces requires a live --e2e run", self.rejection("--offline", "--traces", str(self.folder)))
+
     def test_a_good_solution_passes_offline_validation(self):
         validate_solution(make_case(self.folder, "VALUE = 2\n"), GIT_ENV, 60)
 
     def test_a_bad_solution_fails_offline_validation(self):
         with self.assertRaisesRegex(RuntimeError, "sample"):
             validate_solution(make_case(self.folder, "VALUE = 3\n"), GIT_ENV, 60)
+
+
+TRACING_CLAUDE = r"""
+from pathlib import Path
+
+config = Path(os.environ["CLAUDE_CONFIG_DIR"])
+agents = config / "projects" / "-repo" / "abc" / "subagents"
+agents.mkdir(parents=True)
+(config / "projects" / "-repo" / "abc.jsonl").write_text(
+    json.dumps({"leaked": os.environ["CLAUDE_CODE_OAUTH_TOKEN"]}) + "\n", encoding="utf-8")
+(agents / "agent-one.jsonl").write_text("{}\n", encoding="utf-8")
+(agents / "agent-one.meta.json").write_text("{}", encoding="utf-8")
+(config / ".credentials.json").write_text("{}", encoding="utf-8")
+Path("value.py").write_text("VALUE = 2\n", encoding="utf-8")
+print(json.dumps({"subtype": "success", "total_cost_usd": 1, "session_id": "abc"}))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "live --e2e runs are not supported on Windows")
+class TraceTests(OrquestaTestCase):
+    def test_each_arm_keeps_only_its_transcripts(self):
+        self.fake("claude", TRACING_CLAUDE)
+        folder = Path(self.tmp)
+        case = make_case(folder)
+        traces = folder / "traces"
+        args = Namespace(e2e=True, offline=False, variant=None, runs=1, split="calibration", budget=60, retries=0,
+                         max_cost_usd=10, max_run_usd=2.0, director_model="opus", save_patches=False, traces=traces,
+                         launcher=Path(ROOT) / "plugin" / "bin" / "orquesta", results=folder / "results.json")
+        data = {"version": 1, "pairs": []}
+        usage = ([], {"attempts": 0, "usd": 0, "tokens": 0, "retries": 0})
+        with patch.dict(os.environ, {**self.env, "CLAUDE_CODE_OAUTH_TOKEN": "secret-token"}, clear=True), \
+                patch("benchmark.configure_arm"), patch("benchmark.managed_usage", return_value=usage), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run_campaign(args, ["sample"], {"sample": case}, {"provider": "claude"}, data)
+        pair, = data["pairs"]
+        for name in ("baseline", "workflow"):
+            relative = f"sample/{pair['trial']}/{name}"
+            self.assertEqual(pair[name]["traces"], relative)
+            kept = traces / relative
+            self.assertEqual(
+                sorted(path.relative_to(kept).as_posix() for path in kept.rglob("*") if path.is_file()),
+                ["projects/-repo/abc.jsonl", "projects/-repo/abc/subagents/agent-one.jsonl"],
+            )
+            self.assertEqual(json.loads((kept / "projects" / "-repo" / "abc.jsonl").read_text(encoding="utf-8")),
+                             {"leaked": "[redacted]"})
 
 
 if __name__ == "__main__":

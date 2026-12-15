@@ -1,0 +1,377 @@
+import argparse
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin" / "lib"))
+
+from orquesta_policy import number
+from orquesta_transcripciones import cuentas_claude, listar_conversaciones
+from orquesta_usage import token
+
+PRICE = {"input": 4.0, "write": 8.0, "read": 0.2, "output": 20.0}
+USAGE_FIELDS = {"input": "input_tokens", "write": "cache_creation_input_tokens",
+                "read": "cache_read_input_tokens", "output": "output_tokens"}
+TASK_RE = re.compile(r"Orquesta task ID for this turn: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+ORQ_RE = re.compile(r"orquesta(?:\.cmd)?\S*\s+(run|review|verify|route|wait-ci|clean|task|prepare|metrics|tokens)\b")
+BUCKETS = ((50_000, "<50K"), (100_000, "50-100K"), (200_000, "100-200K"), (float("inf"), ">=200K"))
+SCENARIOS = (
+    ("upper", 1, 1.0, True, True),
+    ("central", 3, 0.65, False, True),
+    ("central-no-carry", 3, 0.65, False, False),
+    ("lower", 5, 0.5, False, False),
+)
+THRESHOLDS = (100_000, 150_000, 200_000)
+SUMMARY_TOKENS = 20_000
+COMPACTION_OUTPUT_TOKENS = 8_000
+
+
+def usd(**tokens):
+    return sum(count * PRICE[kind] for kind, count in tokens.items()) / 1e6
+
+
+def bucket(context):
+    return next(label for limit, label in BUCKETS if context < limit)
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def blocks(content):
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def text_size(content):
+    if isinstance(content, str):
+        return len(content)
+    return sum(len(str(block.get("text", ""))) for block in blocks(content))
+
+
+def read_events(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and not event.get("isSidechain"):
+                    yield event
+    except OSError:
+        return
+
+
+def parse(path):
+    requests, calls = {}, defaultdict(lambda: {"count": 0, "chars": 0, "skill_chars": 0, "run_requests": []})
+    pending, task, epoch, boundary = {}, None, 0, False
+    for event in read_events(path):
+        kind = event.get("type")
+        if kind == "attachment":
+            attachment = as_dict(event.get("attachment"))
+            if attachment.get("type") == "hook_additional_context":
+                found = TASK_RE.search(json.dumps(attachment.get("content")))
+                task = found.group(1) if found else task
+            continue
+        if kind == "system" and event.get("subtype") == "compact_boundary":
+            epoch, boundary = epoch + 1, True
+            continue
+        message = as_dict(event.get("message"))
+        if kind == "user" and event.get("isCompactSummary"):
+            epoch, boundary = epoch if boundary else epoch + 1, False
+        elif kind == "assistant":
+            model = str(message.get("model") or "")
+            usage = as_dict(message.get("usage"))
+            request = str(event.get("requestId") or message.get("id") or "")
+            if usage and request and not model.startswith("<"):
+                values = {name: usage.get(field) if token(usage.get(field)) else 0
+                          for name, field in USAGE_FIELDS.items()}
+                if request in requests:
+                    previous = requests[request]["values"]
+                    requests[request]["values"] = {name: max(previous[name], values[name]) for name in values}
+                else:
+                    requests[request] = {"id": request, "task": task, "values": values, "model": model, "epoch": epoch}
+            for block in blocks(message.get("content")):
+                if block.get("type") != "tool_use":
+                    continue
+                data = as_dict(block.get("input"))
+                if block.get("name") == "Bash":
+                    command = str(data.get("command") or "")
+                    found = ORQ_RE.search(command)
+                    if not found:
+                        continue
+                    calls[task]["count"] += 1
+                    calls[task]["chars"] += len(command)
+                    if found.group(1) == "run" and not re.search(r"--kind[ =]query", command):
+                        calls[task]["run_requests"].append(request)
+                    pending[str(block.get("id"))] = (task, "chars")
+                elif block.get("name") == "Skill" and str(data.get("skill") or "").startswith("orquesta"):
+                    pending[str(block.get("id"))] = (task, "skill_chars")
+        elif kind == "user":
+            for block in blocks(message.get("content")):
+                if block.get("type") != "tool_result":
+                    continue
+                origin = pending.pop(str(block.get("tool_use_id")), None)
+                if origin:
+                    calls[origin[0]][origin[1]] += text_size(block.get("content"))
+    previous, drops = None, 0
+    for record in requests.values():
+        values = record["values"]
+        record["context"] = values["input"] + values["write"] + values["read"]
+        if previous is not None and previous > 30_000 and record["context"] < 0.6 * previous:
+            drops += 1
+        record["epoch"] += drops
+        previous = record["context"]
+    return list(requests.values()), calls
+
+
+def profile(path):
+    requests, _ = parse(path)
+    if not requests:
+        return None
+    contexts = [request["context"] for request in requests]
+    base = contexts[0]
+    return {
+        "requests": len(contexts), "base": base, "added": max(0, contexts[-1] - base),
+        "peak": max(0, max(contexts) - base), "work_reads": sum(max(0, context - base) for context in contexts),
+        "writes": sum(request["values"]["write"] for request in requests),
+        "output": sum(request["values"]["output"] for request in requests),
+    }
+
+
+def load_report(metrics, days):
+    if metrics:
+        with open(metrics, encoding="utf-8") as stream:
+            return json.load(stream)
+    launcher = ROOT / "plugin" / "bin" / ("orquesta.cmd" if os.name == "nt" else "orquesta")
+    result = subprocess.run([str(launcher), "metrics", "report", "--json", "--since", f"{days}d"],
+                            capture_output=True, encoding="utf-8", errors="replace", check=True, timeout=120)
+    return json.loads(result.stdout)
+
+
+def ledger_tasks(report):
+    tasks = {}
+    for task in blocks(as_dict(report).get("tasks")):
+        if isinstance(task.get("id"), str):
+            tasks[task["id"]] = {"started": task.get("started"), "attempts": blocks(task.get("attempts"))}
+    return tasks
+
+
+def spent(attempts):
+    return sum(attempt["api_usd"] for attempt in attempts if number(attempt.get("api_usd")))
+
+
+def with_role(task, *roles):
+    return [attempt for attempt in task["attempts"] if attempt.get("role") in roles]
+
+
+def director_tasks(sessions, ledger):
+    found = {}
+    for requests, calls in sessions:
+        positions = defaultdict(list)
+        for index, request in enumerate(requests):
+            if request["task"] in ledger:
+                positions[request["task"]].append(index)
+        for task, indexes in positions.items():
+            own = [requests[index] for index in indexes]
+            last = indexes[-1]
+            stats = calls.get(task, {"count": 0, "chars": 0, "skill_chars": 0, "run_requests": []})
+            run_contexts = [request["context"] for request in own if request["id"] in stats["run_requests"]]
+            info = found.setdefault(task, {
+                "start": own[0]["context"], "opus": True, "usd": 0.0, "context_tokens": 0, "later": 0,
+                "run_context": 0, "calls": 0, "chars": 0,
+            })
+            info["opus"] = info["opus"] and all("opus" in request["model"] for request in own)
+            info["usd"] += sum(usd(**request["values"]) for request in own)
+            info["context_tokens"] += sum(request["context"] for request in own)
+            info["later"] = sum(request["epoch"] == requests[last]["epoch"] for request in requests[last + 1:])
+            info["run_context"] = max([info["run_context"], *run_contexts])
+            info["calls"] += stats["count"]
+            info["chars"] += stats["chars"] + stats["skill_chars"]
+    return found
+
+
+def delegation(info, task, profiles):
+    implement = with_role(task, "implement", "retry")
+    known = [profiles.get(attempt.get("session")) for attempt in implement]
+    if not all(known) or not all(number(attempt.get("api_usd")) for attempt in implement):
+        return None
+    context = info["run_context"] or info["start"]
+    tokens = info["chars"] / 4
+    overhead = usd(read=info["calls"] * context + tokens * info["later"], write=tokens)
+    carried = usd(read=sum(work["added"] for work in known) * info["later"])
+    savings = {}
+    for name, factor, ratio, total_writes, carry in SCENARIOS:
+        inline = sum(usd(
+            read=(work["requests"] * context + work["work_reads"]) / factor,
+            write=max(0, work["writes"] - work["base"]) if total_writes else work["peak"],
+            output=work["output"] * ratio,
+        ) for work in known)
+        savings[name] = inline + (carried if carry else 0) - overhead - spent(implement)
+    return {"context": context, "implement_usd": spent(implement), "overhead_usd": overhead, "savings": savings}
+
+
+def economics(measured):
+    scenarios = {}
+    for name, *_ in SCENARIOS:
+        savings = [item["savings"][name] for item in measured]
+        scenarios[name] = {
+            "saving_usd": sum(savings), "median_saving_usd": statistics.median(savings) if savings else 0,
+            "tasks_saved": sum(saving > 0 for saving in savings),
+        }
+    return {
+        "tasks": len(measured), "implement_usd": sum(item["implement_usd"] for item in measured),
+        "overhead_usd": sum(item["overhead_usd"] for item in measured), "scenarios": scenarios,
+    }
+
+
+def compaction(sessions, threshold):
+    count, cost, avoided = 0, 0.0, 0.0
+    for requests, _ in sessions:
+        removed, previous = 0, None
+        for request in (request for request in requests if "opus" in request["model"]):
+            if previous and request["epoch"] != previous["epoch"]:
+                removed = 0
+            elif previous and request["task"] != previous["task"] and request["task"]:
+                context = max(0, previous["context"] - removed)
+                if context > threshold:
+                    count += 1
+                    cost += usd(read=context, output=COMPACTION_OUTPUT_TOKENS, write=SUMMARY_TOKENS)
+                    removed = previous["context"] - SUMMARY_TOKENS
+            avoided += usd(read=min(removed, request["context"]))
+            previous = request
+    return {"threshold": threshold, "compactions": count, "cost_usd": cost, "reread_avoided_usd": avoided,
+            "net_saving_usd": avoided - cost}
+
+
+def study(report, accounts):
+    ledger = ledger_tasks(report)
+    managed = {attempt["session"] for task in ledger.values() for attempt in task["attempts"]
+               if attempt.get("role") != "session" and isinstance(attempt.get("session"), str)}
+    started = [task["started"] for task in ledger.values() if number(task["started"])]
+    since = min(started, default=time.time()) - 86400
+    sessions, profiles, seen = [], {}, set()
+    for account in accounts:
+        for path, role in listar_conversaciones(account, None, since):
+            stem = Path(path).stem
+            if stem in managed:
+                profiles[stem] = profile(path) or profiles.get(stem)
+            elif role == "director":
+                requests, calls = parse(path)
+                # A resumed session copies the earlier requests into its new transcript.
+                requests = [request for request in requests if request["id"] not in seen]
+                seen.update(request["id"] for request in requests)
+                if requests:
+                    sessions.append((requests, calls))
+    found = director_tasks(sessions, ledger)
+    matched = {task: info for task, info in found.items() if info["opus"]}
+    delegated = {task for task in matched if with_role(ledger[task], "implement", "retry")}
+    director_usd = sum(info["usd"] for info in matched.values())
+    reread_usd = usd(read=sum(info["context_tokens"] for info in matched.values()))
+
+    regimes = []
+    for _, label in BUCKETS:
+        row = {"context": label}
+        for mode, wanted in (("not_delegated", False), ("delegated", True)):
+            group = [task for task, info in matched.items()
+                     if bucket(info["start"]) == label and (task in delegated) == wanted]
+            row[mode] = {
+                "tasks": len(group), "director_usd": sum(matched[task]["usd"] for task in group),
+                "managed_usd": sum(spent(with_role(ledger[task], "implement", "retry", "review",
+                                                   "review-compact", "query")) for task in group),
+            }
+        regimes.append(row)
+
+    measured = [item for item in (delegation(matched[task], ledger[task], profiles) for task in delegated) if item]
+    reviews = [with_role(task, "review", "review-compact") for task in ledger.values()]
+    every_review = [attempt for attempts in reviews for attempt in attempts]
+    return {
+        "coverage": {
+            "ledger_tasks": len(ledger), "director_sessions": len(sessions), "matched_tasks": len(matched),
+            "tasks_not_opus": len(found) - len(matched), "tasks_without_transcript": len(ledger) - len(found),
+            "managed_runs": len(managed),
+            "managed_transcripts_found": sum(bool(work) for work in profiles.values()),
+        },
+        "director": {"usd": director_usd, "reread_usd": reread_usd,
+                     "reread_share": reread_usd / director_usd if director_usd else 0},
+        "context": regimes,
+        "delegation": {
+            "delegated_tasks": len(delegated), **economics(measured),
+            "by_director_context": [
+                {"context": label, **economics([item for item in measured if bucket(item["context"]) == label])}
+                for _, label in BUCKETS
+            ],
+        },
+        "reviews": {
+            "count": len(every_review), "usd": spent(every_review),
+            "unpriced": sum(not number(attempt.get("api_usd")) for attempt in every_review),
+            "tasks": sum(bool(attempts) for attempts in reviews),
+            "tasks_with_more_than_one": sum(len(attempts) > 1 for attempts in reviews),
+        },
+        "compaction": [compaction(sessions, threshold) for threshold in THRESHOLDS],
+    }
+
+
+def print_study(result):
+    coverage, director = result["coverage"], result["director"]
+    print(f"Coverage: {coverage['matched_tasks']}/{coverage['ledger_tasks']} ledger tasks matched · "
+          f"{coverage['tasks_without_transcript']} without a transcript · {coverage['tasks_not_opus']} not Opus · "
+          f"{coverage['director_sessions']} director sessions · managed transcripts "
+          f"{coverage['managed_transcripts_found']}/{coverage['managed_runs']}")
+    print(f"Director spend US${director['usd']:.2f} · re-reading context {director['reread_share']:.0%}")
+    print("\nBy director context at the start of the task:")
+    for row in result["context"]:
+        for mode in ("not_delegated", "delegated"):
+            group = row[mode]
+            print(f"  {row['context']:9} {mode.replace('_', ' '):14} tasks {group['tasks']:4} · director "
+                  f"US${group['director_usd']:.2f} · managed US${group['managed_usd']:.2f}")
+    economy = result["delegation"]
+    print(f"\nDelegation (positive = delegating saved): {economy['tasks']}/{economy['delegated_tasks']} "
+          f"delegated tasks measured")
+    for group in ({"context": "all", **economy}, *economy["by_director_context"]):
+        if not group["tasks"]:
+            continue
+        print(f"  director context {group['context']}: {group['tasks']} tasks · implementers "
+              f"US${group['implement_usd']:.2f} · overhead US${group['overhead_usd']:.2f}")
+        for name, scenario in group["scenarios"].items():
+            print(f"    {name:17} net saving US${scenario['saving_usd']:+.2f} · median "
+                  f"US${scenario['median_saving_usd']:+.2f} · {scenario['tasks_saved']}/{group['tasks']} saved")
+    reviews = result["reviews"]
+    print(f"\nReviews: {reviews['count']} · US${reviews['usd']:.2f} ({reviews['unpriced']} without cost) · "
+          f"{reviews['tasks']} tasks, {reviews['tasks_with_more_than_one']} with more than one")
+    print("\nSimulated compaction at task boundaries:")
+    for row in result["compaction"]:
+        print(f"  over {row['threshold'] // 1000}K: {row['compactions']} compactions · cost US${row['cost_usd']:.2f} · "
+              f"re-reads avoided US${row['reread_avoided_usd']:.2f} · net US${row['net_saving_usd']:+.2f}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Measure Orquesta on your own usage. Runs locally.")
+    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--metrics", type=Path, help="read a saved `orquesta metrics report --json`")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.days <= 0:
+        parser.error("--days expects a positive number")
+    try:
+        report = load_report(args.metrics, args.days)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("field_study: could not read the metrics report", file=sys.stderr)
+        return 1
+    result = study(report, cuentas_claude())
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        print_study(result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

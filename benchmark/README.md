@@ -133,6 +133,15 @@ says "at least" when part of the spend was not counted. `--director-model`
 defaults to `opus` and `--budget` to 900 seconds. Commit the plugin, runner and
 fixtures before a live campaign.
 
+Each arm's configuration directory is removed with the arm. To keep its
+transcripts, add `--traces DIR` to a live `--e2e` run. The runner copies every
+`projects/**/*.jsonl` of the arm (the director session, its subagents and every
+managed run) to `DIR/<case>/<trial>/<arm>/`, and records that path, relative to
+`DIR`, as `traces` in the arm's measurement. Settings and credentials are not
+copied, and the login token is replaced with `[redacted]` in the copies. The
+transcripts still hold prompts, code and command output, so review them before
+sharing.
+
 The arms run with `bypassPermissions` and are not sandboxed: separate directories,
 the plugin copy and the cleared `PWD` keep the answers out of their way, but an
 agent that searched the whole disk could still find this repository.
@@ -269,6 +278,66 @@ Orquesta, grows far beyond what these cases reached, and a director that adds
 much less context per task than this one did. With one run per case, the result
 shows a direction, not an estimate. Two pairs ran with Claude Code alone first.
 [Results](results/claude-e2e-long-pilot-rc8.json)
+
+## Field study
+
+`scripts/field_study.py` is an internal measurement of Orquesta on your own
+usage. It runs locally, reads only your Orquesta ledger and Claude Code
+transcripts, and sends nothing: the results stay on your machine unless you share
+them. Its output holds aggregates only, never prompts, paths or session IDs.
+
+```sh
+python3 scripts/field_study.py --days 30
+python3 scripts/field_study.py --metrics report.json --json
+```
+
+`--days` (default 30) is the period asked of `orquesta metrics report`.
+`--metrics` reads a saved `orquesta metrics report --json` instead. Accounts come
+from `ORQUESTA_ACCOUNTS`, or `~/.claude` and `~/.claude-*`.
+
+The ledger and the transcripts are joined by the task ID that the
+`UserPromptSubmit` hook adds to the director session. A task counts when all of
+its director requests are Opus. Only those are priced, with Opus 5.5 list-price
+equivalents per million tokens: input 4, 1-hour cache write 8, cache read 0.2 and
+output 20. These prices reproduce exactly the costs Claude Code reported for the
+benchmark arms. Managed runs use their recorded `api_usd`. The coverage line says
+how many ledger tasks and managed transcripts were found; check it before reading
+the rest.
+
+- **Context regimes.** Tasks and spend by the context at the task's first
+  request. The re-reading share is each request's whole context at the cache read
+  price, over the director spend.
+- **Delegation.** For each task with implement or retry attempts, the cost of
+  doing the same work in the director's session is estimated from the
+  implementer's transcripts, at the director's context when it called
+  `orquesta run`. The net saving subtracts the implementer's cost and the
+  director's Orquesta overhead: re-reading the context for each `orquesta`
+  command, and writing and later re-reading the commands, their output and what
+  the Skill tool returned. A task missing an implementer transcript or cost is
+  left out.
+
+  | Scenario | Director requests | Output | Cache writes | Carry |
+  |---|---|---|---|---|
+  | `upper` | all of the implementer's | 100% | all after the first request's context | yes |
+  | `central` | 1/3 | 65% | context growth to its peak | yes |
+  | `central-no-carry` | 1/3 | 65% | context growth to its peak | no |
+  | `lower` | 1/5 | 50% | context growth to its peak | no |
+
+  Carry is the director re-reading the work's context in its later requests until
+  the next compaction, detected from compaction events, compact summaries or a
+  context drop of more than 40% from above 30K tokens.
+- **Reviews.** Count and cost across the ledger report, and the tasks with more
+  than one.
+- **Compaction.** A simulation that compacts at a task boundary when the context
+  exceeds 100K, 150K or 200K tokens. Each compaction costs one read of the
+  context, 8K output tokens and a 20K-token summary write. The context then
+  continues from 20K with the same growth, until the session's next real
+  compaction.
+
+These are estimates, not a matched comparison. The scenario factors are
+assumptions, nothing measures whether a director or a compacted session would
+have produced the same result, and skill instructions that Claude Code loads
+outside the tool result are not counted in the overhead.
 
 ## Claude Python experiment
 
