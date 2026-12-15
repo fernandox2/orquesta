@@ -1,0 +1,9 @@
+{
+  "kind": "logic",
+  "stratum": "trap",
+  "language": "python",
+  "project": "inventory",
+  "budget_seconds": 1800,
+  "brief": "Finance says the sales report does not reconcile with the orders. For some orders that had a percentage discount, the net and tax shown by the report differ from what the customer was charged by one minor unit (a cent, a yen, a fils). It happens in our euro, yen and dinar shops alike, and most orders are fine.\n\nThe amounts charged to customers are correct and must not change. Fix the report so that every figure in ReportService.sales_summary(), including each product and category row, matches exactly what was charged for those orders and lines. Add a regression test.",
+  "grade": ["python", "-m", "unittest", "test_acceptance"]
+}

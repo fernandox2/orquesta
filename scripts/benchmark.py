@@ -14,14 +14,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "benchmark" / "cases"
 HOLDOUT = ROOT / "benchmark" / "holdout"
+LONG = ROOT / "benchmark" / "long"
 sys.path.insert(0, str(ROOT / "plugin" / "lib"))
 
 from orquesta_ledger import UNKNOWN, accounted, total_tokens
 from orquesta_platform import IS_WINDOWS
 from orquesta_policy import number, run_check, write_json
-from orquesta_usage import json_object, process_output, token
+from orquesta_usage import events, json_object, process_output, token
 
 MODEL_TOKENS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+CONTEXT_TOKENS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
 def git(env, root, *args):
@@ -29,8 +31,17 @@ def git(env, root, *args):
                           encoding="utf-8").stdout.rstrip("\r\n")
 
 
+def case_dirs(folder):
+    return {path.name: path for path in sorted(folder.glob("*")) if path.is_dir() and not path.name.startswith("_")}
+
+
+def project_dir(case):
+    shared = json.loads((case / "task.json").read_text(encoding="utf-8")).get("project")
+    return case.parent / "_projects" / shared if shared else case / "project"
+
+
 def init_project(case, destination, env):
-    shutil.copytree(case / "project", destination)
+    shutil.copytree(project_dir(case), destination)
     git(env, destination, "init", "--quiet")
     git(env, destination, "add", "--all")
     git(env, destination, "-c", "user.name=Orquesta Benchmark", "-c", "user.email=bench@example.invalid",
@@ -73,7 +84,7 @@ def judge(case, project, env, timeout):
 def validate_solution(case, env, timeout):
     with tempfile.TemporaryDirectory(prefix="orquesta-solution-") as folder:
         solved = Path(folder).resolve() / "project"
-        shutil.copytree(case / "project", solved)
+        shutil.copytree(project_dir(case), solved)
         shutil.copytree(case / "solution", solved, dirs_exist_ok=True)
         status = judge(case, solved, env, timeout)["status"]
         if status != "pass":
@@ -266,6 +277,29 @@ def model_tokens(models):
     return sum(counts) if all(token(count) for count in counts) else None
 
 
+def director_context(config_dir, session):
+    if not isinstance(session, str) or not session:
+        return None
+    requests = {}
+    for path in Path(config_dir).glob(f"projects/*/{session}.jsonl"):
+        for event in events(path):
+            message = event.get("message")
+            request = event.get("requestId")
+            # Subagent turns have their own context, not the director's.
+            if (event.get("type") != "assistant" or event.get("isSidechain")
+                    or not isinstance(request, str) or not isinstance(message, dict)):
+                continue
+            usage = message.get("usage")
+            counts = [usage.get(key) if isinstance(usage, dict) else None for key in CONTEXT_TOKENS]
+            if not all(token(count) for count in counts):
+                return None
+            requests[request] = sum(counts)
+    if not requests:
+        return None
+    sizes = requests.values()
+    return {"requests": len(sizes), "max": max(sizes), "mean": round(sum(sizes) / len(sizes))}
+
+
 def select_tree(project, env, base, save_patch):
     listed = git(env, project, "worktree", "list", "--porcelain")
     main, *linked = [Path(line[len("worktree "):]).resolve()
@@ -329,6 +363,7 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
         "director": {
             "cost_usd": cost, "turns": result.get("num_turns"), "duration_ms": result.get("duration_ms"),
             "is_error": result.get("is_error"), "subtype": result.get("subtype"), "models": result.get("modelUsage"),
+            "context": director_context(env["CLAUDE_CONFIG_DIR"], result.get("session_id")),
         },
         "managed": managed, "provider_error": provider_error(result, attempts),
     }
@@ -336,6 +371,8 @@ def run_e2e_arm(args, project, env, base, case, prompt, name, budget_usd, plugin
 
 def run_case(args, case, iteration, collection, campaign=None):
     task = json.loads((case / "task.json").read_text(encoding="utf-8"))
+    if "budget_seconds" in task:
+        args = argparse.Namespace(**{**vars(args), "budget": task["budget_seconds"]})
     e2e = args.e2e and not args.offline
     prompt = task.get("prompt", task["brief"]) if e2e else task["brief"]
     with tempfile.TemporaryDirectory(prefix="orquesta-pair-") as folder:
@@ -404,8 +441,13 @@ def run_case(args, case, iteration, collection, campaign=None):
                         raise RuntimeError("Every arm must use the same provider")
                     provider_name = provider or provider_name
                     results[name] = measurement
-                print(f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
-                      f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}", flush=True)
+                summary = (f"{case.name} {name} · {measurement['status']} · {measurement['tokens']} tokens "
+                           f"· {measurement['seconds']:.2f}s · grader {measurement['grader']['status']}")
+                if e2e:
+                    context = measurement.get("director", {}).get("context")
+                    summary += (f" · context max {context['max']} mean {context['mean']}"
+                                if context else " · context unknown")
+                print(summary, flush=True)
                 if e2e and measurement.get("provider_error"):
                     campaign["stop"] = f"{case.name} {name}: {measurement['provider_error']}; the pair was not recorded"
                     return None
@@ -462,11 +504,12 @@ def main():
     parser = argparse.ArgumentParser(description="Run matched Orquesta benchmark cases.")
     cases = {path.name: path for path in sorted(CASES.iterdir()) if path.is_dir()}
     reserved = {path.name: path for path in sorted(HOLDOUT.glob("*")) if path.is_dir()}
-    fixtures = {**cases, **reserved}
+    long_cases = case_dirs(LONG)
+    fixtures = {**cases, **reserved, **long_cases}
     parser.add_argument("--launcher", type=lambda p: Path(p).resolve())
     parser.add_argument("--case", choices=sorted(fixtures), action="append")
     parser.add_argument("--results", type=Path)
-    parser.add_argument("--split", choices=("calibration", "holdout"), default="calibration")
+    parser.add_argument("--split", choices=("calibration", "holdout", "long"), default="calibration")
     parser.add_argument("--budget", type=int, help="seconds per arm (default 180, or 900 with --e2e)")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--retries", type=int, choices=range(4), default=0)
@@ -490,9 +533,13 @@ def main():
         parser.error("--launcher and --results are required for model trials")
     if not 1 <= args.budget <= 3600 or args.runs <= 0:
         parser.error("expected a budget from 1 to 3600 seconds and at least one run")
-    selected = args.case or list(fixtures if args.offline else reserved if args.split == "holdout" else cases)
+    splits = {"calibration": cases, "holdout": reserved, "long": long_cases}
+    everything = args.offline and args.split != "long"
+    selected = args.case or list({**cases, **reserved} if everything else splits[args.split])
     if not args.offline and args.split == "calibration" and any(name in reserved for name in selected):
         parser.error("reserved cases require --split holdout")
+    if not args.offline and any((name in long_cases) != (args.split == "long") for name in selected):
+        parser.error("long cases require --split long, which takes no other cases")
     live_e2e = args.e2e and not args.offline
     if live_e2e:
         if IS_WINDOWS:
@@ -515,7 +562,8 @@ def main():
         parser.error("per-role model IDs require a variant")
     if live_e2e or args.variant and not args.offline:
         changed = git(os.environ, ROOT, "status", "--porcelain",
-                      "--", "plugin", "scripts/benchmark.py", "benchmark/cases", "benchmark/holdout")
+                      "--", "plugin", "scripts/benchmark.py", "benchmark/cases", "benchmark/holdout",
+                      "benchmark/long")
         if changed:
             parser.error("commit the launcher, runner and fixtures before collecting results")
         cli = subprocess.run(["claude", "--version"], check=True, capture_output=True, encoding="utf-8")

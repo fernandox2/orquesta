@@ -211,6 +211,41 @@ the main checkout under `auto` isolation. With one run per case, differences of 
 few cents are within run-to-run variation. Two pairs ran with Claude Code alone
 first. [Results](results/claude-e2e-pilot-rc7.json)
 
+## Long tasks
+
+The `long` split measures whether Orquesta saves cost when a task takes a lot of
+reading: the director's context should stay small while managed runs do the bulk
+of it. Its cases live in [`long/`](long). They share one Python inventory and
+ordering library, [`long/_projects/inventory`](long/_projects/inventory), and
+each needs several of its modules.
+
+| Case | Task |
+|---|---|
+| `long-feature` | Add product bundles that reserve component stock and are reported apart. |
+| `long-bughunt` | Find why the sales report differs from the orders by one minor unit, from the symptom alone. |
+| `long-refactor` | Replace the global settings singleton with explicit configuration, keeping the command line's behavior. |
+
+A case names its shared project with `"project"` in `task.json`, and may set
+`"budget_seconds"` to replace `--budget`; these three allow 1,800 seconds.
+
+Check the fixtures without using quota, then run a capped pilot with the token
+described under [end-to-end trials](#end-to-end-trials):
+
+```sh
+python3 scripts/benchmark.py --offline --split long
+python3 scripts/benchmark.py --e2e --split long --max-run-usd 3 --max-cost-usd 15 \
+  --results dist/claude-e2e-long.json
+plugin/bin/orquesta benchmark dist/claude-e2e-long.json
+```
+
+Every `--e2e` arm records `director.context`, read from the director session's
+transcript: `requests` is the number of distinct model requests, and `max` and
+`mean` are the tokens of context per request, counting uncached input, cache
+reads and cache writes. Subagent and managed-run requests are not part of it.
+The arm's summary line prints `max` and `mean`. The value is `null` when there
+is no readable transcript, as after a timeout that leaves no session id. Long
+pairs never count toward the release check.
+
 ## Claude Python experiment
 
 Use Claude Code 2.1.339 for the model-matched compact and focused comparisons. Select the installed

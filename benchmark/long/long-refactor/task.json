@@ -1,0 +1,9 @@
+{
+  "kind": "logic",
+  "stratum": "multi-file",
+  "language": "python",
+  "project": "inventory",
+  "budget_seconds": 1800,
+  "brief": "Replace the global settings singleton with explicit configuration. Delete get_settings, configure and reset_settings from inventory/settings.py, along with the module-level state behind them; keep the Settings dataclass and load_settings as they are. No module may keep configuration in a global.\n\nbuild_app(data_dir, settings=None) keeps its signature: it uses the given Settings, or load_settings(data_dir) when none is given, exposes it as app.settings, and passes it explicitly to everything that needs configuration, including orders, pricing, reports and notifications. Several apps with different settings must work side by side in one process: using or building one must never change how another behaves.\n\nThe command line keeps its flags, environment variables, settings.json handling and output unchanged.",
+  "grade": ["python", "-m", "unittest", "test_acceptance"]
+}
