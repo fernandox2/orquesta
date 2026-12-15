@@ -292,28 +292,32 @@ def blocked_review_totals(provider, since):
     return {"calls": sum(row["calls"] for row in groups), "groups": groups}
 
 
-def proof_matches(row, proof):
+def stale_part(row, proof):
     """Validate the checked revision and all required gate generations while holding the writer."""
     root = Path(row["root"])
     base = proof["base"]
     try:
         route = json.loads(row["route"] or "{}")
         if route and route.get("base") != base:
-            return False
+            return "base"
+        if policy.git_text(root, "rev-parse", "HEAD") != proof.get("head"):
+            return "HEAD"
         data = policy.read_policy(root, base)
         current = policy.snapshot(root, base, data)
-        risk = policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
+        if current["fingerprint"] != proof["fingerprint"]:
+            return "change"
+        risk =policy.risk_for(current["paths"], data, row["kind"] if row["kind"] in RISKS else "mechanical")
         checks = policy.selected(data.get("checks", []), current["paths"], risk)
         benchmarks = policy.selected(data.get("benchmarks", []), current["paths"], risk)
         extra = policy.extra_gate_keys(benchmarks, row["id"] if risk != "mechanical" else None, proof["fingerprint"])
         required = {check["id"] for check in checks} | set(extra.values())
         saved = proof.get("check_generations")
-        return (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
-                and isinstance(saved, dict) and required.issubset(saved)
-                and current["fingerprint"] == proof["fingerprint"] and not policy.invalidated_checks(root, saved)
-                and policy.git_text(root, "rev-parse", "HEAD") == proof.get("head"))
+        valid = (proof.get("risk") in RISKS and RISKS.index(proof["risk"]) >= RISKS.index(risk)
+                 and isinstance(saved, dict) and required.issubset(saved)
+                 and not policy.invalidated_checks(root, saved))
+        return None if valid else "required gates"
     except (OSError, TypeError, ValueError, WorkflowError):
-        return False
+        return "change"
 
 
 def publish_verification(task, provider, result, count_check, finish_as=None, on_pass=None):
@@ -324,9 +328,10 @@ def publish_verification(task, provider, result, count_check, finish_as=None, on
                          (task, provider)).fetchone()
         if row is None:
             raise WorkflowError("Cannot record verification for an inactive task")
-        if result["status"] == "pass" and not proof_matches(row, result):
+        part = stale_part(row, result) if result["status"] == "pass" else None
+        if part:
             stale = {"id": "snapshot", "status": "pending",
-                     "detail": "The verified HEAD, change, route or required gates changed before publication."}
+                     "detail": f"A verification input changed before publication: {part}."}
             result = {**result, "status": "pending", "checks": [*result["checks"], stale]}
             result.pop("review", None)
         passed = result["status"] == "pass"
@@ -382,7 +387,7 @@ def confirmed(db, row, status):
              "risk": row["checked_risk"], "check_generations": generations}
     if (not latest or not base or latest["checks"] != row["checks"] or latest["kind"] != row["kind"]
             or latest["root"] != row["root"] or json.loads(latest["route"] or "{}").get("base") != base
-            or not proof_matches(row, proof)):
+            or stale_part(row, proof)):
         return "unverified"
     return status
 

@@ -228,6 +228,38 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["checks"][-1]["status"], "pending")
         self.assertIn("clean committed checkout", self.call("verify", "--ci", "--base", self.start, status=1).stderr)
 
+    def routed_task(self):
+        with self.patched_environ():
+            import orquesta_workflow
+            root = self.root.resolve()
+            task = ledger.start_task("claude", orquesta_workflow.identity(root), root, "unclassified")
+        self.call("route", "--task", task, "--json")
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        return task
+
+    def test_review_and_verify_accept_another_base_with_the_routed_tree(self):
+        task = self.routed_task()
+        self.git("commit", "--allow-empty", "-qm", "same tree", cwd=self.root)
+        other = self.git("rev-parse", "HEAD", cwd=self.root)
+        receipt = self.payload("review", "--task", task, "--base", other, "--brief", "-", "--json", input="Fix it")
+        self.assertEqual((receipt["blocking"], receipt["base"]), ([], self.start))
+        report = self.payload("verify", "--task", task, "--base", other, "--json")
+        self.assertEqual(report["status"], "pass")
+
+    def test_review_and_verify_refuse_a_base_with_another_tree_before_any_work(self):
+        task = self.routed_task()
+        write_file(self.root / "other.txt", "other\n")
+        self.git("add", "other.txt", cwd=self.root)
+        self.git("commit", "-qm", "another tree", cwd=self.root)
+        other = self.git("rev-parse", "HEAD", cwd=self.root)
+        for command in (("review", "--brief", "-"), ("verify",)):
+            with self.subTest(command=command[0]):
+                result = self.call(*command, "--task", task, "--base", "HEAD", input="Fix it", status=1)
+                for expected in (other, self.start, "--base HEAD", "omit --base"):
+                    self.assertIn(expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.assertFalse(self.fake_calls("claude"))
+
     def test_failed_or_missing_checks_and_blocking_review_stop_acceptance(self):
         result = self.payload("run", "--json", "--brief", "-", input="Fix it",
                               env_extra={"ORQUESTA_TEST_REVIEW_BLOCK": "1"}, status=1)
@@ -1404,9 +1436,16 @@ class WorkflowTests(OrquestaTestCase):
             with patch.object(ledger, "publish_verification", change_worktree), patch.object(cli, "print_json", output.append):
                 code = cli.verify_command(args, root, base, self.policy, attached, "base")
             self.assertEqual((code, output[0]["status"]), (1, "pending"))
+            self.assertTrue(output[0]["checks"][-1]["detail"].endswith("publication: change."))
             self.assertIsNone(ledger.active_task("claude", "publishing")["checked_head"])
 
             write_file(root / "code.py", "ANSWER = 42\n")
+            def move_head(*params, **kwargs):
+                self.git("commit", "--allow-empty", "-qm", "moved", cwd=root)
+                return original(*params, **kwargs)
+            with patch.object(ledger, "publish_verification", move_head), patch.object(cli, "print_json", output.append):
+                cli.verify_command(args, root, base, self.policy, attached, "base")
+            self.assertTrue(output[-1]["checks"][-1]["detail"].endswith("publication: HEAD."))
             for managed in (True, False):
                 with self.subTest(attached=managed):
                     flags = ["--task", task] if managed else []
@@ -1419,7 +1458,7 @@ class WorkflowTests(OrquestaTestCase):
                         policy.invalidate_cached_check(root, "unit", result["fingerprint"])
                         return original(check_task, provider, result, **options)
                     with patch.object(ledger, "publish_verification", revoke), patch.object(cli, "print_json") as emit:
-                        with self.assertRaisesRegex(WorkflowError, "changed before publication"):
+                        with self.assertRaisesRegex(WorkflowError, "changed before publication: required gates"):
                             cli.review_command(args, root, cli.workflow.identity(root), base, self.policy,
                                                attached if managed else None)
                         emit.assert_not_called()
