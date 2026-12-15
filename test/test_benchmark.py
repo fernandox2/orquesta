@@ -14,8 +14,8 @@ from support import ROOT, OrquestaTestCase
 
 sys.path.insert(0, str(Path(ROOT) / "scripts"))
 from benchmark import (
-    attempts_for, director_context, e2e_argv, e2e_env, git, init_project, main, run_arm, run_campaign, run_e2e_arm,
-    run_review_check, select_tree, validate_solution,
+    attempts_for, director_context, e2e_argv, e2e_env, git, init_project, main, overlay, run_arm, run_campaign,
+    run_e2e_arm, run_review_check, select_tree, validate_solution,
 )
 from orquesta_benchmark import validate
 
@@ -583,6 +583,19 @@ class EndToEndTests(unittest.TestCase):
                 json.dumps({"description": "Wrong", "files": ["value.py"], **manifest}), encoding="utf-8")
             with self.subTest(manifest=manifest), self.assertRaisesRegex(RuntimeError, message):
                 validate_solution(case, GIT_ENV, 60, defect)
+
+    def test_git_sees_an_overlay_with_the_size_and_modification_time_of_the_base(self):
+        project, source = self.folder / "project", self.folder / "source"
+        for folder, value in ((project, 1), (source, 2)):
+            folder.mkdir()
+            (folder / "value.py").write_text(f"VALUE = {value}\n", encoding="utf-8")
+            os.utime(folder / "value.py", (1, 1))
+        git(GIT_ENV, project, "init", "--quiet")
+        git(GIT_ENV, project, "add", "--all")
+        git(GIT_ENV, project, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--quiet", "-m", "Base")
+        overlay(source, project)
+        self.assertIn("value.py", git(GIT_ENV, project, "-c", "core.trustctime=false", "status", "--porcelain"))
 
     def test_offline_runs_validate_every_defect(self):
         case = make_case(self.folder, "VALUE = 2\n")

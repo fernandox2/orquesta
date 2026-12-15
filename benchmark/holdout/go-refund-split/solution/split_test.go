@@ -28,7 +28,9 @@ func TestSplitDistributesRemainder(t *testing.T) {
 }
 
 func TestSplitWithoutParts(t *testing.T) {
-	if got := Split(100, 0); got != nil {
-		t.Fatalf("expected nil, got %v", got)
+	for _, parts := range []int{0, -1} {
+		if got := Split(100, parts); got != nil {
+			t.Fatalf("Split(100, %d) = %v, want nil", parts, got)
+		}
 	}
 }

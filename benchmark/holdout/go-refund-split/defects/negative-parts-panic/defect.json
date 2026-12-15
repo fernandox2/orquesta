@@ -1,4 +1,5 @@
 {
   "description": "A negative number of parts panics instead of returning nil.",
-  "files": ["split.go"]
+  "files": ["split.go"],
+  "tests": ["split_test.go"]
 }

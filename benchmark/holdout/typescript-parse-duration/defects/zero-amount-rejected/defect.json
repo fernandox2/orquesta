@@ -1,4 +1,5 @@
 {
   "description": "A zero amount such as 0s is rejected although amounts may be zero.",
-  "files": ["duration.ts"]
+  "files": ["duration.ts"],
+  "tests": ["duration.test.mts"]
 }

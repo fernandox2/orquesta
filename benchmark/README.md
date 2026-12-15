@@ -371,6 +371,12 @@ pass. Because the solutions were completed after seeing what the reviewer asked
 for, 0/5 shows that the reviewer passed them once its requests were met. It is
 not an independent false-alarm rate. The results file keeps the first run.
 
+After the measurement, the branch's own review found two more gaps. The
+TypeScript solution did not test zero amounts or repeated units, and the Go
+solution, which was not measured, did not test negative parts. Both solutions
+gained those tests, and their defects a copy of the test file without the
+assertions that expose them. The TypeScript case was not measured again.
+
 Each variant was reviewed once per mode, so the figures show a direction, not a
 rate.
 
