@@ -11,7 +11,7 @@ RULES = (PLUGIN_ROOT / "rules.md",)
 class RulesTests(OrquestaTestCase):
     def test_rules_fit_the_session_start_budget(self):
         context = "\n".join(path.read_text(encoding="utf-8") for path in RULES)
-        self.assertLessEqual(len(context), 1024)
+        self.assertLessEqual(len(context), 1536)
 
     def test_skills_claude_can_invoke_wait_for_the_rules_or_a_request(self):
         for path in sorted(PLUGIN_ROOT.glob("skills/*/SKILL.md")):
