@@ -469,12 +469,19 @@ the rest.
   where a review with blocking findings was later followed by one without.
   Older rows, failed reviews and compact passes that asked for a full review
   have no outcome.
-- **Compaction.** A simulation over the requests of matched tasks, in session
-  order, that compacts at a task boundary when the context
-  exceeds 100K, 150K or 200K tokens. Each compaction costs one read of the
-  context, 8K output tokens and a 20K-token summary write. The context then
-  continues from 20K with the same growth, until the session's next real
-  compaction.
+- **Compaction.** A measurement of the real compactions in director sessions,
+  with no simulation. Each automatic compaction's window is the smallest of
+  200K, 400K and 1M tokens that is at least its `preTokens`. Every request of a
+  matched task belongs to the window of the session's most recent automatic
+  compaction or, before the first one, of the first one that follows. Sessions
+  with no automatic compaction form their own row, and manual compactions set no
+  window. Each row gives sessions, human prompts, requests, compactions and
+  compactions per 100 human prompts, mean context and mean cache write tokens per
+  request, and list-price cost per request and per human prompt. The cost
+  includes each automatic compaction's own call, a read of `preTokens` and 8K
+  output tokens. The cache rebuild afterwards is already in the usage of the
+  following requests. Windows are compared as observed, not simulated, so the
+  sessions in different rows differ in more than the window.
 
 These are estimates, not a matched comparison. The scenario factors are
 assumptions, nothing measures whether a director or a compacted session would
@@ -504,10 +511,7 @@ outside the tool result are not counted in the overhead.
 | `central-no-carry` | 65% | 44 of 48 |
 | `lower` | 78% | 44 of 48 |
 
-The simulation compacted at task boundaries. Net of the compaction's own cost, it saved this share of the director's spend:
-- above 200K tokens, 17%, with about 20 compactions a day;
-- above 150K tokens, 20%;
-- above 100K tokens, 21%.
+The 3.1.0-rc.9 compaction simulation was withdrawn because it compacted only at task boundaries and counted only a 20K-token summary write.
 
 116 reviews have a recorded mode. Of those, 78 were full because the task was critical, and 21 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
 

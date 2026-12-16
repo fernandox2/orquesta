@@ -32,8 +32,8 @@ SCENARIOS = (
     ("central-no-carry", 3, 0.65, False, False),
     ("lower", 5, 0.5, False, False),
 )
-THRESHOLDS = (100_000, 150_000, 200_000)
-SUMMARY_TOKENS = 20_000
+WINDOWS = (200_000, 400_000, 1_000_000)
+NO_COMPACTION = "no auto compaction"
 COMPACTION_OUTPUT_TOKENS = 8_000
 LONG_CONTEXT = 200_000
 MIN_ARM_SESSIONS = 30
@@ -80,7 +80,7 @@ def read_events(path):
 def parse(path):
     requests, calls = {}, defaultdict(lambda: {"count": 0, "chars": 0, "skill_chars": 0, "run_requests": []})
     pending, task, epoch, boundary = {}, None, 0, False
-    session, prompts = Path(path).stem, []
+    session, prompts, compactions, prompt_at = Path(path).stem, [], [], {}
     for event in read_events(path):
         kind = event.get("type")
         if isinstance(event.get("sessionId"), str) and event["sessionId"]:
@@ -88,6 +88,7 @@ def parse(path):
         if kind == "user" and as_dict(event.get("origin")).get("kind") == "human":
             if isinstance(event.get("uuid"), str) and event["uuid"]:
                 prompts.append(event["uuid"])
+                prompt_at.setdefault(event["uuid"], len(requests))
         if kind == "attachment":
             attachment = as_dict(event.get("attachment"))
             if attachment.get("type") == "hook_additional_context":
@@ -96,6 +97,15 @@ def parse(path):
             continue
         if kind == "system" and event.get("subtype") == "compact_boundary":
             epoch, boundary = epoch + 1, True
+            metadata = as_dict(event.get("compactMetadata"))
+            identity = event.get("uuid")
+            compactions.append({
+                "id": identity if isinstance(identity, str) and identity else None,
+                "trigger": metadata.get("trigger"),
+                "pre": metadata["preTokens"] if token(metadata.get("preTokens")) else 0,
+                "post": metadata["postTokens"] if token(metadata.get("postTokens")) else 0,
+                "at": len(requests),
+            })
             continue
         message = as_dict(event.get("message"))
         if kind == "user" and event.get("isCompactSummary"):
@@ -144,7 +154,24 @@ def parse(path):
             drops += 1
         record["epoch"] += drops
         previous = record["context"]
-    return list(requests.values()), calls, session, prompts
+    return list(requests.values()), calls, session, prompts, {"compactions": compactions, "prompt_at": prompt_at}
+
+
+def window_of(tokens):
+    return next((limit for limit in WINDOWS if tokens <= limit), WINDOWS[-1])
+
+
+def assign_windows(requests, compactions):
+    autos = [{**item, "window": window_of(item["pre"])} for item in compactions if item["trigger"] == "auto"]
+    for index, request in enumerate(requests):
+        earlier = [item for item in autos if item["at"] <= index]
+        later = [item for item in autos if item["at"] > index]
+        found = earlier[-1] if earlier else later[0] if later else None
+        request["window"] = found["window"] if found else None
+    for item in autos:
+        nearby = [requests[position] for position in (item["at"] - 1, item["at"]) if 0 <= position < len(requests)]
+        item["task"] = nearby[0]["task"] if nearby else None
+    return autos
 
 
 def profile(path):
@@ -247,23 +274,31 @@ def economics(measured):
     }
 
 
-def compaction(sessions, matched, threshold):
-    count, cost, avoided = 0, 0.0, 0.0
-    for requests, _ in sessions:
-        removed, previous = 0, None
-        for request in (request for request in requests if request["task"] in matched):
-            if previous and request["epoch"] != previous["epoch"]:
-                removed = 0
-            elif previous and request["task"] != previous["task"]:
-                context = max(0, previous["context"] - removed)
-                if context > threshold:
-                    count += 1
-                    cost += usd(read=context, output=COMPACTION_OUTPUT_TOKENS, write=SUMMARY_TOKENS)
-                    removed = previous["context"] - SUMMARY_TOKENS
-            avoided += usd(read=min(removed, request["context"]))
-            previous = request
-    return {"threshold": threshold, "compactions": count, "cost_usd": cost, "reread_avoided_usd": avoided,
-            "net_saving_usd": avoided - cost}
+def compaction_windows(windowed, matched):
+    rows = []
+    for window in (*WINDOWS, None):
+        sessions, prompts, requests, autos = 0, 0, [], []
+        for item in windowed:
+            own = [request for request in item["requests"] if request["window"] == window and request["task"] in matched]
+            found = [compact for compact in item["compactions"]
+                     if compact["window"] == window and compact["task"] in matched]
+            sessions += bool(own or found)
+            prompts += sum(label == window and task in matched for label, task in item["prompts"])
+            requests += own
+            autos += found
+        cost = sum(usd(**request["values"]) for request in requests)
+        cost += sum(usd(read=compact["pre"], output=COMPACTION_OUTPUT_TOKENS) for compact in autos)
+        rows.append({
+            "window": NO_COMPACTION if window is None else f"{window // 1000}K",
+            "sessions": sessions, "human_prompts": prompts, "requests": len(requests), "compactions": len(autos),
+            "compactions_per_100_prompts": 100 * len(autos) / prompts if prompts else None,
+            "mean_context": statistics.mean(request["context"] for request in requests) if requests else 0,
+            "mean_write_tokens": statistics.mean(request["values"]["write"] for request in requests) if requests else 0,
+            "usd": cost,
+            "usd_per_request": cost / len(requests) if requests else None,
+            "usd_per_prompt": cost / prompts if prompts else None,
+        })
+    return rows
 
 
 def starting_context(origins, sessions, matched, director_usd):
@@ -382,13 +417,14 @@ def study(report, accounts, since=None, until=None, trial=False):
     started = [task["started"] for task in ledger.values() if number(task["started"])]
     listed_from = since if since is not None else min(started, default=time.time()) - 86400
     sessions, profiles, seen, seen_prompts, origins, rows = [], {}, set(), set(), {}, []
+    windowed, seen_compactions, parsed = [], set(), []
     for account in accounts:
         for path, role in listar_conversaciones(account, None, listed_from):
             stem = Path(path).stem
             if stem in managed:
                 profiles[stem] = profile(path) or profiles.get(stem)
             elif role == "director":
-                requests, calls, session, prompt_ids = parse(path)
+                requests, calls, session, prompt_ids, marks = parse(path)
                 if since is not None or until is not None:
                     begun = next((request["time"] for request in requests), None)
                     if begun is None:
@@ -400,13 +436,25 @@ def study(report, accounts, since=None, until=None, trial=False):
                     _, tasks = origins.setdefault(first["id"], (first["context"], set()))
                     tasks.update(request["task"] for request in requests)
                 # A resumed session copies the earlier requests into its new transcript.
-                requests = [request for request in requests if request["id"] not in seen]
-                seen.update(request["id"] for request in requests)
-                prompt_ids = list(dict.fromkeys(uuid for uuid in prompt_ids if uuid not in seen_prompts))
-                seen_prompts.update(prompt_ids)
-                if requests:
-                    sessions.append((requests, calls))
-                    rows.append({"session": session, "prompts": len(prompt_ids), "requests": requests})
+                autos = assign_windows(requests, marks["compactions"])
+                parsed.append((requests, calls, session, prompt_ids, marks, autos))
+    # The transcript holding most of a session sets its windows, whatever order the files are listed in.
+    for every, calls, session, prompt_ids, marks, autos in sorted(parsed, key=lambda item: -len(item[0])):
+        requests = [request for request in every if request["id"] not in seen]
+        seen.update(request["id"] for request in requests)
+        prompt_ids = list(dict.fromkeys(uuid for uuid in prompt_ids if uuid not in seen_prompts))
+        seen_prompts.update(prompt_ids)
+        if requests:
+            autos = [compact for compact in autos if compact["id"] not in seen_compactions]
+            seen_compactions.update(compact["id"] for compact in autos if compact["id"])
+            labels = []
+            for uuid in prompt_ids:
+                following = marks["prompt_at"][uuid]
+                if following < len(every):
+                    labels.append((every[following]["window"], every[following]["task"]))
+            windowed.append({"requests": requests, "compactions": autos, "prompts": labels})
+            sessions.append((requests, calls))
+            rows.append({"session": session, "prompts": len(prompt_ids), "requests": requests})
     found = director_tasks(sessions, ledger)
     matched = {task: info for task, info in found.items() if info["opus"]}
     delegated = {task for task in matched if with_role(ledger[task], "implement", "retry")}
@@ -448,7 +496,7 @@ def study(report, accounts, since=None, until=None, trial=False):
             ],
         },
         "reviews": review_study(reviews),
-        "compaction": [compaction(sessions, matched, threshold) for threshold in THRESHOLDS],
+        "compaction": compaction_windows(windowed, matched),
     }
     if trial:
         result["trial"] = trial_study(rows, matched, ledger)
@@ -501,10 +549,17 @@ def print_study(result):
               f"tasks with a fix loop: {reviews['fix_loop_tasks']}")
     else:
         print("  no review in this period has a recorded outcome")
-    print("\nSimulated compaction at task boundaries:")
+    print("\nCompaction windows:")
     for row in result["compaction"]:
-        print(f"  over {row['threshold'] // 1000}K: {row['compactions']} compactions · cost US${row['cost_usd']:.2f} · "
-              f"re-reads avoided US${row['reread_avoided_usd']:.2f} · net US${row['net_saving_usd']:+.2f}")
+        if not (row["requests"] or row["compactions"]):
+            continue
+        rate = "n/a" if row["compactions_per_100_prompts"] is None else f"{row['compactions_per_100_prompts']:.1f}"
+        per_request = "n/a" if row["usd_per_request"] is None else f"US${row['usd_per_request']:.4f}"
+        per_prompt = "n/a" if row["usd_per_prompt"] is None else f"US${row['usd_per_prompt']:.4f}"
+        print(f"  {row['window']:18} sessions {row['sessions']:4} · prompts {row['human_prompts']:5} · requests "
+              f"{row['requests']:6} · compactions {row['compactions']:4} ({rate} per 100 prompts) · mean context "
+              f"{row['mean_context'] / 1000:.0f}K · mean cache write {row['mean_write_tokens'] / 1000:.1f}K · "
+              f"{per_request} per request · {per_prompt} per prompt")
 
 
 def print_trial(trial):
