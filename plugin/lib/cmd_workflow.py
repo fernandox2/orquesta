@@ -585,6 +585,17 @@ def track(event):
         print_json({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}})
         return 0
     active = ledger.active_task(provider.NAME, session)
+    if active and event == "stop" and provider.NAME == "claude" and payload.get("stop_hook_active") is not True:
+        from orquesta_cuenta import cuenta_actual, route_enabled
+        if (route_enabled(active["root"], cuenta_actual(), session) and close_state(active, "stop") == "unverified"
+                and changed_since(active["root"], active["started"])):
+            print_json({"decision": "block", "reason": (
+                f"Files changed in {active['root']} during this turn without a passing verification. Run "
+                f"`orquesta verify --task {active['id']} --risk <mechanical|logic|critical>` (then "
+                f"`orquesta review --task {active['id']} --brief -` if verify reports the independent review "
+                "pending), or say in your reply why those changes are not this session's to verify."
+            )})
+            return 0
     if active:
         close_native(active, event, transcript)
         ledger.record_quota(provider.NAME, provider.account(), provider.quota())

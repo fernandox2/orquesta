@@ -141,7 +141,9 @@ class WorkflowTests(OrquestaTestCase):
         self.git("add", "-A", cwd=self.root)
         self.git("commit", "-qm", "policy", cwd=self.root)
 
-    def call(self, *args, status=0, **kwargs):
+    def call(self, *args, status=0, gate=False, **kwargs):
+        if args[:2] == ("track", "stop") and not gate and kwargs.get("input"):
+            kwargs["input"] = json.dumps({**json.loads(kwargs["input"]), "stop_hook_active": True})
         result = self.run_orquesta(*args, cwd=self.root, **kwargs)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
@@ -954,6 +956,61 @@ class WorkflowTests(OrquestaTestCase):
         report = self.payload("metrics", "report", "--json")
         self.assertEqual(report["tasks"][0]["status"], "answered")
         self.assertEqual(report["prompts"], {"answered": 1, "unrouted_changes": 0, "interrupted": 0, "open": 0})
+
+    def test_every_review_prompt_asks_for_security_flaws(self):
+        import orquesta_workflow as workflow
+        for prompt in (workflow.REVIEW, workflow.COMPACT_REVIEW, workflow.DELTA_REVIEW):
+            for term in ("security flaws", "injection", "authentication or authorization", "secrets or credentials",
+                         "untrusted input", "tenant or user boundary"):
+                self.assertIn(term, prompt)
+
+    def gated_stop(self, session, **extra):
+        hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})
+        return self.call("track", "stop", input=hook, gate=True)
+
+    def task_status(self):
+        return self.payload("metrics", "report", "--json")["tasks"][0]["status"]
+
+    def test_stop_blocks_once_when_a_turn_changed_files_without_verification(self):
+        self.native_hook("prompt", "gate")
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        first = json.loads(self.gated_stop("gate").stdout)
+        task = self.payload("metrics", "report", "--json")["tasks"][0]["id"]
+        self.assertEqual(first["decision"], "block")
+        for expected in (str(self.root), f"orquesta verify --task {task} --risk", f"orquesta review --task {task} --brief -"):
+            self.assertIn(expected, first["reason"])
+        self.assertEqual(self.task_status(), "open")
+        self.assertEqual(self.gated_stop("gate", stop_hook_active=True).stdout, "")
+        self.assertEqual(self.task_status(), "unverified")
+
+    def test_stop_does_not_block_without_changes_with_routing_off_or_for_a_managed_run(self):
+        quiet, _ = self.prompt_task("quiet")
+        self.assertEqual(self.gated_stop("quiet").stdout, "")
+        self.assertEqual(self.report_task(quiet)["status"], "answered")
+        off, _ = self.prompt_task("off")
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        self.git("config", "orquesta.route", "false", cwd=self.root)
+        self.assertEqual(self.gated_stop("off").stdout, "")
+        self.assertEqual(self.report_task(off)["status"], "unverified")
+        self.git("config", "orquesta.route", "true", cwd=self.root)
+        managed, _ = self.prompt_task("managed")
+        stop = json.dumps({"cwd": str(self.root), "session_id": "managed"})
+        self.assertEqual(self.call("track", "stop", input=stop, gate=True, env_extra={"ORQUESTA_MANAGED": "1"}).stdout, "")
+        self.assertEqual(self.report_task(managed)["status"], "open")
+        routed, _ = self.prompt_task("routed")
+        self.payload("route", "--task", routed, "--kind", "logic", "--json")
+        self.assertEqual(self.gated_stop("routed").stdout, "")
+        self.assertEqual(self.report_task(routed)["status"], "unverified")
+
+    def test_stop_does_not_block_an_accepted_task(self):
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("accepted")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        self.assertEqual(self.gated_stop("accepted").stdout, "")
+        self.assertEqual(self.task_status(), "accepted")
 
     def test_report_version_two_separates_prompts_from_routed_work(self):
         self.payload("run", "--json", input="Fix it")
@@ -1984,7 +2041,7 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIsNotNone(result["route"]["selected"]["implement"]["model"])
 
     def prompt_task(self, session, **extra):
-        hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})
+        hook = json.dumps({"cwd": str(self.root), "session_id": session, "stop_hook_active": True, **extra})
         context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
         return context.split()[6].strip("."), hook
 
