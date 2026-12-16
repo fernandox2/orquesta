@@ -1074,9 +1074,9 @@ class WorkflowTests(OrquestaTestCase):
         self.assertTrue(context.startswith("Orquesta task ID for this turn: "))
         return context
 
-    def assistant_line(self, input_tokens=1, cached=150000, cache_write=49999):
+    def assistant_line(self, input_tokens=1, cached=150000, cache_write=49999, model="opus"):
         return json.dumps({"type": "assistant", "requestId": "big", "message": {
-            "model": "opus", "usage": {"input_tokens": input_tokens, "output_tokens": 1,
+            "model": model, "usage": {"input_tokens": input_tokens, "output_tokens": 1,
                                        "cache_read_input_tokens": cached, "cache_creation_input_tokens": cache_write},
         }})
 
@@ -1090,13 +1090,53 @@ class WorkflowTests(OrquestaTestCase):
         self.git("config", "--unset", "orquesta.contextBudget", cwd=self.root)
 
     def test_prompt_hook_suggests_compact_only_above_200k(self):
-        suggestion = "suggest /compact to the user at the end of the turn"
+        suggestion = "suggest /clear to the user at the end of the turn"
         above = self.prompt_context(self.assistant_line(2))
         self.assertIn(suggestion, above)
-        self.assertIn("suggest /clear", above)
+        self.assertIn("Auto-compaction at about 400,000 tokens", above)
+        self.assertIn("or /compact with a focus on what continues", above)
         at_limit = self.prompt_context(self.assistant_line())
         self.assertIn("context is 200,000 tokens", at_limit)
         self.assertNotIn(suggestion, at_limit)
+
+    def test_prompt_hook_suggestion_threshold_follows_the_compaction_window(self):
+        settings = Path(self.env["CLAUDE_CONFIG_DIR"]) / "settings.json"
+        self.env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        model = "claude-opus-5-5"
+        line = self.assistant_line(2, model=model)
+        cases = (
+            ("fallback", None, None, False, 400000),
+            ("top level", {"autoCompactWindow": 300000}, None, False, 300000),
+            ("model", {"autoCompactWindow": 1000000,
+                       "modelSettings": {model: {"autoCompactWindow": 300000}}}, None, False, 300000),
+            ("other model", {"autoCompactWindow": 300000,
+                             "modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 1000000}}},
+             None, False, 300000),
+            ("env", {"autoCompactWindow": 1000000}, "300000", False, 300000),
+            ("auto", {"autoCompactWindow": "auto"}, None, False, 400000),
+            ("auto env", {"autoCompactWindow": 300000}, "auto", False, 300000),
+            ("auto model", {"autoCompactWindow": 300000,
+                            "modelSettings": {model: {"autoCompactWindow": "auto"}}}, None, False, 300000),
+            ("negative", {"autoCompactWindow": -5}, None, False, 400000),
+            ("unreadable", "{", None, False, 400000),
+        )
+        for name, content, env, _, window in cases:
+            with self.subTest(case=name):
+                if content is None:
+                    if settings.exists():
+                        settings.unlink()
+                else:
+                    write_file(settings, content if isinstance(content, str) else json.dumps(content))
+                if env is None:
+                    self.env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+                else:
+                    self.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = env
+                phrase = f"Auto-compaction at about {window:,} tokens"
+                self.assertIn(phrase, self.prompt_context(line))
+        write_file(settings, json.dumps({"autoCompactWindow": 1000000}))
+        self.assertNotIn("/clear to the user", self.prompt_context(line))
+        write_file(settings, json.dumps({"autoCompactWindow": 399998}))
+        self.assertIn("/clear to the user", self.prompt_context(line))
 
     def test_prompt_hook_ignores_compacted_stale_and_missing_transcripts(self):
         compact = json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})

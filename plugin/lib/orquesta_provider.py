@@ -21,7 +21,7 @@ from orquesta_usage import (
 NAME = "claude"
 PIN_KEY = "orquesta.claudeModel"
 REVIEW_VARIANTS = ("full", "compact", "focused")
-COMPACT_SUGGESTION_TOKENS = 200000
+DEFAULT_COMPACT_WINDOW = 400000
 USAGE_KEYS = {
     "input": "input_tokens",
     "cached": "cache_read_input_tokens",
@@ -133,7 +133,7 @@ def claude_usage(value, keys=USAGE_KEYS):
     return result if all(token(value) for value in result.values()) else {}
 
 
-def context_tokens(transcript):
+def last_request(transcript):
     for line in reversed(tail_lines(transcript)):
         if b'"assistant"' not in line and b'"compact_boundary"' not in line:
             continue
@@ -145,17 +145,38 @@ def context_tokens(transcript):
         message = object_or_empty(event.get("message"))
         usage = claude_usage(message.get("usage"))
         if message.get("model") != "<synthetic>" and usage:
-            return usage["input"] + usage["cached"] + usage["cache_write"]
+            return usage["input"] + usage["cached"] + usage["cache_write"], message.get("model")
     return None
+
+
+def positive_window(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def compact_window(model):
+    value = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "").strip()
+    if re.fullmatch(r"[0-9]+", value) and int(value) > 0:
+        return int(value)
+    try:
+        with open(os.path.join(cuenta_actual(), "settings.json"), encoding="utf-8") as stream:
+            settings = object_or_empty(json.load(stream))
+    except (OSError, ValueError):
+        return DEFAULT_COMPACT_WINDOW
+    models = object_or_empty(settings.get("modelSettings"))
+    entry = object_or_empty(models.get(model)) if isinstance(model, str) else {}
+    return (positive_window(entry.get("autoCompactWindow"))
+            or positive_window(settings.get("autoCompactWindow"))
+            or DEFAULT_COMPACT_WINDOW)
 
 
 def context_notice(transcript, root):
     if not transcript:
         return ""
     try:
-        tokens = context_tokens(transcript)
-        if tokens is None:
+        request = last_request(transcript)
+        if request is None:
             return ""
+        tokens, model = request
         budget = int(config_value("orquesta.contextBudget", root, "150000", ("--type=int",)))
     except (OSError, ValueError):
         return ""
@@ -166,10 +187,12 @@ def context_notice(transcript, root):
         " multi-file implementation to orquesta run; suggest /clear or a new orquesta task only if"
         " this prompt starts unrelated work."
     )
-    if tokens > COMPACT_SUGGESTION_TOKENS:
+    window = compact_window(model)
+    if tokens > window // 2:
         notice += (
-            " When this prompt starts new work, suggest /compact to the user at the end of the turn,"
-            " with a focus on what continues."
+            f" Auto-compaction at about {window:,} tokens would interrupt new work. When this prompt"
+            " starts unrelated work, suggest /clear to the user at the end of the turn, or /compact"
+            " with a focus on what continues when the new work builds on this conversation."
         )
     return notice
 
