@@ -13,7 +13,7 @@ la revisión, los reintentos y los intentos que fallan.
 
 ## Versiones disponibles
 
-**Orquesta 3.0.0** es la versión estable para Claude Code desde el 13 de diciembre de 2026. Incluye los cambios de 3.0.0-rc.7. El mismo tag contiene **Orquesta para Codex 0.5.0**, disponible como vista previa de instalación local. [Notas de la versión](CHANGELOG.md#300--2026-12-13)
+**Orquesta 3.1.0** es la versión estable para Claude Code desde el 16 de diciembre de 2026. Incluye de la 3.1.0-rc.1 a la rc.13, recupera las reglas de delegación del director, agrega un control de verificación y busca fallas de seguridad en la revisión. El mantenedor la publicó por excepción, sin la comprobación de punta a punta. **Orquesta para Codex 0.5.0** sigue siendo una vista previa de instalación local desde el tag de la 3.0.0. [Notas de la versión](CHANGELOG.md#310--2026-12-16)
 
 La 3.0 permite probar primero los archivos relacionados durante un reintento y localizar el job de CI que falló en el commit del PR. [Comandos y ejemplos](#diagnóstico-y-continuidad-durante-un-cambio)
 
@@ -47,7 +47,7 @@ La mediana de tiempo bajó un **33,8 %** (intervalo pareado del 95 % del 23,97 %
 
 ## Instalación para Claude Code
 
-Instala Orquesta 3.0.0 desde el canal estable de Claude Code.
+Instala Orquesta 3.1.0 desde el canal estable de Claude Code.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable

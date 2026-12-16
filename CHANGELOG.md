@@ -2,6 +2,17 @@
 
 Releases follow [semver](https://semver.org/). The Claude Code marketplace tracks stable releases on the `estable` branch. The Codex local preview has its own version.
 
+## 3.1.0 · 2026-12-16
+
+Stable release for Claude Code. It includes 3.1.0-rc.1 to rc.13 and the changes below. The maintainer promoted it by exception, without the end-to-end release check. [Release note](benchmark/README.md#claude-310-release) The Codex 0.5.0 local preview is unchanged.
+
+- **Delegation rules.** The session rules again say who does each kind of work. Questions that need more than one or two reads go to `Explore` on Haiku, with independent questions sent in parallel. Changes over the review threshold go to `orquesta run` on Sonnet in their own worktree, and critical work goes through orquesta:deep and an approved plan. Independent changes on disjoint files run in parallel, and a change is done only when `orquesta verify` passes. Without these rules, on the maintainer's account Opus made 70% of the requests, and none of 177 routed tasks used exploration or parallel work.
+- **Verification gate.** With routing on, the `Stop` hook blocks a turn once when it changed files without a passing `orquesta verify`. In ten days on the maintainer's account, 174 prompts had changed files with no checks and no review.
+- **Security in review.** Full, compact and delta reviews also look for injection, missing authentication or authorization checks, exposed secrets, unsafe handling of untrusted input, and data that crosses a tenant or user boundary.
+- **Context notice follows the compaction window.** The notice reads the auto-compaction window from `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the model's `modelSettings` entry or `autoCompactWindow` (400,000 when unset) and warns at half of it. It suggests `/clear` when a prompt starts unrelated work and `/compact` with a focus when the work continues. It replaces the fixed 200,000-token suggestion from rc.9.
+- **Measured compaction windows.** `scripts/field_study.py` measures each auto-compaction window from the transcripts instead of simulating compaction. On the maintainer's account, a 400K window compacted 15 times less often per human prompt than 200K and cost about 41% less per request. [Maintainer's account](benchmark/README.md#maintainers-account)
+- **Field trial stopped.** The pre-registered trial stopped with 7 and 5 sessions, short of its minimum. No result is claimed. [Field trial](benchmark/README.md#field-trial-pre-registered)
+
 ## 3.1.0-rc.13 · 2026-12-15
 
 - **Session trial.** With `git config --global orquesta.trial true`, each new Claude session is assigned at random to routing on or off. It only turns routing off where it is on, and the plugin keeps measuring both halves.

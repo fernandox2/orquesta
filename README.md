@@ -12,7 +12,7 @@ Orquesta measures coordination, verification, review, retries and failed attempt
 
 ## Available versions
 
-**Orquesta 3.0.0** is the stable release for Claude Code as of December 13, 2026. It includes the changes from 3.0.0-rc.7. The same tag contains **Orquesta for Codex 0.5.0**, available as a local preview. [Release notes](CHANGELOG.md#300--2026-12-13)
+**Orquesta 3.1.0** is the stable release for Claude Code as of December 16, 2026. It includes 3.1.0-rc.1 to rc.13, restores the director's delegation rules, adds a verification gate and looks for security flaws in review. The maintainer promoted it by exception, without the end-to-end release check. **Orquesta for Codex 0.5.0** remains a local preview from the 3.0.0 tag. [Release notes](CHANGELOG.md#310--2026-12-16)
 
 With 3.0 you can run related tests first during a retry and locate the CI job that failed on the PR commit. [Commands and examples](#faster-feedback-while-working-on-a-change)
 
@@ -46,7 +46,7 @@ Median time fell **33.8%** (paired 95% interval 23.97% to 49.26%). Observed toke
 
 ## Installation for Claude Code
 
-Install Orquesta 3.0.0 from the stable Claude Code channel.
+Install Orquesta 3.1.0 from the stable Claude Code channel.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable

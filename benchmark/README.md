@@ -6,6 +6,10 @@ equal. Each arm is graded with a deterministic test that is added after
 implementation. A result accepted by the runner that fails the independent
 grader counts as an escaped defect.
 
+## Claude 3.1.0 release
+
+The maintainer promoted Claude 3.1.0 on 2026-12-16 by exception, without the end-to-end [release check](#holdout-evidence). The director's rules lost their delegation table in 3.0.0-rc.1, and later candidates kept small changes in the director's session to cut cost on the benchmark's short, fresh-session tasks. The [field study](#maintainers-account) found the opposite on real use: most of the maintainer's work started above 200K tokens of context, where delegated work cost 31 to 78% of doing it in the director's session. 3.1.0 restores the delegation rules. The end-to-end comparison remains pending.
+
 ## Claude 3.0.0 release measurement
 
 This was a managed-run comparison. Both arms ran `orquesta run` with the task
@@ -513,6 +517,19 @@ outside the tool result are not counted in the overhead.
 
 The 3.1.0-rc.9 compaction simulation was withdrawn because it compacted only at task boundaries and counted only a 20K-token summary write.
 
+At 3.1.0, the field study measured the compaction windows the account actually used from 2026-12-05, from each session's `compact_boundary` events. The two rows are different sessions doing different work, not a controlled comparison, and the cost per request includes each compaction call.
+
+| Measure | 200K window | 400K window |
+|---|---:|---:|
+| Director sessions | 5 | 31 |
+| Auto compactions per 100 human prompts | 904 | 59 |
+| Mean context per request | 143K tokens | 245K tokens |
+| Cache writes per request | 11.6K tokens | 3.3K tokens |
+| Cost per request, relative to the 200K window | 1 | 0.59 |
+| Cost per human prompt, relative to the 200K window | 1 | 0.39 |
+
+The larger window carried more context into each request, but it compacted far less often, so it rewrote far less of the cache. On this account that made each request about 41% cheaper. The context notice now follows the configured window instead of a fixed 200K.
+
 116 reviews have a recorded mode. Of those, 78 were full because the task was critical, and 21 because the diff was large. Compact reviews were almost never used. The ledger did not yet record review outcomes, so this period does not measure how often reviews found blocking issues.
 
 The benchmark's long tasks start a fresh session below 50K tokens, and there delegation did not pay ([pilot](#pilot-310-rc8)). On this account, 41 of the 48 measured delegated tasks were handed off with more than 200K tokens of context. For those 41 alone, delegation cost 31 to 78% (45% central). Together, the two results suggest that delegation pays only when the director's context is large.
@@ -525,6 +542,8 @@ This protocol is fixed before any result exists. `git config --global orquesta.t
 - Unit: director session. Metric: list-price USD per human prompt, director plus managed runs.
 - Decision: savings are claimed only if the upper bound of the 95% interval of the on/off ratio is below 1 with at least 30 sessions per arm. The interval is a cluster bootstrap over sessions. Results are published as ratios and shares, without amounts.
 - Before/after comparisons of compaction use mean context per request and the share of requests above 200K, because both arms compact at the same window.
+
+The trial was stopped on 2026-12-16 with 7 sessions with routing on and 5 with it off, below the 30 per arm the decision rule requires. No result is claimed. Turning routing off in half of the sessions also removed delegation from them, and 3.1.0 restores the delegation rules, so a new trial would measure a different director.
 
 ## Claude Python experiment
 
