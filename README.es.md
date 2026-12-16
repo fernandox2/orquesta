@@ -8,12 +8,12 @@ elige cómo resolver una tarea y cómo verificar el cambio.
 
 Cada plugin asigna un director, un implementador y un modelo para las
 investigaciones. Los cambios críticos, y los de lógica que no son chicos, pasan
-por una revisión independiente en otra sesión. Orquesta mide la coordinación, las verificaciones,
+por una revisión independiente en otra sesión, que además busca fallas de seguridad. Orquesta mide la coordinación, las verificaciones,
 la revisión, los reintentos y los intentos que fallan.
 
 ## Versiones disponibles
 
-**Orquesta 3.0.0** es la versión estable para Claude Code desde el 13 de diciembre de 2026. Incluye los cambios de 3.0.0-rc.7. El mismo tag contiene **Orquesta para Codex 0.5.0**, disponible como vista previa de instalación local. [Notas de la versión](CHANGELOG.md#300--2026-12-13)
+**Orquesta 3.1.0** es la versión estable para Claude Code desde el 16 de diciembre de 2026. Incluye de la 3.1.0-rc.1 a la rc.13, recupera las reglas de delegación del director, agrega un control de verificación y busca fallas de seguridad en la revisión. El mantenedor la publicó por excepción, sin la comprobación de punta a punta. **Orquesta para Codex 0.5.0** sigue siendo una vista previa de instalación local desde el tag de la 3.0.0. [Notas de la versión](CHANGELOG.md#310--2026-12-16)
 
 La 3.0 permite probar primero los archivos relacionados durante un reintento y localizar el job de CI que falló en el commit del PR. [Comandos y ejemplos](#diagnóstico-y-continuidad-durante-un-cambio)
 
@@ -47,7 +47,7 @@ La mediana de tiempo bajó un **33,8 %** (intervalo pareado del 95 % del 23,97 %
 
 ## Instalación para Claude Code
 
-Instala Orquesta 3.0.0 desde el canal estable de Claude Code.
+Instala Orquesta 3.1.0 desde el canal estable de Claude Code.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable
@@ -137,12 +137,13 @@ Con el enrutamiento activo, en cualquier sesión basta con pedir. El director cl
 
 ## Qué pasa solo
 
-- **Reglas.** Con el enrutamiento activo, al abrir una sesión (y en `/clear` y al compactar) un hook entrega al director sus reglas: clasificación, tabla de delegación, esfuerzo y cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
+- **Reglas.** Con el enrutamiento activo, al abrir una sesión (y en `/clear` y al compactar) un hook entrega al director sus reglas. Dicen quién hace cada tipo de trabajo: el director, `Explore` con Haiku o Sonnet mediante `orquesta run`. También cubren las ejecuciones en paralelo sobre archivos disjuntos, la verificación antes de dar un cambio por terminado y la cuota. Si una guía o una memoria del proyecto dice otra cosa, manda ella.
 - **Guardia.** Con `orquesta.isolate block`, bloquea las ediciones en el checkout principal de un repo con remoto, y el director pasa a un worktree. Con `ask`, Claude Code te pregunta antes de cada una de esas ediciones. Con `auto`, una tarea crítica siempre necesita un worktree. Además, la primera sesión que edita el checkout principal lo conserva mientras esté activa o tenga allí cambios sin commitear; las demás usan un worktree de tarea. Está activa si tiene en el repo una tarea abierta que empezó en las últimas 12 horas, o una que terminó en los últimos 30 minutos, y los cambios sin commitear son los de archivos versionados. `orquesta route` muestra la decisión como `Isolation:` sin reservar el checkout. Con `auto`, `block` y `ask`, un cambio lanzado con `orquesta run` desde el checkout principal se ejecuta en un worktree vinculado que Orquesta crea en `.claude/worktrees/`, porque una ejecución administrada no puede responder esa pregunta. Se niega si allí hay archivos versionados con cambios sin commitear, o si allí está `.orquesta.json` sin que Git lo versione. `"isolation": "worktree"` en el `.orquesta.json` de un repo equivale a `block` para quien no haya fijado `orquesta.isolate`. En un repo donde se trabaja directo: `git config orquesta.direct true`.
 - **Copia estable.** Al abrir una sesión se refresca, si existe, la copia que `orquesta configure` dejó en `<cuenta>/orquesta/` con los lanzadores, los comandos, las reglas y el implementador. También se refresca el `Explore` de la cuenta mientras no lo hayas modificado.
 - **Barra de estado.** Muestra el modelo y el esfuerzo, el worktree y la rama, el uso del contexto, el uso de 5 horas y de 7 días con la hora de reinicio, y el PR. Además guarda la cuota en `<cuenta>/orquesta-cuota.json`, de donde la leen `orquesta quota` y `orquesta task`, y cada 10 minutos, si cambió, una línea en el historial de las métricas.
-- **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. Por encima de 200.000 tokens, además se le pide sugerir `/compact` al final del turno cuando el prompt empieza un trabajo nuevo. La clave se fija con `git config`, global o por repo; con `0` se apaga.
+- **Aviso de contexto.** Con el enrutamiento activo, si al llegar un prompt la última petición de la conversación cargó al menos `orquesta.contextBudget` tokens de contexto (150.000 por defecto), se le recuerda al director delegar las lecturas amplias y las implementaciones de varios archivos, y sugerir `/clear` o una tarea nueva solo si el prompt empieza algo distinto. Por encima de la mitad de la ventana de autocompactación de la cuenta (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`; si no, el `autoCompactWindow` del modelo de la sesión en `modelSettings`; si no, el `autoCompactWindow` de nivel superior de `settings.json`; si no, 400.000, o sea 200.000 por defecto), además se avisa de que la autocompactación interrumpiría el trabajo nuevo y se le pide sugerir `/clear` al final del turno cuando el prompt empieza un trabajo distinto, o `/compact` con foco en lo que continúa cuando el trabajo nuevo se apoya en la conversación. La clave se fija con `git config`, global o por repo; con `0` se apaga.
 - **Resúmenes de compactación.** Con el enrutamiento activo, un hook `PreCompact` pide que todo resumen, manual o automático, conserve el estado de trabajo: worktree y rama, pull requests, resultados de verificación y revisión, hallazgos bloqueantes sin corregir, comandos en segundo plano y preguntas sin responder. Nunca bloquea ni inicia una compactación.
+- **Control de verificación.** Con el enrutamiento activo, el hook `Stop` bloquea una vez cuando un turno cambió archivos sin un `orquesta verify` aprobado. Claude entonces verifica el cambio o explica en su respuesta por qué esos cambios no son de esta sesión. Una segunda detención en el mismo turno cierra la tarea como siempre.
 - **Memoria compartida.** Si la cuenta tiene `<cuenta>/orquesta/memoria-central` (lo deja `orquesta memory merge`), al abrir una sesión se enlazan en segundo plano los proyectos nuevos a la memoria central.
 - **Limpieza (opcional).** Está apagada por defecto. Se activa con `git config --global orquesta.cleanup true` (o con `/orquesta:configure --auto-cleanup`), y en un repo se apaga con `git config orquesta.cleanup false`; la del repo manda. Activada, corre al abrir una sesión, en segundo plano y como mucho una vez cada 10 minutos por repo. A mano (`orquesta clean`) corre siempre.
 

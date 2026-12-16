@@ -7,12 +7,12 @@ uses Claude models. **Orquesta for Codex** uses Codex models. Both support local
 routing, worktree isolation, project checks, independent review, and usage measurement.
 
 Each plugin assigns a director, an implementer and a model for investigations.
-Critical changes, and logic changes above a small size, receive independent review from a new session.
+Critical changes, and logic changes above a small size, receive independent review from a new session, which also looks for security flaws.
 Orquesta measures coordination, verification, review, retries and failed attempts.
 
 ## Available versions
 
-**Orquesta 3.0.0** is the stable release for Claude Code as of December 13, 2026. It includes the changes from 3.0.0-rc.7. The same tag contains **Orquesta for Codex 0.5.0**, available as a local preview. [Release notes](CHANGELOG.md#300--2026-12-13)
+**Orquesta 3.1.0** is the stable release for Claude Code as of December 16, 2026. It includes 3.1.0-rc.1 to rc.13, restores the director's delegation rules, adds a verification gate and looks for security flaws in review. The maintainer promoted it by exception, without the end-to-end release check. **Orquesta for Codex 0.5.0** remains a local preview from the 3.0.0 tag. [Release notes](CHANGELOG.md#310--2026-12-16)
 
 With 3.0 you can run related tests first during a retry and locate the CI job that failed on the PR commit. [Commands and examples](#faster-feedback-while-working-on-a-change)
 
@@ -46,7 +46,7 @@ Median time fell **33.8%** (paired 95% interval 23.97% to 49.26%). Observed toke
 
 ## Installation for Claude Code
 
-Install Orquesta 3.0.0 from the stable Claude Code channel.
+Install Orquesta 3.1.0 from the stable Claude Code channel.
 
 ```sh
 claude plugin install orquesta --marketplace fernandox2/orquesta#estable
@@ -137,12 +137,13 @@ With routing on, make a request in any session. The director classifies it, choo
 
 ## Automatic behavior
 
-- **Rules.** With routing on, a hook delivers the director's rules on session start, `/clear`, and compaction. They cover classification, delegation, effort, and quota. Project guidance and memory take precedence.
+- **Rules.** With routing on, a hook delivers the director's rules on session start, `/clear`, and compaction. They say who does each kind of work: the director, `Explore` on Haiku, or Sonnet through `orquesta run`. They also cover parallel runs on disjoint files, verification before a change is done, and quota. Project guidance and memory take precedence.
 - **Guard.** With `orquesta.isolate block`, blocks edits in the main checkout of a repo with a remote, and the director moves to a worktree. With `ask`, Claude Code asks you before each of those edits. With `auto`, a critical task always needs a worktree. Under auto, the first session that edits the main checkout keeps it while it is active or has uncommitted changes there; other sessions use a task worktree. Active means it has an open task in the repository started in the last 12 hours, or one that ended in the last 30 minutes, and uncommitted changes means changes to tracked files. `orquesta route` prints the decision as `Isolation:` without claiming the checkout. Under `auto`, `block` and `ask`, a change started with `orquesta run` from the main checkout runs in a linked worktree that Orquesta creates under `.claude/worktrees/`, because a managed run cannot answer that prompt. It refuses when tracked files there have uncommitted changes, or when `.orquesta.json` is there but not tracked by Git. `"isolation": "worktree"` in a repo's `.orquesta.json` means `block` for anyone who has not set `orquesta.isolate`. For a repo where you work directly, use `git config orquesta.direct true`.
 - **Stable copy.** On session start, the hook refreshes the stable copy in `<account>/orquesta/` if installed by `orquesta configure`. It includes the launchers, commands, rules, and implementer. The account's `Explore` also refreshes as long as you have left it unmodified.
 - **Status line.** Shows the model, effort, worktree, branch, context usage, 5-hour and 7-day usage with reset times, and PR. It saves usage to `<account>/orquesta-cuota.json` for `orquesta quota` and `orquesta task`, and appends to the metrics history every 10 minutes if usage changed.
-- **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Above 200,000 tokens, it also asks the director to suggest `/compact` at the end of the turn when the prompt starts new work. Set the key with `git config`, globally or per repo. `0` turns the notice off.
+- **Context notice.** With routing on, when a prompt arrives and the conversation's last request carried at least `orquesta.contextBudget` tokens of context (150,000 by default), the director is reminded to delegate broad reading and multi-file implementation, and to suggest `/clear` or a new task only when the prompt starts unrelated work. Above half of the account's auto-compaction window (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, else the session model's `autoCompactWindow` in `modelSettings`, else the top-level `autoCompactWindow` in `settings.json`, else 400,000, so 200,000 by default), it also warns that auto-compaction would interrupt new work and asks the director to suggest `/clear` at the end of the turn when the prompt starts unrelated work, or `/compact` with a focus on what continues when the new work builds on the conversation. Set the key with `git config`, globally or per repo. `0` turns the notice off.
 - **Compaction summaries.** With routing on, a `PreCompact` hook asks every summary, manual or automatic, to keep the working state: worktree and branch, pull requests, verification and review results, unfixed blocking findings, background commands and unanswered questions. It never blocks or starts a compaction.
+- **Verification gate.** With routing on, the `Stop` hook blocks once when a turn changed files without a passing `orquesta verify`. Claude then verifies the change or says in its reply why the changes are not this session's to verify. A second stop in the same turn closes the task as usual.
 - **Shared memory.** If the account has `<account>/orquesta/memoria-central` (created by `orquesta memory merge`), new projects are linked to central memory in the background on session start.
 - **Optional cleanup.** Off by default. Enable it with `git config --global orquesta.cleanup true` (or `/orquesta:configure --auto-cleanup`) and disable it for a repo with `git config orquesta.cleanup false`. Repo configuration takes precedence. When enabled, cleanup runs in the background on session start, at most once every 10 minutes per repo. `orquesta clean` runs on demand every time.
 

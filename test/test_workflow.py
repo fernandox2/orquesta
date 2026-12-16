@@ -141,7 +141,9 @@ class WorkflowTests(OrquestaTestCase):
         self.git("add", "-A", cwd=self.root)
         self.git("commit", "-qm", "policy", cwd=self.root)
 
-    def call(self, *args, status=0, **kwargs):
+    def call(self, *args, status=0, gate=False, **kwargs):
+        if args[:2] == ("track", "stop") and not gate and kwargs.get("input"):
+            kwargs["input"] = json.dumps({**json.loads(kwargs["input"]), "stop_hook_active": True})
         result = self.run_orquesta(*args, cwd=self.root, **kwargs)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
@@ -955,6 +957,61 @@ class WorkflowTests(OrquestaTestCase):
         self.assertEqual(report["tasks"][0]["status"], "answered")
         self.assertEqual(report["prompts"], {"answered": 1, "unrouted_changes": 0, "interrupted": 0, "open": 0})
 
+    def test_every_review_prompt_asks_for_security_flaws(self):
+        import orquesta_workflow as workflow
+        for prompt in (workflow.REVIEW, workflow.COMPACT_REVIEW, workflow.DELTA_REVIEW):
+            for term in ("security flaws", "injection", "authentication or authorization", "secrets or credentials",
+                         "untrusted input", "tenant or user boundary"):
+                self.assertIn(term, prompt)
+
+    def gated_stop(self, session, **extra):
+        hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})
+        return self.call("track", "stop", input=hook, gate=True)
+
+    def task_status(self):
+        return self.payload("metrics", "report", "--json")["tasks"][0]["status"]
+
+    def test_stop_blocks_once_when_a_turn_changed_files_without_verification(self):
+        self.native_hook("prompt", "gate")
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        first = json.loads(self.gated_stop("gate").stdout)
+        task = self.payload("metrics", "report", "--json")["tasks"][0]["id"]
+        self.assertEqual(first["decision"], "block")
+        for expected in (str(self.root), f"orquesta verify --task {task} --risk", f"orquesta review --task {task} --brief -"):
+            self.assertIn(expected, first["reason"])
+        self.assertEqual(self.task_status(), "open")
+        self.assertEqual(self.gated_stop("gate", stop_hook_active=True).stdout, "")
+        self.assertEqual(self.task_status(), "unverified")
+
+    def test_stop_does_not_block_without_changes_with_routing_off_or_for_a_managed_run(self):
+        quiet, _ = self.prompt_task("quiet")
+        self.assertEqual(self.gated_stop("quiet").stdout, "")
+        self.assertEqual(self.report_task(quiet)["status"], "answered")
+        off, _ = self.prompt_task("off")
+        write_file(self.root / "code.py", "ANSWER = 1\n")
+        self.git("config", "orquesta.route", "false", cwd=self.root)
+        self.assertEqual(self.gated_stop("off").stdout, "")
+        self.assertEqual(self.report_task(off)["status"], "unverified")
+        self.git("config", "orquesta.route", "true", cwd=self.root)
+        managed, _ = self.prompt_task("managed")
+        stop = json.dumps({"cwd": str(self.root), "session_id": "managed"})
+        self.assertEqual(self.call("track", "stop", input=stop, gate=True, env_extra={"ORQUESTA_MANAGED": "1"}).stdout, "")
+        self.assertEqual(self.report_task(managed)["status"], "open")
+        routed, _ = self.prompt_task("routed")
+        self.payload("route", "--task", routed, "--kind", "logic", "--json")
+        self.assertEqual(self.gated_stop("routed").stdout, "")
+        self.assertEqual(self.report_task(routed)["status"], "unverified")
+
+    def test_stop_does_not_block_an_accepted_task(self):
+        self.policy["mechanical_paths"] = ["code.py"]
+        self.commit_policy()
+        write_file(self.root / "code.py", "ANSWER = 42\n")
+        task, _ = self.prompt_task("accepted")
+        self.payload("route", "--task", task, "--kind", "mechanical", "--json")
+        self.assertEqual(self.payload("verify", "--task", task, "--json")["status"], "pass")
+        self.assertEqual(self.gated_stop("accepted").stdout, "")
+        self.assertEqual(self.task_status(), "accepted")
+
     def test_report_version_two_separates_prompts_from_routed_work(self):
         self.payload("run", "--json", input="Fix it")
         self.native_hook("prompt", "interrupted")
@@ -1074,9 +1131,9 @@ class WorkflowTests(OrquestaTestCase):
         self.assertTrue(context.startswith("Orquesta task ID for this turn: "))
         return context
 
-    def assistant_line(self, input_tokens=1, cached=150000, cache_write=49999):
+    def assistant_line(self, input_tokens=1, cached=150000, cache_write=49999, model="opus"):
         return json.dumps({"type": "assistant", "requestId": "big", "message": {
-            "model": "opus", "usage": {"input_tokens": input_tokens, "output_tokens": 1,
+            "model": model, "usage": {"input_tokens": input_tokens, "output_tokens": 1,
                                        "cache_read_input_tokens": cached, "cache_creation_input_tokens": cache_write},
         }})
 
@@ -1090,13 +1147,53 @@ class WorkflowTests(OrquestaTestCase):
         self.git("config", "--unset", "orquesta.contextBudget", cwd=self.root)
 
     def test_prompt_hook_suggests_compact_only_above_200k(self):
-        suggestion = "suggest /compact to the user at the end of the turn"
+        suggestion = "suggest /clear to the user at the end of the turn"
         above = self.prompt_context(self.assistant_line(2))
         self.assertIn(suggestion, above)
-        self.assertIn("suggest /clear", above)
+        self.assertIn("Auto-compaction at about 400,000 tokens", above)
+        self.assertIn("or /compact with a focus on what continues", above)
         at_limit = self.prompt_context(self.assistant_line())
         self.assertIn("context is 200,000 tokens", at_limit)
         self.assertNotIn(suggestion, at_limit)
+
+    def test_prompt_hook_suggestion_threshold_follows_the_compaction_window(self):
+        settings = Path(self.env["CLAUDE_CONFIG_DIR"]) / "settings.json"
+        self.env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+        model = "claude-opus-5-5"
+        line = self.assistant_line(2, model=model)
+        cases = (
+            ("fallback", None, None, False, 400000),
+            ("top level", {"autoCompactWindow": 300000}, None, False, 300000),
+            ("model", {"autoCompactWindow": 1000000,
+                       "modelSettings": {model: {"autoCompactWindow": 300000}}}, None, False, 300000),
+            ("other model", {"autoCompactWindow": 300000,
+                             "modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 1000000}}},
+             None, False, 300000),
+            ("env", {"autoCompactWindow": 1000000}, "300000", False, 300000),
+            ("auto", {"autoCompactWindow": "auto"}, None, False, 400000),
+            ("auto env", {"autoCompactWindow": 300000}, "auto", False, 300000),
+            ("auto model", {"autoCompactWindow": 300000,
+                            "modelSettings": {model: {"autoCompactWindow": "auto"}}}, None, False, 300000),
+            ("negative", {"autoCompactWindow": -5}, None, False, 400000),
+            ("unreadable", "{", None, False, 400000),
+        )
+        for name, content, env, _, window in cases:
+            with self.subTest(case=name):
+                if content is None:
+                    if settings.exists():
+                        settings.unlink()
+                else:
+                    write_file(settings, content if isinstance(content, str) else json.dumps(content))
+                if env is None:
+                    self.env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+                else:
+                    self.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = env
+                phrase = f"Auto-compaction at about {window:,} tokens"
+                self.assertIn(phrase, self.prompt_context(line))
+        write_file(settings, json.dumps({"autoCompactWindow": 1000000}))
+        self.assertNotIn("/clear to the user", self.prompt_context(line))
+        write_file(settings, json.dumps({"autoCompactWindow": 399998}))
+        self.assertIn("/clear to the user", self.prompt_context(line))
 
     def test_prompt_hook_ignores_compacted_stale_and_missing_transcripts(self):
         compact = json.dumps({"type": "system", "subtype": "compact_boundary", "compactMetadata": {}})
@@ -1944,7 +2041,7 @@ class WorkflowTests(OrquestaTestCase):
         self.assertIsNotNone(result["route"]["selected"]["implement"]["model"])
 
     def prompt_task(self, session, **extra):
-        hook = json.dumps({"cwd": str(self.root), "session_id": session, **extra})
+        hook = json.dumps({"cwd": str(self.root), "session_id": session, "stop_hook_active": True, **extra})
         context = self.payload("track", "prompt", input=hook)["hookSpecificOutput"]["additionalContext"]
         return context.split()[6].strip("."), hook
 

@@ -54,6 +54,11 @@ def human(session, uuid=None):
             "message": {"content": "SECRET"}}
 
 
+def boundary(trigger, pre, uuid=None):
+    return {"type": "system", "subtype": "compact_boundary", **({"uuid": uuid} if uuid else {}),
+            "compactMetadata": {"trigger": trigger, "preTokens": pre, "postTokens": 20_000}}
+
+
 def iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -155,20 +160,108 @@ class FieldStudyTests(OrquestaTestCase):
         reviews = result["reviews"]
         self.assertEqual((reviews["count"], reviews["tasks"], reviews["tasks_with_more_than_one"]), (2, 1, 1))
         self.assert_usd(reviews["usd"], 0.07)
-        self.assertEqual([(row["compactions"], row["reread_avoided_usd"]) for row in result["compaction"]],
-                         [(0, 0.0)] * 3)
 
-    def test_compaction_counts_only_requests_of_matched_tasks(self):
-        self.transcript("director-session", [
-            *prompt(DIRECT), request("d1", read=130_000),
-            *prompt(UNTRACKED), request("u1", read=140_000),
-            *prompt(DELEGATED), request("g1", read=150_000),
+    def windows(self, *args):
+        rows = json.loads(self.run_study("--json", *args))["compaction"]
+        return {row["window"]: row for row in rows}
+
+    def test_compaction_windows_follow_auto_compactions_only(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        self.transcript("windowed", [
+            human("w"), *prompt(DIRECT)[1:], request("a1", read=100_000),
+            boundary("auto", 150_000),
+            request("a2", read=50_000),
+            boundary("manual", 900_000),
+            request("a3", read=60_000),
+            boundary("auto", 300_000),
+            human("w"), request("a4", read=70_000, written=5000),
         ])
-        low, middle, high = json.loads(self.run_study("--json"))["compaction"]
-        self.assertEqual((low["compactions"], middle["compactions"], high["compactions"]), (1, 0, 0))
-        self.assert_usd(low["cost_usd"], 0.346)
-        self.assert_usd(low["reread_avoided_usd"], 0.022)
-        self.assert_usd(low["net_saving_usd"], -0.324)
+        self.transcript("plain", [
+            human("n"), *prompt(DELEGATED)[1:], request("n1", read=10_000),
+            human("n"), *prompt(UNTRACKED)[1:], request("n2", read=1_000_000),
+        ])
+        rows = self.windows()
+        low, middle, high, none = (rows[label] for label in ("200K", "400K", "1000K", "no auto compaction"))
+        self.assertEqual([(row["sessions"], row["human_prompts"], row["requests"], row["compactions"])
+                          for row in (low, middle, high, none)],
+                         [(1, 1, 3, 1), (1, 1, 1, 1), (0, 0, 0, 0), (1, 1, 1, 0)])
+        self.assert_usd(low["compactions_per_100_prompts"], 100)
+        self.assert_usd(low["mean_context"], 70_000)
+        self.assert_usd(low["mean_write_tokens"], 0)
+        self.assert_usd(low["usd"], 210_000 * 0.2 / 1e6 + (150_000 * 0.2 + 8000 * 20) / 1e6)
+        self.assert_usd(low["usd_per_request"], low["usd"] / 3)
+        self.assert_usd(low["usd_per_prompt"], low["usd"])
+        self.assert_usd(middle["mean_context"], 75_000)
+        self.assert_usd(middle["mean_write_tokens"], 5000)
+        self.assert_usd(middle["usd"], (70_000 * 0.2 + 5000 * 8) / 1e6 + (300_000 * 0.2 + 8000 * 20) / 1e6)
+        self.assertEqual((high["compactions_per_100_prompts"], high["usd_per_request"], high["usd_per_prompt"]),
+                         (None, None, None))
+        self.assertEqual(none["compactions_per_100_prompts"], 0)
+        self.assert_usd(none["usd"], 10_000 * 0.2 / 1e6)
+        output = self.run_study()
+        self.assertIn("Compaction windows:", output)
+        self.assertIn("(100.0 per 100 prompts)", output)
+        self.assertNotIn("1000K", output)
+        self.assertNotIn("Simulated", output)
+
+    def test_compaction_window_is_the_smallest_that_fits_the_context(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        for name, pre in (("exact", 200_000), ("over", 200_001), ("huge", 2_000_000)):
+            self.transcript(name, [
+                human(name), *prompt(DIRECT)[1:], request(name + "-1", read=10_000),
+                boundary("auto", pre), request(name + "-2", read=10_000),
+            ])
+        rows = self.windows()
+        self.assertEqual([rows[label]["compactions"] for label in ("200K", "400K", "1000K")], [1, 1, 1])
+
+    def test_compaction_counts_each_boundary_once_across_resumed_transcripts(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        history = [human("r", "p1"), *prompt(DIRECT)[1:], request("c1", read=100_000), boundary("auto", 150_000, "b1"),
+                   request("c2", read=50_000)]
+        self.transcript("first", history)
+        self.transcript("resumed", [*history, request("c3", read=60_000)])
+        low = self.windows()["200K"]
+        self.assertEqual((low["compactions"], low["requests"], low["human_prompts"]), (1, 3, 1))
+
+    def test_resumed_session_windows_do_not_depend_on_the_filename_order(self):
+        projects = self.account / "projects" / "-secret-project"
+        (projects / "director-session.jsonl").unlink()
+        original = [human("r", "p1"), *prompt(DIRECT)[1:], request("o1", read=100_000), request("o2", read=110_000)]
+        resumed = [*original, boundary("auto", 150_000, "b1"), request("o3", read=50_000)]
+        outcomes = []
+        for first, second in (("aaa", "zzz"), ("zzz", "aaa")):
+            for path in projects.glob("*.jsonl"):
+                path.unlink()
+            self.transcript(first, original)
+            self.transcript(second, resumed)
+            rows = self.windows()
+            low, none = rows["200K"], rows["no auto compaction"]
+            self.assertEqual((low["sessions"], low["requests"], low["compactions"], low["human_prompts"]),
+                             (1, 3, 1, 1))
+            self.assertEqual((none["sessions"], none["requests"], none["compactions"], none["human_prompts"]),
+                             (0, 0, 0, 0))
+            outcomes.append(rows)
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_compaction_windows_respect_the_period(self):
+        (self.account / "projects" / "-secret-project" / "director-session.jsonl").unlink()
+        now = time.time()
+        for name, days, task in (("inside", 1.5, DELEGATED), ("before", 3, DIRECT), ("after", 0, UNTRACKED)):
+            self.transcript(name, tagged(name, [
+                human(name), *prompt(task)[1:], request(name + "-1", read=100_000), boundary("auto", 150_000),
+                request(name + "-2", read=50_000),
+            ], now - days * 86400))
+        self.metrics.write_text(json.dumps({"tasks": [
+            {"id": DELEGATED, "started": now - 1.5 * 86400, "attempts": [attempt("implement", "implementer-session", 0.1)]},
+            {"id": DIRECT, "started": now - 3 * 86400, "attempts": [attempt("session", "x", None)]},
+        ]}), encoding="utf-8")
+        edges = [datetime.fromtimestamp(now - days * 86400).strftime("%Y-%m-%dT%H:%M") for days in (2, 1)]
+        narrow = self.windows("--since", edges[0], "--until", edges[1])["200K"]
+        wide = self.windows("--since", "2000-01-01")["200K"]
+        self.assertEqual((narrow["sessions"], narrow["requests"], narrow["compactions"], narrow["human_prompts"]),
+                         (1, 2, 1, 1))
+        self.assertEqual((wide["sessions"], wide["requests"], wide["compactions"], wide["human_prompts"]),
+                         (2, 4, 2, 2))
 
     def test_review_outcomes_repeats_and_fix_loops(self):
         def review(label, blocking, api_usd, role="review"):
